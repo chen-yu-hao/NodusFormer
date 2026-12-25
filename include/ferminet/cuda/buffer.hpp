@@ -27,8 +27,8 @@ namespace detail {
 inline void check_cuda_call(cudaError_t err, const char* expr, const char* file, int line) {
   if (err != cudaSuccess) {
     (void)cudaGetLastError();
-    throw std::runtime_error(std::string("CUDA error at ") + file + ":" + std::to_string(line) +
-                             " in `" + expr + "`: " + cudaGetErrorString(err));
+    throw std::runtime_error(std::string("CUDA error at ") + file + ":" + std::to_string(line) + " in `" + expr +
+                             "`: " + cudaGetErrorString(err));
   }
 }
 
@@ -37,12 +37,10 @@ bool any_registered_stream_capturing() noexcept;
 inline void maybe_sync_launch_check(const char* file, int line) {
 #if defined(FERMINET_CUDA_LAUNCH_CHECK_SYNC)
   cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-  if (cudaStreamIsCapturing(nullptr, &cap_st) == cudaSuccess &&
-      cap_st != cudaStreamCaptureStatusNone) {
+  if (cudaStreamIsCapturing(nullptr, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
     return;
   }
-  if (cudaStreamIsCapturing(cudaStreamPerThread, &cap_st) == cudaSuccess &&
-      cap_st != cudaStreamCaptureStatusNone) {
+  if (cudaStreamIsCapturing(cudaStreamPerThread, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
     return;
   }
   if (any_registered_stream_capturing()) {
@@ -68,18 +66,15 @@ inline std::size_t checked_mul_cuda(std::size_t a, std::size_t b, const char* wh
 }
 }  // namespace detail
 
-#define FERMINET_CUDA_CHECK(expr) \
-  ::ferminet::cuda::detail::check_cuda_call((expr), #expr, __FILE__, __LINE__)
+#define FERMINET_CUDA_CHECK(expr) ::ferminet::cuda::detail::check_cuda_call((expr), #expr, __FILE__, __LINE__)
 
-#define FERMINET_CUDA_LAUNCH_CHECK()                                                \
-  do {                                                                              \
-    ::ferminet::cuda::detail::check_cuda_call(cudaPeekAtLastError(),                \
-                                              "kernel launch", __FILE__, __LINE__); \
-    ::ferminet::cuda::detail::maybe_sync_launch_check(__FILE__, __LINE__);          \
+#define FERMINET_CUDA_LAUNCH_CHECK()                                                                       \
+  do {                                                                                                     \
+    ::ferminet::cuda::detail::check_cuda_call(cudaPeekAtLastError(), "kernel launch", __FILE__, __LINE__); \
+    ::ferminet::cuda::detail::maybe_sync_launch_check(__FILE__, __LINE__);                                 \
   } while (0)
 
-constexpr FERMINET_HD std::size_t align_up_cuda(std::size_t n,
-                                                std::size_t align = kCudaAlign) noexcept {
+constexpr FERMINET_HD std::size_t align_up_cuda(std::size_t n, std::size_t align = kCudaAlign) noexcept {
   return (n + align - 1) & ~(align - 1);
 }
 
@@ -95,10 +90,7 @@ class DeviceMatrixView {
 
   constexpr FERMINET_HD DeviceMatrixView() noexcept = default;
 
-  constexpr FERMINET_HD DeviceMatrixView(T* data,
-                                         std::size_t rows,
-                                         std::size_t cols,
-                                         std::size_t ld) noexcept
+  constexpr FERMINET_HD DeviceMatrixView(T* data, std::size_t rows, std::size_t cols, std::size_t ld) noexcept
       : data_(data), rows_(rows), cols_(cols), ld_(ld) {}
 
   constexpr FERMINET_HD DeviceMatrixView(T* data, std::size_t rows, std::size_t cols) noexcept
@@ -114,18 +106,12 @@ class DeviceMatrixView {
   constexpr FERMINET_HD std::size_t cols() const noexcept { return cols_; }
   constexpr FERMINET_HD std::size_t ld() const noexcept { return ld_; }
   constexpr FERMINET_HD std::size_t size() const noexcept { return rows_ * cols_; }
-  constexpr FERMINET_HD bool empty() const noexcept {
-    return data_ == nullptr || rows_ == 0 || cols_ == 0;
-  }
+  constexpr FERMINET_HD bool empty() const noexcept { return data_ == nullptr || rows_ == 0 || cols_ == 0; }
   constexpr FERMINET_HD bool is_contiguous() const noexcept { return ld_ == cols_ || rows_ <= 1; }
 
-  constexpr FERMINET_HD T& operator()(std::size_t r, std::size_t c) const noexcept {
-    return data_[r * ld_ + c];
-  }
+  constexpr FERMINET_HD T& operator()(std::size_t r, std::size_t c) const noexcept { return data_[r * ld_ + c]; }
 
-  constexpr FERMINET_HD T* row_ptr(std::size_t r) const noexcept {
-    return data_ + r * ld_;
-  }
+  constexpr FERMINET_HD T* row_ptr(std::size_t r) const noexcept { return data_ + r * ld_; }
 
   constexpr FERMINET_HD DeviceMatrixView submatrix(std::size_t r0,
                                                    std::size_t c0,
@@ -170,11 +156,7 @@ class DeviceJetView {
                                       std::size_t coord_dim,
                                       std::size_t num_tokens,
                                       std::size_t channels) noexcept
-      : data_(data),
-        batch_size_(batch_size),
-        coord_dim_(coord_dim),
-        num_tokens_(num_tokens),
-        channels_(channels) {}
+      : data_(data), batch_size_(batch_size), coord_dim_(coord_dim), num_tokens_(num_tokens), channels_(channels) {}
 
   template <typename U = T, typename = std::enable_if_t<!std::is_const_v<U>>>
   constexpr FERMINET_HD operator DeviceJetView<const U>() const noexcept {
@@ -188,25 +170,16 @@ class DeviceJetView {
   constexpr FERMINET_HD std::size_t num_tokens() const noexcept { return num_tokens_; }
   constexpr FERMINET_HD std::size_t channels() const noexcept { return channels_; }
   constexpr FERMINET_HD std::size_t flat_dim() const noexcept { return num_tokens_ * channels_; }
-  constexpr FERMINET_HD std::size_t walker_stride() const noexcept {
-    return (coord_dim_ + 2) * flat_dim();
-  }
-  constexpr FERMINET_HD std::size_t total_size() const noexcept {
-    return batch_size_ * walker_stride();
-  }
-  constexpr FERMINET_HD bool empty() const noexcept {
-    return data_ == nullptr || total_size() == 0;
-  }
+  constexpr FERMINET_HD std::size_t walker_stride() const noexcept { return (coord_dim_ + 2) * flat_dim(); }
+  constexpr FERMINET_HD std::size_t total_size() const noexcept { return batch_size_ * walker_stride(); }
+  constexpr FERMINET_HD bool empty() const noexcept { return data_ == nullptr || total_size() == 0; }
 
-  constexpr FERMINET_HD DeviceJetView reshape_tokens(std::size_t new_tokens,
-                                                     std::size_t new_channels) const noexcept {
+  constexpr FERMINET_HD DeviceJetView reshape_tokens(std::size_t new_tokens, std::size_t new_channels) const noexcept {
     assert(new_tokens * new_channels == flat_dim());
     return DeviceJetView(data_, batch_size_, coord_dim_, new_tokens, new_channels);
   }
 
-  constexpr FERMINET_HD T* walker_ptr(std::size_t b) const noexcept {
-    return data_ + b * walker_stride();
-  }
+  constexpr FERMINET_HD T* walker_ptr(std::size_t b) const noexcept { return data_ + b * walker_stride(); }
   constexpr FERMINET_HD T* val_ptr(std::size_t b) const noexcept { return walker_ptr(b); }
   constexpr FERMINET_HD T* grad_ptr(std::size_t b, std::size_t d) const noexcept {
     return walker_ptr(b) + (1 + d) * flat_dim();
@@ -217,8 +190,7 @@ class DeviceJetView {
 
   /// Stacked `[B * (D + 2) * T_tok, C]` view for single-call cuBLAS `cuda_linear_jet`.
   constexpr FERMINET_HD DeviceMatrixView<T> stacked_matrix() const noexcept {
-    return DeviceMatrixView<T>(data_, batch_size_ * (coord_dim_ + 2) * num_tokens_, channels_,
-                               channels_);
+    return DeviceMatrixView<T>(data_, batch_size_ * (coord_dim_ + 2) * num_tokens_, channels_, channels_);
   }
 
  private:
@@ -256,8 +228,7 @@ class DeviceBuffer {
   DeviceBuffer(const DeviceBuffer&) = delete;
   DeviceBuffer& operator=(const DeviceBuffer&) = delete;
 
-  DeviceBuffer(DeviceBuffer&& other) noexcept
-      : ptr_(other.ptr_), size_(other.size_), capacity_(other.capacity_) {
+  DeviceBuffer(DeviceBuffer&& other) noexcept : ptr_(other.ptr_), size_(other.size_), capacity_(other.capacity_) {
     other.ptr_ = nullptr;
     other.size_ = 0;
     other.capacity_ = 0;
@@ -265,7 +236,8 @@ class DeviceBuffer {
 
   DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
     if (this != &other) {
-      if (ptr_ != nullptr) (void)cudaFree(ptr_);
+      if (ptr_ != nullptr)
+        (void)cudaFree(ptr_);
       ptr_ = other.ptr_;
       size_ = other.size_;
       capacity_ = other.capacity_;
@@ -300,7 +272,8 @@ class DeviceBuffer {
   }
 
   void zero(cudaStream_t stream = nullptr) {
-    if (size_ == 0) return;
+    if (size_ == 0)
+      return;
     if (stream != nullptr) {
       FERMINET_CUDA_CHECK(cudaMemsetAsync(ptr_, 0, size_ * sizeof(T), stream));
     } else {
@@ -309,11 +282,12 @@ class DeviceBuffer {
   }
 
   void upload(const T* host_src, std::size_t count, cudaStream_t stream = nullptr) {
-    if (count > size_) resize(count, false, stream);
-    if (count == 0) return;
+    if (count > size_)
+      resize(count, false, stream);
+    if (count == 0)
+      return;
     if (stream != nullptr) {
-      FERMINET_CUDA_CHECK(
-          cudaMemcpyAsync(ptr_, host_src, count * sizeof(T), cudaMemcpyHostToDevice, stream));
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(ptr_, host_src, count * sizeof(T), cudaMemcpyHostToDevice, stream));
     } else {
       FERMINET_CUDA_CHECK(cudaMemcpy(ptr_, host_src, count * sizeof(T), cudaMemcpyHostToDevice));
     }
@@ -321,10 +295,10 @@ class DeviceBuffer {
 
   void download(T* host_dst, std::size_t count, cudaStream_t stream = nullptr) const {
     assert(count <= size_);
-    if (count == 0) return;
+    if (count == 0)
+      return;
     if (stream != nullptr) {
-      FERMINET_CUDA_CHECK(
-          cudaMemcpyAsync(host_dst, ptr_, count * sizeof(T), cudaMemcpyDeviceToHost, stream));
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(host_dst, ptr_, count * sizeof(T), cudaMemcpyDeviceToHost, stream));
     } else {
       FERMINET_CUDA_CHECK(cudaMemcpy(host_dst, ptr_, count * sizeof(T), cudaMemcpyDeviceToHost));
     }
@@ -350,10 +324,7 @@ class DeviceBuffer {
     assert(B * (D + 2) * T_tok * C <= size_);
     return DeviceJetView<T>(ptr_, B, D, T_tok, C);
   }
-  ConstDeviceJetView<T> jet_view(std::size_t B,
-                                 std::size_t D,
-                                 std::size_t T_tok,
-                                 std::size_t C) const noexcept {
+  ConstDeviceJetView<T> jet_view(std::size_t B, std::size_t D, std::size_t T_tok, std::size_t C) const noexcept {
     assert(B * (D + 2) * T_tok * C <= size_);
     return ConstDeviceJetView<T>(ptr_, B, D, T_tok, C);
   }
@@ -392,7 +363,8 @@ class PinnedHostBuffer {
 
   PinnedHostBuffer& operator=(PinnedHostBuffer&& other) noexcept {
     if (this != &other) {
-      if (ptr_ != nullptr) (void)cudaFreeHost(ptr_);
+      if (ptr_ != nullptr)
+        (void)cudaFreeHost(ptr_);
       ptr_ = other.ptr_;
       size_ = other.size_;
       capacity_ = other.capacity_;
@@ -416,8 +388,7 @@ class PinnedHostBuffer {
         FERMINET_CUDA_CHECK(free_err);
       }
       T* new_ptr = nullptr;
-      FERMINET_CUDA_CHECK(
-          cudaHostAlloc(reinterpret_cast<void**>(&new_ptr), count * sizeof(T), cudaHostAllocDefault));
+      FERMINET_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&new_ptr), count * sizeof(T), cudaHostAllocDefault));
       ptr_ = new_ptr;
       capacity_ = count;
     }
@@ -464,8 +435,11 @@ class DeviceArena {
   DeviceArena& operator=(const DeviceArena&) = delete;
 
   DeviceArena(DeviceArena&& other) noexcept
-      : slabs_(std::move(other.slabs_)), slab_idx_(other.slab_idx_), offset_(other.offset_),
-        live_(other.live_), peak_(other.peak_) {
+      : slabs_(std::move(other.slabs_)),
+        slab_idx_(other.slab_idx_),
+        offset_(other.offset_),
+        live_(other.live_),
+        peak_(other.peak_) {
     other.slab_idx_ = 0;
     other.offset_ = other.live_ = other.peak_ = 0;
   }
@@ -493,7 +467,8 @@ class DeviceArena {
 
   std::size_t reusable_bytes() const noexcept {
     std::size_t available = 0;
-    for (std::size_t i = slab_idx_; i < slabs_.size(); ++i) available += slabs_[i].capacity;
+    for (std::size_t i = slab_idx_; i < slabs_.size(); ++i)
+      available += slabs_[i].capacity;
     return available - offset_;
   }
 
@@ -505,6 +480,7 @@ class DeviceArena {
     }
     ~Peak() { arena_.peak_ = std::max(previous_, arena_.peak_); }
     std::size_t bytes() const { return arena_.peak_ - start_; }
+
    private:
     DeviceArena& arena_;
     std::size_t previous_, start_;
@@ -514,7 +490,8 @@ class DeviceArena {
     if (align == 0 || (align & (align - 1)) != 0) {
       throw std::invalid_argument("DeviceArena::allocate_bytes: align must be a power of 2");
     }
-    if (bytes == 0) bytes = align;
+    if (bytes == 0)
+      bytes = align;
     const std::size_t max_align = std::max(align, kCudaAlign);
     if (bytes > std::numeric_limits<std::size_t>::max() - (max_align - 1)) {
       throw std::overflow_error("DeviceArena::allocate_bytes: byte size overflow");
@@ -526,8 +503,7 @@ class DeviceArena {
     std::size_t cur_off = offset_;
     while (idx < slabs_.size()) {
       Slab& cur = slabs_[idx];
-      if (cur_off <= cur.capacity &&
-          cur_off <= std::numeric_limits<std::size_t>::max() - (align - 1)) {
+      if (cur_off <= cur.capacity && cur_off <= std::numeric_limits<std::size_t>::max() - (align - 1)) {
         const std::size_t off = align_up_cuda(cur_off, align);
         if (off <= cur.capacity && bytes <= cur.capacity - off) {
           void* p = cur.ptr + off;
@@ -575,7 +551,8 @@ class DeviceArena {
 
   std::size_t total_capacity_bytes() const noexcept {
     std::size_t tot = 0;
-    for (const auto& s : slabs_) tot += s.capacity;
+    for (const auto& s : slabs_)
+      tot += s.capacity;
     return tot;
   }
 
@@ -621,8 +598,7 @@ inline DeviceMatrixView<T> make_device_arena_matrix(DeviceArena& arena,
                                                     std::size_t cols,
                                                     bool zero_init = false,
                                                     cudaStream_t stream = nullptr) {
-  const std::size_t total =
-      detail::checked_mul_cuda(rows, cols, "make_device_arena_matrix: dimension overflow");
+  const std::size_t total = detail::checked_mul_cuda(rows, cols, "make_device_arena_matrix: dimension overflow");
   T* p = zero_init ? arena.alloc_zero<T>(total, stream) : arena.alloc<T>(total);
   return DeviceMatrixView<T>(p, rows, cols, cols);
 }
@@ -639,12 +615,9 @@ inline DeviceJetView<T> make_device_arena_jet(DeviceArena& arena,
     throw std::overflow_error("make_device_arena_jet: coord_dim overflow");
   }
   const std::size_t planes = coord_dim + 2;
-  const std::size_t bp =
-      detail::checked_mul_cuda(batch_size, planes, "make_device_arena_jet: dimension overflow");
-  const std::size_t bpt =
-      detail::checked_mul_cuda(bp, num_tokens, "make_device_arena_jet: dimension overflow");
-  const std::size_t total =
-      detail::checked_mul_cuda(bpt, channels, "make_device_arena_jet: dimension overflow");
+  const std::size_t bp = detail::checked_mul_cuda(batch_size, planes, "make_device_arena_jet: dimension overflow");
+  const std::size_t bpt = detail::checked_mul_cuda(bp, num_tokens, "make_device_arena_jet: dimension overflow");
+  const std::size_t total = detail::checked_mul_cuda(bpt, channels, "make_device_arena_jet: dimension overflow");
   T* p = zero_init ? arena.alloc_zero<T>(total, stream) : arena.alloc<T>(total);
   return DeviceJetView<T>(p, batch_size, coord_dim, num_tokens, channels);
 }

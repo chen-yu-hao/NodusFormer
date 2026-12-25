@@ -41,9 +41,9 @@ double gto_radial_norm(int l, double alpha) noexcept;
 /// Input specification for a contracted Gaussian shell on atom `atom_idx`.
 struct BasisShellSpec {
   int atom_idx = 0;
-  int angular_momentum = 0;          ///< `l >= 0`
-  std::vector<double> exponents;     ///< `[n_prim]` Gaussian exponents `alpha_p > 0`
-  core::Tensor<double> contractions; ///< `[n_prim, n_ctr]` primitive-normalized `_libcint_ctr_coeff` weights
+  int angular_momentum = 0;           ///< `l >= 0`
+  std::vector<double> exponents;      ///< `[n_prim]` Gaussian exponents `alpha_p > 0`
+  core::Tensor<double> contractions;  ///< `[n_prim, n_ctr]` primitive-normalized `_libcint_ctr_coeff` weights
 
   /// Build a `BasisShellSpec` with exact unit-normalized `_libcint_ctr_coeff` weights from raw
   /// contraction coefficients `raw_coeffs` (`[n_prim, n_ctr]`, or `[n_prim]` for 1 contraction).
@@ -74,9 +74,7 @@ struct AOBasisParams {
   std::size_t n_ao_cart = 0;
 };
 
-AOBasisParams build_ao_params(const SystemSpec& sys,
-                              const std::vector<BasisShellSpec>& shells,
-                              bool is_cart = false);
+AOBasisParams build_ao_params(const SystemSpec& sys, const std::vector<BasisShellSpec>& shells, bool is_cart = false);
 
 /// Evaluate internal Cartesian shell functions (`[n_pts, n_ao_cart]`) at `coords` (`[n_pts, 3]`).
 void eval_ao_raw_cart(const AOBasisParams& ao_params,
@@ -96,9 +94,9 @@ std::vector<std::uint64_t> make_fci_strings(int n_orb, int n_elec);
 std::vector<int> bitstring_to_sorted_orbitals(std::uint64_t bitstr, int n_core, int n_cas);
 
 struct CanonicalDeterminants {
-  std::vector<double> ci_coeffs;              ///< `[n_det]` pruned & normalized (`||c||_2 == 1`)
-  core::Tensor<int> occ_alpha;                ///< `[n_det, n_alpha]` sorted spatial MO indices
-  core::Tensor<int> occ_beta;                 ///< `[n_det, n_beta]` sorted spatial MO indices
+  std::vector<double> ci_coeffs;  ///< `[n_det]` pruned & normalized (`||c||_2 == 1`)
+  core::Tensor<int> occ_alpha;    ///< `[n_det, n_alpha]` sorted spatial MO indices
+  core::Tensor<int> occ_beta;     ///< `[n_det, n_beta]` sorted spatial MO indices
 };
 
 /// Canonicalize potentially unsorted determinant lists (`canonicalize_determinants` in `basis_anchor.py`):
@@ -147,9 +145,7 @@ RefWavefunctionParams build_ref_params(const AOBasisParams& ao_params,
                                        const CanonicalDeterminants& dets);
 
 /// Evaluate normalized multi-determinant reference `(sign, ln|Phi(R)|)` at `R` (`[N_e, 3]`).
-PsiVal eval_ref_phi(const RefWavefunctionParams& ref_params,
-                    core::ConstMatrixView R_ne_x_3,
-                    core::Arena& arena);
+PsiVal eval_ref_phi(const RefWavefunctionParams& ref_params, core::ConstMatrixView R_ne_x_3, core::Arena& arena);
 
 /// Full `Wavefunction` implementation wrapping `RefWavefunctionParams`, supporting `eval_log_psi`
 /// AND exact analytical `C^infty` Forward-Laplacian `eval_jet` (via `core::jet::slater_slogdet_jet`
@@ -162,9 +158,7 @@ class BasisAnchorWavefunction final : public Wavefunction {
   std::size_t num_states() const noexcept override { return 1; }
   bool is_complex() const noexcept override { return false; }
   std::size_t num_params() const noexcept override { return 0; }
-  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override {
-    return empty_blocks_;
-  }
+  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override { return empty_blocks_; }
 
   void get_params(double*) const override {}
   void set_params(const double*) override {}
@@ -204,11 +198,7 @@ struct EstimateWithError {
   int n_blocks = 0;
   int block_size = 0;
 
-  static EstimateWithError from_log_stats(double s,
-                                          double la,
-                                          double lse,
-                                          int n_blk,
-                                          int blk_sz) noexcept;
+  static EstimateWithError from_log_stats(double s, double la, double lse, int n_blk, int blk_sz) noexcept;
 };
 
 struct OverlapResult {
@@ -227,9 +217,9 @@ struct MultiplierResult {
 };
 
 struct AnchorCache {
-  core::Tensor<double> positions;    ///< `[n_cache, N_e, 3]`
-  std::vector<double> signs;         ///< `[n_cache]`
-  std::vector<double> log_abs_phi;   ///< `[n_cache]`
+  core::Tensor<double> positions;   ///< `[n_cache, N_e, 3]`
+  std::vector<double> signs;        ///< `[n_cache]`
+  std::vector<double> log_abs_phi;  ///< `[n_cache]`
   double raw_tau_int = 1.0;
   double cached_tau_int = 1.0;
   double acceptance_rate = 1.0;
@@ -237,9 +227,7 @@ struct AnchorCache {
 };
 
 /// Overflow/underflow-safe signed log-mean-exp `(sign, log|mean(s_i * exp(la_i))|)`.
-std::pair<double, double> signed_logmeanexp(const double* signs,
-                                            const double* log_abs,
-                                            std::size_t n) noexcept;
+std::pair<double, double> signed_logmeanexp(const double* signs, const double* log_abs, std::size_t n) noexcept;
 
 /// Flyvbjerg-Petersen dyadic blocking estimator in log domain (`blocking_estimate_log_domain`).
 /// Pass `fixed_block_size > 0` for fixed block size, or `<= 0` for automatic plateau search.
@@ -287,16 +275,15 @@ std::pair<core::Tensor<double>, double> sample_wavefunction_chain(
     core::ThreadArenaPool& pool = core::global_arena_pool());
 
 /// Build an `AnchorCache` from any `Wavefunction` (e.g. frozen lower-state neural network).
-AnchorCache sample_wavefunction_anchor_cache(
-    const Wavefunction& wf,
-    std::size_t n_cache,
-    std::uint64_t seed,
-    std::size_t n_walkers = 128,
-    int burn_in_steps = 300,
-    int thin_steps = 10,
-    double step_size = 0.35,
-    const std::string& method_label = "mcmc_frozen_nn",
-    core::ThreadArenaPool& pool = core::global_arena_pool());
+AnchorCache sample_wavefunction_anchor_cache(const Wavefunction& wf,
+                                             std::size_t n_cache,
+                                             std::uint64_t seed,
+                                             std::size_t n_walkers = 128,
+                                             int burn_in_steps = 300,
+                                             int thin_steps = 10,
+                                             double step_size = 0.35,
+                                             const std::string& method_label = "mcmc_frozen_nn",
+                                             core::ThreadArenaPool& pool = core::global_arena_pool());
 
 /// Guiding wavefunction `psi_g(R) = sqrt(|psi(R)|^2 + exp(log_w) * |Phi(R)|^2)` (`make_guiding_log_fn`).
 class GuidingWavefunction final : public Wavefunction {
@@ -305,25 +292,15 @@ class GuidingWavefunction final : public Wavefunction {
 
   const SystemSpec& system() const noexcept override { return psi_wf_.system(); }
   std::size_t num_params() const noexcept override { return 0; }
-  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override {
-    return empty_blocks_;
-  }
+  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override { return empty_blocks_; }
   void get_params(double*) const override {}
   void set_params(const double*) override {}
 
   PsiVal eval_log_psi(core::ConstMatrixView R, core::Arena& arena) const override;
 
-  JetEvalResult eval_jet(core::ConstMatrixView,
-                         double*,
-                         double*,
-                         core::Arena&,
-                         const double*) const override;
+  JetEvalResult eval_jet(core::ConstMatrixView, double*, double*, core::Arena&, const double*) const override;
 
-  PsiVal eval_param_grad(core::ConstMatrixView,
-                         double*,
-                         double*,
-                         core::Arena&,
-                         KfacBlockAccumulator*) const override;
+  PsiVal eval_param_grad(core::ConstMatrixView, double*, double*, core::Arena&, KfacBlockAccumulator*) const override;
 
  private:
   const Wavefunction& psi_wf_;
@@ -336,30 +313,19 @@ class GuidingWavefunction final : public Wavefunction {
 /// (`make_linear_combination_wf` in `overlap_estimators.py`, used for rotated Stiefel basis states).
 class LinearCombinationWavefunction final : public Wavefunction {
  public:
-  LinearCombinationWavefunction(std::vector<const Wavefunction*> basis_wfs,
-                                std::vector<double> coeffs);
+  LinearCombinationWavefunction(std::vector<const Wavefunction*> basis_wfs, std::vector<double> coeffs);
 
   const SystemSpec& system() const noexcept override { return basis_wfs_.front()->system(); }
   std::size_t num_params() const noexcept override { return 0; }
-  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override {
-    return empty_blocks_;
-  }
+  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override { return empty_blocks_; }
   void get_params(double*) const override {}
   void set_params(const double*) override {}
 
   PsiVal eval_log_psi(core::ConstMatrixView R, core::Arena& arena) const override;
 
-  JetEvalResult eval_jet(core::ConstMatrixView,
-                         double*,
-                         double*,
-                         core::Arena&,
-                         const double*) const override;
+  JetEvalResult eval_jet(core::ConstMatrixView, double*, double*, core::Arena&, const double*) const override;
 
-  PsiVal eval_param_grad(core::ConstMatrixView,
-                         double*,
-                         double*,
-                         core::Arena&,
-                         KfacBlockAccumulator*) const override;
+  PsiVal eval_param_grad(core::ConstMatrixView, double*, double*, core::Arena&, KfacBlockAccumulator*) const override;
 
  private:
   std::vector<const Wavefunction*> basis_wfs_;
@@ -390,27 +356,25 @@ MultiplierResult estimate_multiplier_squared(const Wavefunction& psi_wf,
                                              core::ThreadArenaPool& pool = core::global_arena_pool());
 
 /// Compactly supported finite-variance guided fidelity estimator on two independent `rho_g` chains.
-OverlapResult estimate_guided_overlap_and_fidelity(
-    const Wavefunction& psi_wf,
-    const Wavefunction& phi_wf,
-    core::ConstMatrixView guide_samples_1_n_x_d,
-    core::ConstMatrixView guide_samples_2_n_x_d,
-    double log_w = 0.0,
-    int n_blocks = 32,
-    core::ThreadArenaPool& pool = core::global_arena_pool());
+OverlapResult estimate_guided_overlap_and_fidelity(const Wavefunction& psi_wf,
+                                                   const Wavefunction& phi_wf,
+                                                   core::ConstMatrixView guide_samples_1_n_x_d,
+                                                   core::ConstMatrixView guide_samples_2_n_x_d,
+                                                   double log_w = 0.0,
+                                                   int n_blocks = 32,
+                                                   core::ThreadArenaPool& pool = core::global_arena_pool());
 
 /// Compactly supported finite-variance guided `mu^2` estimator on two independent `rho_g` chains.
-MultiplierResult estimate_guided_multiplier_squared(
-    const Wavefunction& psi_wf,
-    const Wavefunction& phi_wf,
-    const RealLocalEnergyFn& psi_local_energy_fn,
-    core::ConstMatrixView guide_samples_1_n_x_d,
-    core::ConstMatrixView guide_samples_2_n_x_d,
-    double e_ref,
-    double log_w = 0.0,
-    std::uint64_t seed = 0,
-    int n_blocks = 32,
-    core::ThreadArenaPool& pool = core::global_arena_pool());
+MultiplierResult estimate_guided_multiplier_squared(const Wavefunction& psi_wf,
+                                                    const Wavefunction& phi_wf,
+                                                    const RealLocalEnergyFn& psi_local_energy_fn,
+                                                    core::ConstMatrixView guide_samples_1_n_x_d,
+                                                    core::ConstMatrixView guide_samples_2_n_x_d,
+                                                    double e_ref,
+                                                    double log_w = 0.0,
+                                                    std::uint64_t seed = 0,
+                                                    int n_blocks = 32,
+                                                    core::ThreadArenaPool& pool = core::global_arena_pool());
 
 // =============================================================================
 // 3. Basis-Anchored Excited-State VMC (`basis_anchored_vmc.py`)
@@ -439,9 +403,9 @@ enum class PointGroupOpKind {
 
 struct PointGroupOpSpec {
   PointGroupOpKind kind = PointGroupOpKind::kMirror;
-  double target = 1.0;                          ///< Target character `C_g` (typically `+1` or `-1`)
-  std::array<double, 3> axis{0.0, 0.0, 1.0};    ///< Unit normal / rotation axis
-  double angle = 0.0;                           ///< Rotation angle in radians (`kRotation` / `kImproperRotation`)
+  double target = 1.0;                        ///< Target character `C_g` (typically `+1` or `-1`)
+  std::array<double, 3> axis{0.0, 0.0, 1.0};  ///< Unit normal / rotation axis
+  double angle = 0.0;                         ///< Rotation angle in radians (`kRotation` / `kImproperRotation`)
   std::string name;
   std::optional<std::array<double, 3>> origin;  ///< Optional per-op symmetry center in Bohr
   double weight = 1.0;                          ///< Multiplier on `omega_symm`
@@ -449,8 +413,7 @@ struct PointGroupOpSpec {
   std::array<double, 9> matrix{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
 
   std::array<double, 9> orthogonal_matrix() const;
-  std::array<double, 3> resolved_origin(
-      const std::array<double, 3>& default_origin = {0.0, 0.0, 0.0}) const noexcept;
+  std::array<double, 3> resolved_origin(const std::array<double, 3>& default_origin = {0.0, 0.0, 0.0}) const noexcept;
 
   static PointGroupOpSpec mirror(int axis_idx,
                                  double target,
@@ -489,14 +452,14 @@ struct PointGroupOpSpec {
 struct PointGroupSymmetryConfig {
   std::vector<PointGroupOpSpec> ops;
   std::array<double, 3> origin{0.0, 0.0, 0.0};
-  double omega_symm = 1.0;         ///< Base weight on `0.5 * (E[O_g] - C_g)^2`
-  double omega_symm_var = 1.0;     ///< Base weight on `0.5 * E[(O_g - C_g)^2]`
+  double omega_symm = 1.0;      ///< Base weight on `0.5 * (E[O_g] - C_g)^2`
+  double omega_symm_var = 1.0;  ///< Base weight on `0.5 * E[(O_g - C_g)^2]`
   std::vector<double> per_op_omega_symm;
   std::vector<double> per_op_omega_symm_var;
-  bool equalize_residuals = false; ///< Dynamic `|E[O_g] - C_g| / max_j |E[O_j] - C_j|` scaling
-  double clip_log_ratio = 10.0;    ///< Clamp `ln|psi(gR)| - ln|psi(R)|` to `[-c, +c]` (`<= 0` disables)
-  double clip_symm_ratio = 5.0;    ///< Symmetric median `min(TV, 2 * P95)` clipping (`<= 0` disables)
-  double clip_symm_abs_max = 0.0;  ///< Hard cap `|O_g| <= clip_symm_abs_max` (`<= 0` disables)
+  bool equalize_residuals = false;  ///< Dynamic `|E[O_g] - C_g| / max_j |E[O_j] - C_j|` scaling
+  double clip_log_ratio = 10.0;     ///< Clamp `ln|psi(gR)| - ln|psi(R)|` to `[-c, +c]` (`<= 0` disables)
+  double clip_symm_ratio = 5.0;     ///< Symmetric median `min(TV, 2 * P95)` clipping (`<= 0` disables)
+  double clip_symm_abs_max = 0.0;   ///< Hard cap `|O_g| <= clip_symm_abs_max` (`<= 0` disables)
   bool clip_from_median = true;
   std::string point_group;
   std::string irrep;
@@ -534,7 +497,8 @@ struct RydbergExtentStats {
 /// Charge-weighted nuclear centroid `(3,)` in Bohr (`(0,0,0)` when `sys.atoms.empty()`).
 std::array<double, 3> nuclear_center_of_charge(const SystemSpec& sys) noexcept;
 
-/// Verify bijective charge-matched nuclear invariance under all ops in `cfg` (`throws std::invalid_argument` on mismatch).
+/// Verify bijective charge-matched nuclear invariance under all ops in `cfg` (`throws std::invalid_argument` on
+/// mismatch).
 std::vector<double> verify_nuclear_invariance(const SystemSpec& sys,
                                               const PointGroupSymmetryConfig& cfg,
                                               double tol = 1.0e-5);
@@ -579,9 +543,7 @@ PointGroupSymmetryReport evaluate_point_group_symmetry_diagnostics(
     core::ThreadArenaPool& pool = core::global_arena_pool());
 
 /// Evaluate Rydberg spatial extent statistics (`<sum r^2> +/- SE`, `P95(r_max)`) around charge centroid.
-RydbergExtentStats evaluate_rydberg_extent_stats(
-    const SystemSpec& sys,
-    core::ConstMatrixView samples_n_x_d);
+RydbergExtentStats evaluate_rydberg_extent_stats(const SystemSpec& sys, core::ConstMatrixView samples_n_x_d);
 
 /// Clamp `SimpleEE` Jastrow parameters (`alpha_par`, `alpha_anti`) to `>= min_alpha` so `alpha + r` has no pole.
 void clamp_jastrow_params_host(Wavefunction& wf, double min_alpha = 1.0e-2);
@@ -610,20 +572,20 @@ struct BasisAnchoredLossConfig {
 };
 
 struct BasisAnchoredAuxData {
-  double loss = 0.0;                  ///< `energy + penalty_loss + symm_loss`
+  double loss = 0.0;  ///< `energy + penalty_loss + symm_loss`
   double energy = 0.0;
   double variance = 0.0;
   double clipped_energy = 0.0;
-  double penalty_loss = 0.0;          ///< `sum_j lambda_j * fidelities[j]`
-  std::vector<double> fidelities;     ///< `[k]`
-  core::Tensor<double> local_energy;  ///< `[B]`
-  core::Tensor<double> local_fidelities; ///< `[B, k]`
+  double penalty_loss = 0.0;              ///< `sum_j lambda_j * fidelities[j]`
+  std::vector<double> fidelities;         ///< `[k]`
+  core::Tensor<double> local_energy;      ///< `[B]`
+  core::Tensor<double> local_fidelities;  ///< `[B, k]`
   double symm_loss = 0.0;
-  std::vector<double> symm_mean;       ///< `[n_symm]`
-  std::vector<double> symm_err;        ///< `[n_symm]`
-  std::vector<double> symm_var;        ///< `[n_symm]`
-  std::vector<double> symm_target_msd; ///< `[n_symm]`
-  core::Tensor<double> local_symm_ratios; ///< `[B, n_symm]`
+  std::vector<double> symm_mean;           ///< `[n_symm]`
+  std::vector<double> symm_err;            ///< `[n_symm]`
+  std::vector<double> symm_var;            ///< `[n_symm]`
+  std::vector<double> symm_target_msd;     ///< `[n_symm]`
+  core::Tensor<double> local_symm_ratios;  ///< `[B, n_symm]`
 };
 
 /// Stage-2 log-domain scale-invariant Basis-Anchored VMC loss & single-pass custom-JVP evaluator
@@ -711,8 +673,8 @@ enum class StiefelMetric {
 };
 
 enum class StiefelRetraction {
-  kCayley = 0,     ///< Exact Wen-Yin `(I - 0.5*eta*A)^{-1} (I + 0.5*eta*A) U`
-  kPolar = 1,      ///< Thin-SVD polar retraction `polar(U + eta * Delta)`
+  kCayley = 0,  ///< Exact Wen-Yin `(I - 0.5*eta*A)^{-1} (I + 0.5*eta*A) U`
+  kPolar = 1,   ///< Thin-SVD polar retraction `polar(U + eta * Delta)`
 };
 
 enum class StiefelGradMode {
@@ -721,10 +683,9 @@ enum class StiefelGradMode {
 };
 
 /// Project Euclidean matrix `G` (`[P, k]`) onto `T_U St(P, k)` (`U^T Delta + Delta^T U = 0`).
-core::Tensor<double> project_stiefel_tangent(
-    core::ConstMatrixView U_p_x_k,
-    core::ConstMatrixView G_p_x_k,
-    StiefelMetric metric = StiefelMetric::kCanonical);
+core::Tensor<double> project_stiefel_tangent(core::ConstMatrixView U_p_x_k,
+                                             core::ConstMatrixView G_p_x_k,
+                                             StiefelMetric metric = StiefelMetric::kCanonical);
 
 /// Thin-SVD polar retraction `U_polar = W * V^T` onto `St(P, k)`.
 core::Tensor<double> stiefel_retract_polar(core::ConstMatrixView M_p_x_k);
@@ -749,16 +710,14 @@ StiefelAscentResult stiefel_polar_ascent(core::ConstMatrixView U_p_x_k,
                                          double max_step_angle = 0.25);
 
 /// Principal angles (radians, ascending in `[0, pi/2]`) between `col(U1)` and `col(U2)`.
-std::vector<double> subspace_principal_angles(core::ConstMatrixView U1_p_x_k,
-                                              core::ConstMatrixView U2_p_x_k);
+std::vector<double> subspace_principal_angles(core::ConstMatrixView U1_p_x_k, core::ConstMatrixView U2_p_x_k);
 
 /// Compute Euclidean Stiefel ascent gradient `G_U = dL / dU` (`[P, k]`).
-core::Tensor<double> compute_stiefel_u_gradient(
-    core::ConstMatrixView U_p_x_k,
-    core::ConstMatrixView overlap_matrix_p_x_p,
-    const std::vector<double>& lambdas,
-    core::ConstMatrixView hamiltonian_overlap_p_x_p = {},
-    StiefelGradMode mode = StiefelGradMode::kPenalty);
+core::Tensor<double> compute_stiefel_u_gradient(core::ConstMatrixView U_p_x_k,
+                                                core::ConstMatrixView overlap_matrix_p_x_p,
+                                                const std::vector<double>& lambdas,
+                                                core::ConstMatrixView hamiltonian_overlap_p_x_p = {},
+                                                StiefelGradMode mode = StiefelGradMode::kPenalty);
 
 // --- Exact Dense-Matrix Max-Min Solver (`solve_exact_matrix_maxmin`) ---
 
@@ -785,29 +744,28 @@ struct MatrixMaxMinResult {
 
 /// Deterministic dense-matrix Max-Min solver (`inner_mode` in `{"penalty", "hard"}`) verifying
 /// exact convergence to zero-leakage subspace `U^* in St(P, k)` and zero energy bias `delta_E -> 0`.
-MatrixMaxMinResult solve_exact_matrix_maxmin(
-    core::ConstMatrixView h_mat_n_x_n,
-    const std::vector<double>& evals_n,
-    core::ConstMatrixView psi_exact_n_x_n,
-    core::ConstMatrixView phi_basis_n_x_p,
-    std::size_t k_target,
-    const std::vector<double>& lambdas = {},
-    double penalty_factor = 10.0,
-    core::ConstMatrixView u_init_p_x_k = {},
-    int n_steps = 80,
-    double lr_u = 0.35,
-    double max_step_angle = 0.25,
-    const std::string& inner_mode = "penalty",
-    StiefelRetraction retraction = StiefelRetraction::kCayley);
+MatrixMaxMinResult solve_exact_matrix_maxmin(core::ConstMatrixView h_mat_n_x_n,
+                                             const std::vector<double>& evals_n,
+                                             core::ConstMatrixView psi_exact_n_x_n,
+                                             core::ConstMatrixView phi_basis_n_x_p,
+                                             std::size_t k_target,
+                                             const std::vector<double>& lambdas = {},
+                                             double penalty_factor = 10.0,
+                                             core::ConstMatrixView u_init_p_x_k = {},
+                                             int n_steps = 80,
+                                             double lr_u = 0.35,
+                                             double max_step_angle = 0.25,
+                                             const std::string& inner_mode = "penalty",
+                                             StiefelRetraction retraction = StiefelRetraction::kCayley);
 
 // --- Scale-Invariant Log-Domain VMC Max-Min Evaluator & Stateful Optimizer ---
 
 struct ReferenceSubspace {
   std::vector<std::string> names;
-  std::vector<const Wavefunction*> phi_wfs;          ///< `[P]` orthonormal reference states
-  std::vector<AnchorCache> caches;                   ///< `[P]` offline caches sampled ONCE
-  std::vector<std::optional<double>> ref_energies;   ///< `[P]`
-  std::vector<double> anchor_fidelity_priors;        ///< `[P]`
+  std::vector<const Wavefunction*> phi_wfs;         ///< `[P]` orthonormal reference states
+  std::vector<AnchorCache> caches;                  ///< `[P]` offline caches sampled ONCE
+  std::vector<std::optional<double>> ref_energies;  ///< `[P]`
+  std::vector<double> anchor_fidelity_priors;       ///< `[P]`
 
   std::size_t dim() const noexcept { return phi_wfs.size(); }
 };
@@ -821,7 +779,7 @@ struct MaxMinLossConfig {
 };
 
 struct MaxMinAuxData {
-  double loss = 0.0;                                ///< `energy + penalty_loss`
+  double loss = 0.0;  ///< `energy + penalty_loss`
   double energy = 0.0;
   double variance = 0.0;
   double clipped_energy = 0.0;
@@ -871,11 +829,11 @@ struct MaxMinScheduleConfig {
   int u_warmup_steps = 100;
   int u_freeze_last_steps = 200;
   int u_update_every = 10;
-  double u_settle_frac = 0.4;       ///< Fraction of `u_update_every` skipped while `theta` relaxes
+  double u_settle_frac = 0.4;  ///< Fraction of `u_update_every` skipped while `theta` relaxes
   double u_lr = 0.2;
-  double u_lr_decay = 0.0;          ///< `lr_m = u_lr / (1 + u_lr_decay * m)`
+  double u_lr_decay = 0.0;  ///< `lr_m = u_lr / (1 + u_lr_decay * m)`
   double u_max_step_angle = 0.15;
-  double u_ema_decay = 0.0;         ///< `> 0` blends block mean into EMA with decay `beta`
+  double u_ema_decay = 0.0;  ///< `> 0` blends block mean into EMA with decay `beta`
   StiefelGradMode grad_mode = StiefelGradMode::kEulerLagrange;
   StiefelRetraction retraction = StiefelRetraction::kCayley;
 };
@@ -934,9 +892,7 @@ std::pair<double, double> clipped_signed_logmeanexp(const double* signs,
                                                     double clip_scale,
                                                     bool clip_from_median = true);
 
-bool prepare_normalized_smc_weights(const double* smc_weights,
-                                    std::size_t B,
-                                    std::vector<double>& p_norm_out);
+bool prepare_normalized_smc_weights(const double* smc_weights, std::size_t B, std::vector<double>& p_norm_out);
 
 }  // namespace detail
 

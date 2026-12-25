@@ -31,20 +31,22 @@ using namespace ferminet::opt;
 using namespace ferminet::cuda;
 using namespace ferminet::cuda::opt;
 
-#define REQUIRE_TRUE(cond, msg)                                                          \
-  do {                                                                                   \
-    if (!(cond)) {                                                                       \
-      std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));             \
-      std::exit(1);                                                                      \
-    }                                                                                    \
+#define REQUIRE_TRUE(cond, msg)                                              \
+  do {                                                                       \
+    if (!(cond)) {                                                           \
+      std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
+      std::exit(1);                                                          \
+    }                                                                        \
   } while (0)
 
 double max_abs_diff(const double* a, const double* b, std::size_t n) {
   double m = 0.0;
   for (std::size_t i = 0; i < n; ++i) {
     const double d = std::abs(a[i] - b[i]);
-    if (!std::isfinite(d)) return std::numeric_limits<double>::infinity();
-    if (d > m) m = d;
+    if (!std::isfinite(d))
+      return std::numeric_limits<double>::infinity();
+    if (d > m)
+      m = d;
   }
   return m;
 }
@@ -55,14 +57,16 @@ std::vector<double> download_as_f64(CudaContext& ctx, const DeviceBuffer<T>& buf
   buf.download(tmp.data(), buf.size(), ctx.stream());
   ctx.synchronize();
   std::vector<double> out(tmp.size());
-  for (std::size_t i = 0; i < tmp.size(); ++i) out[i] = static_cast<double>(tmp[i]);
+  for (std::size_t i = 0; i < tmp.size(); ++i)
+    out[i] = static_cast<double>(tmp[i]);
   return out;
 }
 
 template <typename T>
 DeviceBuffer<T> upload_from_f64(CudaContext& ctx, const std::vector<double>& src) {
   std::vector<T> tmp(src.size());
-  for (std::size_t i = 0; i < src.size(); ++i) tmp[i] = static_cast<T>(src[i]);
+  for (std::size_t i = 0; i < src.size(); ++i)
+    tmp[i] = static_cast<T>(src[i]);
   DeviceBuffer<T> buf;
   buf.upload(tmp.data(), tmp.size(), ctx.stream());
   return buf;
@@ -109,16 +113,19 @@ SyntheticEkProblem make_synthetic_ek_problem(std::uint64_t seed) {
 
   core::PCG64 rng(seed);
   prob.init_p.resize(prob.P);
-  for (double& x : prob.init_p) x = 0.2 * rng.normal();
+  for (double& x : prob.init_p)
+    x = 0.2 * rng.normal();
 
   auto make_spd = [&](std::size_t n) {
     std::vector<double> M(n * n, 0.0);
     std::vector<double> R(n * n, 0.0);
-    for (double& v : R) v = rng.normal();
+    for (double& v : R)
+      v = rng.normal();
     for (std::size_t i = 0; i < n; ++i) {
       for (std::size_t j = 0; j < n; ++j) {
         double s = (i == j) ? 0.5 : 0.0;
-        for (std::size_t k = 0; k < n; ++k) s += R[i * n + k] * R[j * n + k] / static_cast<double>(n);
+        for (std::size_t k = 0; k < n; ++k)
+          s += R[i * n + k] * R[j * n + k] / static_cast<double>(n);
         M[i * n + j] = s;
       }
     }
@@ -129,7 +136,8 @@ SyntheticEkProblem make_synthetic_ek_problem(std::uint64_t seed) {
   prob.A1 = make_spd(6);
   prob.G1 = make_spd(4);
   prob.diag2.resize(18);
-  for (double& d : prob.diag2) d = 0.2 + std::abs(rng.normal());
+  for (double& d : prob.diag2)
+    d = 0.2 + std::abs(rng.normal());
   return prob;
 }
 
@@ -162,13 +170,10 @@ SyntheticKfacGpu<T> upload_synthetic_kfac(CudaContext& ctx, const SyntheticEkPro
 
 void test_config_and_schedule() {
   FermiNetConfig def_cfg;
-  REQUIRE_TRUE(!def_cfg.optim.robust.any_enabled(),
-               "Default RobustOptConfig must have all features disabled");
+  REQUIRE_TRUE(!def_cfg.optim.robust.any_enabled(), "Default RobustOptConfig must have all features disabled");
   def_cfg.sync_subconfigs();
-  REQUIRE_TRUE(!def_cfg.optim.spring.robust.any_enabled(),
-               "Default SpringConfig.robust must be disabled");
-  REQUIRE_TRUE(!def_cfg.optim.ekspring.robust.any_enabled(),
-               "Default EkSpringConfig.robust must be disabled");
+  REQUIRE_TRUE(!def_cfg.optim.spring.robust.any_enabled(), "Default SpringConfig.robust must be disabled");
+  REQUIRE_TRUE(!def_cfg.optim.ekspring.robust.any_enabled(), "Default EkSpringConfig.robust must be disabled");
 
   FermiNetConfig cfg = presets::make_atom("He");
   cfg.optim.optimizer = "spring";
@@ -213,8 +218,7 @@ void test_config_and_schedule() {
   REQUIRE_TRUE(std::abs(rt.optim.robust.prime_c0 - 0.3) < 1e-12, "JSON round-trip prime_c0");
   REQUIRE_TRUE(rt.optim.robust.fs_sgld == true, "JSON round-trip fs_sgld");
   REQUIRE_TRUE(std::abs(rt.optim.robust.fs_sgld_sigma0 - 0.4) < 1e-12, "JSON round-trip sigma0");
-  REQUIRE_TRUE(rt.optim.robust.sgdr_cycles == 3 && rt.optim.robust.sgdr_best_restore == true,
-               "JSON round-trip sgdr");
+  REQUIRE_TRUE(rt.optim.robust.sgdr_cycles == 3 && rt.optim.robust.sgdr_best_restore == true, "JSON round-trip sgdr");
   REQUIRE_TRUE(rt.optim.spring.robust.ps_clip && rt.optim.ekspring.robust.ms_sr,
                "sync_subconfigs must propagate robust config to spring & ekspring");
 
@@ -290,13 +294,17 @@ void test_ps_clip_and_adaptive_var(CudaContext& ctx) {
   core::PCG64 rng(202601);
 
   std::vector<double> p0(P), O_clean(B * P), E_clean(B);
-  for (double& x : p0) x = 0.1 * rng.normal();
-  for (double& x : O_clean) x = rng.normal();
-  for (std::size_t b = 0; b < B; ++b) E_clean[b] = -2.9 + 0.1 * rng.normal();
+  for (double& x : p0)
+    x = 0.1 * rng.normal();
+  for (double& x : O_clean)
+    x = rng.normal();
+  for (std::size_t b = 0; b < B; ++b)
+    E_clean[b] = -2.9 + 0.1 * rng.normal();
 
   // 2a. Strict Zero-Variance Preservation at Eigenstates (`E_L == const` with 1000x score outlier!)
   std::vector<double> O_spike = O_clean;
-  for (std::size_t j = 0; j < P; ++j) O_spike[0 * P + j] *= 1000.0;  // huge nodal 1/Psi spike!
+  for (std::size_t j = 0; j < P; ++j)
+    O_spike[0 * P + j] *= 1000.0;  // huge nodal 1/Psi spike!
   std::vector<double> E_const(B, -2.903724);
 
   for (double gauge_w : {0.0, 1.0}) {
@@ -323,10 +331,10 @@ void test_ps_clip_and_adaptive_var(CudaContext& ctx) {
     REQUIRE_TRUE(max_abs_diff(p_out.data(), p0.data(), P) < 1e-13,
                  "PS-Clip SPRING must strictly preserve zero variance at eigenstates");
     double phi_max = 0.0;
-    for (double v : ost.phi) phi_max = std::max(phi_max, std::abs(v));
+    for (double v : ost.phi)
+      phi_max = std::max(phi_max, std::abs(v));
     REQUIRE_TRUE(phi_max < 1e-13, "PS-Clip SPRING phi must be 0 at eigenstates");
-    REQUIRE_TRUE(st.ps_clip_ess_ratio >= 0.85 - 1e-9,
-                 "PS-Clip ESS safeguard must keep ESS/B >= 0.85");
+    REQUIRE_TRUE(st.ps_clip_ess_ratio >= 0.85 - 1e-9, "PS-Clip ESS safeguard must keep ESS/B >= 0.85");
   }
 
   // 2b. Exact Algebraic Equivalence: PS-Clip fast O(B^2) `(I - u u^T) Q` vs explicit weighted SPRING
@@ -337,7 +345,8 @@ void test_ps_clip_and_adaptive_var(CudaContext& ctx) {
     // Compute exact Huber-IRLS weights independently on host (with beta=0 so D_t = I):
     std::vector<double> mu_raw(P, 0.0);
     for (std::size_t b = 0; b < B; ++b)
-      for (std::size_t j = 0; j < P; ++j) mu_raw[j] += O_spike[b * P + j] / static_cast<double>(B);
+      for (std::size_t j = 0; j < P; ++j)
+        mu_raw[j] += O_spike[b * P + j] / static_cast<double>(B);
     std::vector<double> s_norm(B, 0.0);
     for (std::size_t b = 0; b < B; ++b) {
       double s2 = 0.0;
@@ -352,16 +361,19 @@ void test_ps_clip_and_adaptive_var(CudaContext& ctx) {
       const std::size_t h = v.size() / 2;
       std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(h), v.end());
       double m = v[h];
-      if (v.size() % 2 == 0) m = 0.5 * (m + *std::max_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(h)));
+      if (v.size() % 2 == 0)
+        m = 0.5 * (m + *std::max_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(h)));
       return m;
     };
     const double med_e = med(E_spike);
     double tv_e = 0.0;
-    for (double e : E_spike) tv_e += std::abs(e - med_e) / static_cast<double>(B);
+    for (double e : E_spike)
+      tv_e += std::abs(e - med_e) / static_cast<double>(B);
     const double tau_e = 5.0 * tv_e;
     const double med_s = med(s_norm);
     std::vector<double> dev_s(B);
-    for (std::size_t b = 0; b < B; ++b) dev_s[b] = std::abs(s_norm[b] - med_s);
+    for (std::size_t b = 0; b < B; ++b)
+      dev_s[b] = std::abs(s_norm[b] - med_s);
     const double mad_s = std::max(med(dev_s), 1e-6 * med_s);
     const double tau_s = med_s + 5.0 * 1.4826 * mad_s;
     std::vector<double> p_tilde(B, 0.0);
@@ -373,7 +385,8 @@ void test_ps_clip_and_adaptive_var(CudaContext& ctx) {
       p_tilde[b] = wo * we;
       wsum += p_tilde[b];
     }
-    for (double& w : p_tilde) w /= wsum;
+    for (double& w : p_tilde)
+      w /= wsum;
 
     for (double gauge_w : {0.0, 1.0}) {
       SpringConfig cfg_ps;
@@ -405,8 +418,7 @@ void test_ps_clip_and_adaptive_var(CudaContext& ctx) {
       opt_ps.init(ctx, P, dp_ps.data());
       opt_ref.init(ctx, P, dp_ref.data());
       const auto st_ps = opt_ps.step_inplace(ctx, dp_ps.data(), dO_ps.matrix_view(B, P), dE.data());
-      const auto st_ref =
-          opt_ref.step_inplace(ctx, dp_ref.data(), dO_ref.matrix_view(B, P), dE.data(), dw_ref.data());
+      const auto st_ref = opt_ref.step_inplace(ctx, dp_ref.data(), dO_ref.matrix_view(B, P), dE.data(), dw_ref.data());
       const auto p_ps = download_as_f64(ctx, dp_ps);
       const auto p_ref = download_as_f64(ctx, dp_ref);
       const double err = max_abs_diff(p_ps.data(), p_ref.data(), P);
@@ -441,8 +453,10 @@ void test_ps_clip_and_adaptive_var(CudaContext& ctx) {
     const auto kfac_gpu = upload_synthetic_kfac<double>(ctx, prob);
     const std::size_t r = 32;
     std::vector<double> O_sub(r * prob.P);
-    for (double& v : O_sub) v = rng.normal();
-    for (std::size_t j = 0; j < prob.P; ++j) O_sub[0 * prob.P + j] *= 1000.0;  // outlier row!
+    for (double& v : O_sub)
+      v = rng.normal();
+    for (std::size_t j = 0; j < prob.P; ++j)
+      O_sub[0 * prob.P + j] *= 1000.0;  // outlier row!
     std::vector<double> g_zero(prob.P, 0.0);
 
     EkSpringConfig ecfg;
@@ -461,9 +475,8 @@ void test_ps_clip_and_adaptive_var(CudaContext& ctx) {
     ekopt.warmup_curvature(ctx, kfac_gpu.inputs, true);
     EkSpringStepHooks<double> hooks{};
     hooks.d_sub_local_energy = dE.data();
-    const auto st = ekopt.step_from_subsample(
-        ctx, dp.data(), dg.data(), dO.matrix_view(r, prob.P), kfac_gpu.inputs, B, -2.903724, 0.0,
-        false, {}, 0, {}, {}, hooks);
+    const auto st = ekopt.step_from_subsample(ctx, dp.data(), dg.data(), dO.matrix_view(r, prob.P), kfac_gpu.inputs, B,
+                                              -2.903724, 0.0, false, {}, 0, {}, {}, hooks);
     const auto p_out = download_as_f64(ctx, dp);
     REQUIRE_TRUE(!st.nan_rolled_back && max_abs_diff(p_out.data(), prob.init_p.data(), prob.P) == 0.0,
                  "PS-Clip EK-SPRING must strictly preserve zero variance at eigenstates");
@@ -487,7 +500,8 @@ void test_ps_clip_and_adaptive_var(CudaContext& ctx) {
       lam_low = st.damping;
     }
     std::vector<double> E_noisy = E_clean;
-    for (std::size_t b = 0; b < B; ++b) E_noisy[b] = -2.9 + 10.0 * rng.normal();
+    for (std::size_t b = 0; b < B; ++b)
+      E_noisy[b] = -2.9 + 10.0 * rng.normal();
     for (int s = 0; s < 3; ++s) {
       auto dO = upload_from_f64<double>(ctx, O_clean);
       auto dE = upload_from_f64<double>(ctx, E_noisy);
@@ -497,17 +511,19 @@ void test_ps_clip_and_adaptive_var(CudaContext& ctx) {
     REQUIRE_TRUE(lam_high > 5.0 * lam_low,
                  "GpuSpringOptimizer persistent AdaptiveVarState must raise damping on variance spike");
     const auto st_dl = opt.download_state(ctx);
-    REQUIRE_TRUE(st_dl.adaptive_var.initialized &&
-                     st_dl.adaptive_var.ema_energy_var > st_dl.adaptive_var.ref_energy_var,
-                 "SpringState download must preserve AdaptiveVarState");
+    REQUIRE_TRUE(
+        st_dl.adaptive_var.initialized && st_dl.adaptive_var.ema_energy_var > st_dl.adaptive_var.ref_energy_var,
+        "SpringState download must preserve AdaptiveVarState");
   }
 
   // 2e. Complex SPRING PS-Clip: zero-variance preservation + exact algebraic parity vs explicit
   //     weighted complex SPRING (both WITH and WITHOUT 2x2 complex gauge lock!)
   {
     std::vector<double> O_re(B * P), O_im(B * P), E_re(B), E_im(B);
-    for (double& x : O_re) x = rng.normal();
-    for (double& x : O_im) x = rng.normal();
+    for (double& x : O_re)
+      x = rng.normal();
+    for (double& x : O_im)
+      x = rng.normal();
     for (std::size_t j = 0; j < P; ++j) {
       O_re[0 * P + j] *= 800.0;
       O_im[0 * P + j] *= 800.0;
@@ -535,8 +551,8 @@ void test_ps_clip_and_adaptive_var(CudaContext& ctx) {
       auto dEr = upload_from_f64<double>(ctx, std::vector<double>(B, -2.903724));
       auto dEi = upload_from_f64<double>(ctx, std::vector<double>(B, 0.0));
       opt.init(ctx, P, dp.data());
-      const auto st = opt.step_complex_inplace(ctx, dp.data(), dOr.matrix_view(B, P),
-                                               dOi.matrix_view(B, P), dEr.data(), dEi.data());
+      const auto st = opt.step_complex_inplace(ctx, dp.data(), dOr.matrix_view(B, P), dOi.matrix_view(B, P), dEr.data(),
+                                               dEi.data());
       const auto p_out = download_as_f64(ctx, dp);
       REQUIRE_TRUE(!st.nan_rolled_back && max_abs_diff(p_out.data(), p0.data(), P) < 1e-13,
                    "Complex PS-Clip SPRING must strictly preserve zero variance at eigenstates");
@@ -573,11 +589,13 @@ void test_ps_clip_and_adaptive_var(CudaContext& ctx) {
       const double med_er = med(E_re);
       const double med_ei = med(E_im);
       double tv = 0.0;
-      for (std::size_t b = 0; b < B; ++b) tv += std::hypot(E_re[b] - med_er, E_im[b] - med_ei) / static_cast<double>(B);
+      for (std::size_t b = 0; b < B; ++b)
+        tv += std::hypot(E_re[b] - med_er, E_im[b] - med_ei) / static_cast<double>(B);
       const double tau_e = 5.0 * tv;
       const double med_s = med(s_norm);
       std::vector<double> dev_s(B);
-      for (std::size_t b = 0; b < B; ++b) dev_s[b] = std::abs(s_norm[b] - med_s);
+      for (std::size_t b = 0; b < B; ++b)
+        dev_s[b] = std::abs(s_norm[b] - med_s);
       const double mad_s = std::max(med(dev_s), 1e-6 * med_s);
       const double tau_s = med_s + 5.0 * 1.4826 * mad_s;
       std::vector<double> p_tilde(B, 0.0);
@@ -589,7 +607,8 @@ void test_ps_clip_and_adaptive_var(CudaContext& ctx) {
         p_tilde[b] = wo * we;
         wsum += p_tilde[b];
       }
-      for (double& w : p_tilde) w /= wsum;
+      for (double& w : p_tilde)
+        w /= wsum;
 
       for (double gauge_w : {0.0, 1.0}) {
         SpringConfig cfg_ps;
@@ -624,9 +643,9 @@ void test_ps_clip_and_adaptive_var(CudaContext& ctx) {
 
         const auto st_ps = opt_ps.step_complex_inplace(ctx, dp_ps.data(), dOr_ps.matrix_view(B, P),
                                                        dOi_ps.matrix_view(B, P), dEr.data(), dEi.data());
-        const auto st_ref = opt_ref.step_complex_inplace(ctx, dp_ref.data(), dOr_ref.matrix_view(B, P),
-                                                         dOi_ref.matrix_view(B, P), dEr.data(), dEi.data(),
-                                                         dw_ref.data());
+        const auto st_ref =
+            opt_ref.step_complex_inplace(ctx, dp_ref.data(), dOr_ref.matrix_view(B, P), dOi_ref.matrix_view(B, P),
+                                         dEr.data(), dEi.data(), dw_ref.data());
         const auto p_ps = download_as_f64(ctx, dp_ps);
         const auto p_ref = download_as_f64(ctx, dp_ref);
         REQUIRE_TRUE(!st_ps.nan_rolled_back && !st_ref.nan_rolled_back, "Complex PS-Clip parity finite");
@@ -644,7 +663,8 @@ void test_ps_clip_and_adaptive_var(CudaContext& ctx) {
       O_unif_norm[b * P + (b % P)] = (b % 2 == 0) ? 1.0 : -1.0;
     }
     std::vector<double> w_nonunif(B, 1.0);
-    for (std::size_t b = 0; b < B; ++b) w_nonunif[b] = 0.5 + 1.5 * static_cast<double>(b) / static_cast<double>(B);
+    for (std::size_t b = 0; b < B; ++b)
+      w_nonunif[b] = 0.5 + 1.5 * static_cast<double>(b) / static_cast<double>(B);
     std::vector<double> E_nu = E_clean;
     E_nu[3] = -2.9 + 300.0;
 
@@ -660,8 +680,7 @@ void test_ps_clip_and_adaptive_var(CudaContext& ctx) {
     auto dE_nu = upload_from_f64<double>(ctx, E_nu);
     auto dW_nu = upload_from_f64<double>(ctx, w_nonunif);
     opt_nu.init(ctx, P, dp_nu.data());
-    const auto st_nu = opt_nu.step_inplace(ctx, dp_nu.data(), dO_nu.matrix_view(B, P),
-                                           dE_nu.data(), dW_nu.data());
+    const auto st_nu = opt_nu.step_inplace(ctx, dp_nu.data(), dO_nu.matrix_view(B, P), dE_nu.data(), dW_nu.data());
     REQUIRE_TRUE(!st_nu.nan_rolled_back && std::isfinite(st_nu.step_norm) && st_nu.ps_clip_ess_ratio > 0.0,
                  "PS-Clip with non-uniform incoming weights and MAD(s)==0 must be finite and safe");
   }
@@ -687,13 +706,11 @@ void test_ps_clip_and_adaptive_var(CudaContext& ctx) {
     opt_dense.init(ctx, P, dp_d.data());
     opt_shard.init(ctx, P, dp_s.data());
 
-    GpuScoreColumnShardFn<double> shard_fn = [&](CudaContext& c, std::size_t col_off,
-                                                 std::size_t num_cols,
+    GpuScoreColumnShardFn<double> shard_fn = [&](CudaContext& c, std::size_t col_off, std::size_t num_cols,
                                                  DeviceMatrixView<double> dst) {
-      FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(dst.data(), dst.ld() * sizeof(double),
-                                            dO_full.data() + col_off, P * sizeof(double),
-                                            num_cols * sizeof(double), B,
-                                            cudaMemcpyDeviceToDevice, c.stream()));
+      FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(dst.data(), dst.ld() * sizeof(double), dO_full.data() + col_off,
+                                            P * sizeof(double), num_cols * sizeof(double), B, cudaMemcpyDeviceToDevice,
+                                            c.stream()));
     };
     for (int s = 0; s < 2; ++s) {
       auto dO_d = upload_from_f64<double>(ctx, O_spike);
@@ -706,7 +723,9 @@ void test_ps_clip_and_adaptive_var(CudaContext& ctx) {
                  "Sharded SPRING PS-Clip must match dense SPRING PS-Clip to < 1e-10 across multi-step EMA");
   }
 
-  std::printf("[PASS] 2. #1 PS-Clip (zero-variance, exact parity, complex, sharded, MAD=0, EK-SPRING) & SPRING AdaptiveVarState\n");
+  std::printf(
+      "[PASS] 2. #1 PS-Clip (zero-variance, exact parity, complex, sharded, MAD=0, EK-SPRING) & SPRING "
+      "AdaptiveVarState\n");
 }
 
 // =============================================================================
@@ -719,9 +738,12 @@ void test_ms_sr_and_prime_momentum(CudaContext& ctx) {
   core::PCG64 rng(202603);
 
   std::vector<double> p0(P), O(B * P), E(B);
-  for (double& x : p0) x = 0.1 * rng.normal();
-  for (double& x : O) x = rng.normal();
-  for (std::size_t b = 0; b < B; ++b) E[b] = -3.0 + 0.3 * rng.normal();
+  for (double& x : p0)
+    x = 0.1 * rng.normal();
+  for (double& x : O)
+    x = rng.normal();
+  for (std::size_t b = 0; b < B; ++b)
+    E[b] = -3.0 + 0.3 * rng.normal();
 
   // 3a. SPRING MS-SR (both exact LOO QP and GCV fallback) + gauge lock + zero-variance
   for (bool use_gcv : {false, true}) {
@@ -763,14 +785,15 @@ void test_ms_sr_and_prime_momentum(CudaContext& ctx) {
                  "PRIME-SR rho_range must be in [0, 1]");
     REQUIRE_TRUE(st1.prime_d_eff > 0.0 && st1.prime_d_eff <= static_cast<double>(B) + 1e-9,
                  "PRIME-SR d_eff must be in (0, B]");
-    REQUIRE_TRUE(st1.prime_cos_theta > 0.3,
-                 "PRIME-SR aligned step must have positive cos_theta");
+    REQUIRE_TRUE(st1.prime_cos_theta > 0.3, "PRIME-SR aligned step must have positive cos_theta");
 
     // Step 2: FLIP energy residual sign -> cos_theta < -0.1 -> immediate FS momentum restart!
     std::vector<double> E_flip(B);
     double e_mean = 0.0;
-    for (double e : E) e_mean += e / static_cast<double>(B);
-    for (std::size_t b = 0; b < B; ++b) E_flip[b] = e_mean - (E[b] - e_mean);
+    for (double e : E)
+      e_mean += e / static_cast<double>(B);
+    for (std::size_t b = 0; b < B; ++b)
+      E_flip[b] = e_mean - (E[b] - e_mean);
     {
       auto dO = upload_from_f64<double>(ctx, O);
       auto dE = upload_from_f64<double>(ctx, E_flip);
@@ -788,15 +811,18 @@ void test_ms_sr_and_prime_momentum(CudaContext& ctx) {
     const auto kfac_gpu = upload_synthetic_kfac<double>(ctx, prob);
     const std::size_t r = 32;
     std::vector<double> O_sub(r * prob.P);
-    for (double& v : O_sub) v = rng.normal();
+    for (double& v : O_sub)
+      v = rng.normal();
     // Create gradient in range of O_sub so `A_r g_tilde` is strongly non-zero:
     std::vector<double> g_pos(prob.P, 0.0);
     for (std::size_t i = 0; i < r; ++i) {
       const double wi = (i % 2 == 0) ? 0.1 : -0.1;
-      for (std::size_t j = 0; j < prob.P; ++j) g_pos[j] += wi * O_sub[i * prob.P + j];
+      for (std::size_t j = 0; j < prob.P; ++j)
+        g_pos[j] += wi * O_sub[i * prob.P + j];
     }
     std::vector<double> g_neg(prob.P);
-    for (std::size_t j = 0; j < prob.P; ++j) g_neg[j] = -g_pos[j];
+    for (std::size_t j = 0; j < prob.P; ++j)
+      g_neg[j] = -g_pos[j];
 
     EkSpringConfig ecfg;
     ecfg.lr = {0.05, 0.0, 10000.0};
@@ -844,9 +870,12 @@ void test_ms_sr_and_prime_momentum(CudaContext& ctx) {
     const auto kfac_gpu = upload_synthetic_kfac<double>(ctx, prob);
     const std::size_t r = 32;
     std::vector<double> O_sub(r * prob.P), g(prob.P);
-    for (double& v : O_sub) v = rng.normal();
-    for (std::size_t j = 0; j < prob.P; ++j) O_sub[0 * prob.P + j] *= 500.0;  // triggers PS-Clip!
-    for (double& v : g) v = 0.05 * rng.normal();
+    for (double& v : O_sub)
+      v = rng.normal();
+    for (std::size_t j = 0; j < prob.P; ++j)
+      O_sub[0 * prob.P + j] *= 500.0;  // triggers PS-Clip!
+    for (double& v : g)
+      v = 0.05 * rng.normal();
 
     EkSpringConfig ecfg;
     ecfg.lr = {0.02, 0.0, 10000.0};
@@ -866,20 +895,16 @@ void test_ms_sr_and_prime_momentum(CudaContext& ctx) {
     GpuEkSpringOptimizer<double> ekopt(ecfg, prob.blocks, prob.P, &ctx, dp.data());
     ekopt.warmup_curvature(ctx, kfac_gpu.inputs, true);
 
-    GpuLogPsiAtParamsFn<double> linear_log_psi = [&](CudaContext& c, const double* d_p_try,
-                                                     double* d_lp_out) {
-      blas::gemv<double>(c, blas::Transpose::kNoTrans, r, prob.P, 1.0, dO_const.data(), prob.P,
-                         d_p_try, 0.0, d_lp_out);
+    GpuLogPsiAtParamsFn<double> linear_log_psi = [&](CudaContext& c, const double* d_p_try, double* d_lp_out) {
+      blas::gemv<double>(c, blas::Transpose::kNoTrans, r, prob.P, 1.0, dO_const.data(), prob.P, d_p_try, 0.0, d_lp_out);
     };
     // Step 0 seeds carried velocity; Step 1 executes the full cross-step geodesic + guard!
     auto dO0 = upload_from_f64<double>(ctx, O_sub);
-    const auto st0 = ekopt.step_from_subsample(
-        ctx, dp.data(), dg.data(), dO0.matrix_view(r, prob.P), kfac_gpu.inputs, B, -10.0, 0.1,
-        false, {}, 0, linear_log_psi);
+    const auto st0 = ekopt.step_from_subsample(ctx, dp.data(), dg.data(), dO0.matrix_view(r, prob.P), kfac_gpu.inputs,
+                                               B, -10.0, 0.1, false, {}, 0, linear_log_psi);
     auto dO1 = upload_from_f64<double>(ctx, O_sub);
-    const auto st1 = ekopt.step_from_subsample(
-        ctx, dp.data(), dg.data(), dO1.matrix_view(r, prob.P), kfac_gpu.inputs, B, -10.0, 0.1,
-        false, {}, 0, linear_log_psi);
+    const auto st1 = ekopt.step_from_subsample(ctx, dp.data(), dg.data(), dO1.matrix_view(r, prob.P), kfac_gpu.inputs,
+                                               B, -10.0, 0.1, false, {}, 0, linear_log_psi);
     REQUIRE_TRUE(!st0.nan_rolled_back && !st1.nan_rolled_back && std::isfinite(st1.rnc.defect),
                  "EK-SPRING geodesic guard with MS-SR + PS-Clip must stay finite");
     REQUIRE_TRUE(st1.rnc.backtracks == 0 && st1.rnc.defect < 1.0e-8,
@@ -899,20 +924,25 @@ void test_fs_sgld_exact_radius_and_zero_leakage(CudaContext& ctx) {
   core::PCG64 rng(202604);
 
   std::vector<double> p0(P), O(B * P), E(B);
-  for (double& x : p0) x = 0.1 * rng.normal();
-  for (double& x : O) x = rng.normal();
-  for (std::size_t b = 0; b < B; ++b) E[b] = -3.0 + 0.2 * rng.normal();
+  for (double& x : p0)
+    x = 0.1 * rng.normal();
+  for (double& x : O)
+    x = rng.normal();
+  for (std::size_t b = 0; b < B; ++b)
+    E[b] = -3.0 + 0.2 * rng.normal();
 
   // Compute exact centered O_bar on host for verifying `||O_bar * delta_noise||_2`:
   std::vector<double> mu(P, 0.0);
   for (std::size_t b = 0; b < B; ++b)
-    for (std::size_t j = 0; j < P; ++j) mu[j] += O[b * P + j] / static_cast<double>(B);
+    for (std::size_t j = 0; j < P; ++j)
+      mu[j] += O[b * P + j] / static_cast<double>(B);
   auto exact_fs_norm = [&](const std::vector<double>& dtheta) {
     double sq = 0.0;
     const double inv_sqrt_b = 1.0 / std::sqrt(static_cast<double>(B));
     for (std::size_t b = 0; b < B; ++b) {
       double dot = 0.0;
-      for (std::size_t j = 0; j < P; ++j) dot += (O[b * P + j] - mu[j]) * dtheta[j];
+      for (std::size_t j = 0; j < P; ++j)
+        dot += (O[b * P + j] - mu[j]) * dtheta[j];
       const double ob = inv_sqrt_b * dot;
       sq += ob * ob;
     }
@@ -945,8 +975,7 @@ void test_fs_sgld_exact_radius_and_zero_leakage(CudaContext& ctx) {
     opt_sgld.init(ctx, P, dp_sgld.data());
 
     const auto st_det = opt_det.step_inplace(ctx, dp_det.data(), dO_det.matrix_view(B, P), dE.data());
-    const auto st_sgld =
-        opt_sgld.step_inplace(ctx, dp_sgld.data(), dO_sgld.matrix_view(B, P), dE.data());
+    const auto st_sgld = opt_sgld.step_inplace(ctx, dp_sgld.data(), dO_sgld.matrix_view(B, P), dE.data());
     const auto p_det = download_as_f64(ctx, dp_det);
     const auto p_sgld = download_as_f64(ctx, dp_sgld);
     const auto s_det = opt_det.download_state(ctx);
@@ -957,11 +986,11 @@ void test_fs_sgld_exact_radius_and_zero_leakage(CudaContext& ctx) {
                  "SPRING FS-SGLD MUST NOT leak noise into stored momentum buffer phi");
     // 2) Exact target FS norm `||O_bar * (theta_sgld - theta_det)||_2 == sigma0 * sqrt(nc_t)`!
     std::vector<double> d_noise(P);
-    for (std::size_t j = 0; j < P; ++j) d_noise[j] = p_sgld[j] - p_det[j];
+    for (std::size_t j = 0; j < P; ++j)
+      d_noise[j] = p_sgld[j] - p_det[j];
     const double expected_r = 0.4 * std::sqrt(1.0e-3);
     const double actual_fs_r = exact_fs_norm(d_noise);
-    REQUIRE_TRUE(std::abs(st_sgld.fs_sgld_radius - expected_r) < 1e-12,
-                 "SPRING FS-SGLD stats.fs_sgld_radius mismatch");
+    REQUIRE_TRUE(std::abs(st_sgld.fs_sgld_radius - expected_r) < 1e-12, "SPRING FS-SGLD stats.fs_sgld_radius mismatch");
     REQUIRE_TRUE(std::abs(actual_fs_r - expected_r) < 1.0e-10,
                  "SPRING FS-SGLD noise must have EXACT target Fubini-Study norm");
     (void)st_det;
@@ -971,12 +1000,9 @@ void test_fs_sgld_exact_radius_and_zero_leakage(CudaContext& ctx) {
     opt_sgld.set_step_count(80);
     auto dO_det2 = upload_from_f64<double>(ctx, O);
     auto dO_sgld2 = upload_from_f64<double>(ctx, O);
-    const auto st_p_det =
-        opt_det.step_inplace(ctx, dp_det.data(), dO_det2.matrix_view(B, P), dE.data());
-    const auto st_p_sgld =
-        opt_sgld.step_inplace(ctx, dp_sgld.data(), dO_sgld2.matrix_view(B, P), dE.data());
-    REQUIRE_TRUE(st_p_sgld.fs_sgld_radius == 0.0,
-                 "SPRING FS-SGLD polish phase must have 0 noise radius");
+    const auto st_p_det = opt_det.step_inplace(ctx, dp_det.data(), dO_det2.matrix_view(B, P), dE.data());
+    const auto st_p_sgld = opt_sgld.step_inplace(ctx, dp_sgld.data(), dO_sgld2.matrix_view(B, P), dE.data());
+    REQUIRE_TRUE(st_p_sgld.fs_sgld_radius == 0.0, "SPRING FS-SGLD polish phase must have 0 noise radius");
     (void)st_p_det;
   }
 
@@ -986,8 +1012,10 @@ void test_fs_sgld_exact_radius_and_zero_leakage(CudaContext& ctx) {
     const auto kfac_gpu = upload_synthetic_kfac<double>(ctx, prob);
     const std::size_t r = 32;
     std::vector<double> O_sub(r * prob.P), g(prob.P);
-    for (double& v : O_sub) v = rng.normal();
-    for (double& v : g) v = 0.05 * rng.normal();
+    for (double& v : O_sub)
+      v = rng.normal();
+    for (double& v : g)
+      v = 0.05 * rng.normal();
 
     for (bool force_path_2b : {false, true}) {
       EkSpringConfig ecfg_det;
@@ -1020,11 +1048,10 @@ void test_fs_sgld_exact_radius_and_zero_leakage(CudaContext& ctx) {
         h_sgld.reusable_subsample_scores = dO_sgld.matrix_view(r, prob.P);
       }
 
-      ek_det.step_from_subsample(ctx, dp_det.data(), dg.data(), dO_det.matrix_view(r, prob.P),
-                                 kfac_gpu.inputs, B, -10.0, 0.1, false, {}, 0, {}, {}, h_det);
-      const auto st_sg = ek_sgld.step_from_subsample(
-          ctx, dp_sgld.data(), dg.data(), dO_sgld.matrix_view(r, prob.P), kfac_gpu.inputs, B,
-          -10.0, 0.1, false, {}, 0, {}, {}, h_sgld);
+      ek_det.step_from_subsample(ctx, dp_det.data(), dg.data(), dO_det.matrix_view(r, prob.P), kfac_gpu.inputs, B,
+                                 -10.0, 0.1, false, {}, 0, {}, {}, h_det);
+      const auto st_sg = ek_sgld.step_from_subsample(ctx, dp_sgld.data(), dg.data(), dO_sgld.matrix_view(r, prob.P),
+                                                     kfac_gpu.inputs, B, -10.0, 0.1, false, {}, 0, {}, {}, h_sgld);
 
       const auto p_det = download_as_f64(ctx, dp_det);
       const auto p_sg = download_as_f64(ctx, dp_sgld);
@@ -1054,15 +1081,13 @@ void test_fs_sgld_exact_radius_and_zero_leakage(CudaContext& ctx) {
       ek_pol_sgld.warmup_curvature(ctx, kfac_gpu.inputs, true);
       ek_pol_det.set_step_count(80);
       ek_pol_sgld.set_step_count(80);
-      ek_pol_det.step_from_subsample(ctx, dp_pol1.data(), dg.data(), dO_p1.matrix_view(r, prob.P),
-                                     kfac_gpu.inputs, B, -10.0, 0.1);
-      const auto st_pol = ek_pol_sgld.step_from_subsample(
-          ctx, dp_pol2.data(), dg.data(), dO_p2.matrix_view(r, prob.P), kfac_gpu.inputs, B, -10.0,
-          0.1);
+      ek_pol_det.step_from_subsample(ctx, dp_pol1.data(), dg.data(), dO_p1.matrix_view(r, prob.P), kfac_gpu.inputs, B,
+                                     -10.0, 0.1);
+      const auto st_pol = ek_pol_sgld.step_from_subsample(ctx, dp_pol2.data(), dg.data(), dO_p2.matrix_view(r, prob.P),
+                                                          kfac_gpu.inputs, B, -10.0, 0.1);
       const auto p_pol1 = download_as_f64(ctx, dp_pol1);
       const auto p_pol2 = download_as_f64(ctx, dp_pol2);
-      REQUIRE_TRUE(st_pol.fs_sgld_radius == 0.0,
-                   "EK-SPRING FS-SGLD final SGDR polish cycle must have 0 noise");
+      REQUIRE_TRUE(st_pol.fs_sgld_radius == 0.0, "EK-SPRING FS-SGLD final SGDR polish cycle must have 0 noise");
       REQUIRE_TRUE(max_abs_diff(p_pol1.data(), p_pol2.data(), prob.P) < 1e-13,
                    "EK-SPRING FS-SGLD polish step must match deterministic SGDR step identically");
     }
@@ -1149,8 +1174,7 @@ void test_trainer_sgdr_restore_and_combined_smoke() {
     }
     // Transition into Cycle 2 (step 12, final polish cycle): MUST detect worse basin and restore!
     const auto st12 = trainer.step();
-    REQUIRE_TRUE(st12.finite && st12.opt.fs_sgld_radius == 0.0,
-                 "SGDR final polish step must be finite with 0 noise");
+    REQUIRE_TRUE(st12.finite && st12.opt.fs_sgld_radius == 0.0, "SGDR final polish step must be finite with 0 noise");
     REQUIRE_TRUE(trainer.sgdr_restores_count() >= 1,
                  "SGDR best-basin tracker MUST restore theta_best when cycle 1 landed in a worse basin");
   }
@@ -1190,18 +1214,15 @@ void test_trainer_sgdr_restore_and_combined_smoke() {
                    ("All-3 combined step non-finite for " + opt_name).c_str());
     }
     // Last step is in final polish cycle -> fs_sgld_radius must be 0:
-    REQUIRE_TRUE(hist.back().opt.fs_sgld_radius == 0.0,
-                 "Final polish cycle must have 0 FS-SGLD noise");
+    REQUIRE_TRUE(hist.back().opt.fs_sgld_radius == 0.0, "Final polish cycle must have 0 FS-SGLD noise");
 
     // Verify checkpoint save/restore compatibility with robust_meta:
-    const std::string tmp_dir =
-        (std::filesystem::temp_directory_path() / ("nf_robust_ckpt_" + opt_name)).string();
+    const std::string tmp_dir = (std::filesystem::temp_directory_path() / ("nf_robust_ckpt_" + opt_name)).string();
     std::filesystem::create_directories(tmp_dir);
     const std::string ckpt_path = trainer.save_checkpoint(tmp_dir);
     GpuTrainer<float> trainer2(cfg, gopts);
     trainer2.initialize();
-    REQUIRE_TRUE(trainer2.restore_checkpoint(ckpt_path),
-                 "Checkpoint restore failed with robust_meta");
+    REQUIRE_TRUE(trainer2.restore_checkpoint(ckpt_path), "Checkpoint restore failed with robust_meta");
     const auto s_after = trainer2.step();
     REQUIRE_TRUE(s_after.finite, "Post-restore step must be finite");
     std::filesystem::remove_all(tmp_dir);
@@ -1243,7 +1264,8 @@ void test_trainer_sgdr_restore_and_combined_smoke() {
                  "EK-SPRING ps_clip=true MUST log unbiased unweighted Born variance");
   }
 
-  std::printf("[PASS] 5. End-to-end GpuTrainer SGDR best-basin restore, unbiased EK-SPRING PS-Clip energy & all-3 smoke\n");
+  std::printf(
+      "[PASS] 5. End-to-end GpuTrainer SGDR best-basin restore, unbiased EK-SPRING PS-Clip energy & all-3 smoke\n");
 }
 
 }  // namespace
@@ -1254,8 +1276,7 @@ int main() {
     return 0;
   }
   CudaContext ctx(0, 256ULL * 1024ULL * 1024ULL, MatmulPrecision::kPedanticFp32);
-  std::printf("=== Running test_cuda_robust_spring on GPU %d: %s ===\n",
-              ctx.device_id(), ctx.props().name.c_str());
+  std::printf("=== Running test_cuda_robust_spring on GPU %d: %s ===\n", ctx.device_id(), ctx.props().name.c_str());
 
   test_config_and_schedule();
   test_ps_clip_and_adaptive_var(ctx);

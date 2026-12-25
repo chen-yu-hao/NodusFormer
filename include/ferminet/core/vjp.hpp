@@ -15,10 +15,7 @@ class LinearKfacSink {
   virtual ~LinearKfacSink() = default;
 
   /// Called with layer activation `X` (`[T, C_in]`) and unit-seed output sensitivity `dY` (`[T, C_out]`).
-  virtual void on_linear_layer(std::size_t block_idx,
-                               ConstMatrixView X,
-                               ConstMatrixView dY,
-                               bool has_bias) = 0;
+  virtual void on_linear_layer(std::size_t block_idx, ConstMatrixView X, ConstMatrixView dY, bool has_bias) = 0;
 };
 
 /// MKL-accelerated helper accumulating exact `fisher_exact` (`variance = 0.5`) Kronecker factors
@@ -56,28 +53,26 @@ void linear_vjp(ConstMatrixView X,
                 std::size_t kfac_block_idx = 0) noexcept;
 
 /// Reverse-mode VJP of `y = tanh(x)`: `dx[i] = dy[i] * (1 - tanh(x[i])^2)` (`dx` may alias `dy`).
-void tanh_vjp(const double* x, const double* dy, double* dx, std::size_t n,
-              bool accumulate_dx = false) noexcept;
+void tanh_vjp(const double* x, const double* dy, double* dx, std::size_t n, bool accumulate_dx = false) noexcept;
 
 /// Reverse-mode VJP of `y = tanh(x)` using cached forward output `y = tanh(x)` (`dx` may alias `dy`).
-void tanh_vjp_from_output(const double* y, const double* dy, double* dx, std::size_t n,
+void tanh_vjp_from_output(const double* y,
+                          const double* dy,
+                          double* dx,
+                          std::size_t n,
                           bool accumulate_dx = false) noexcept;
 
 /// Reverse-mode VJP of `y = x / (1 + exp(-x))` (`dx` may alias `dy`).
-void silu_vjp(const double* x, const double* dy, double* dx, std::size_t n,
-              bool accumulate_dx = false) noexcept;
+void silu_vjp(const double* x, const double* dy, double* dx, std::size_t n, bool accumulate_dx = false) noexcept;
 
 /// Reverse-mode VJP of `y = 0.5 * x * (1 + erf(x / sqrt(2)))` (`dx` may alias `dy`).
-void gelu_vjp(const double* x, const double* dy, double* dx, std::size_t n,
-              bool accumulate_dx = false) noexcept;
+void gelu_vjp(const double* x, const double* dy, double* dx, std::size_t n, bool accumulate_dx = false) noexcept;
 
 /// Reverse-mode VJP of `y = log(1 + exp(x))` (`dx` may alias `dy`).
-void softplus_vjp(const double* x, const double* dy, double* dx, std::size_t n,
-                  bool accumulate_dx = false) noexcept;
+void softplus_vjp(const double* x, const double* dy, double* dx, std::size_t n, bool accumulate_dx = false) noexcept;
 
 /// Reverse-mode VJP of `y = exp(x)` (`dx` may alias `dy`).
-void exp_vjp(const double* x, const double* dy, double* dx, std::size_t n,
-             bool accumulate_dx = false) noexcept;
+void exp_vjp(const double* x, const double* dy, double* dx, std::size_t n, bool accumulate_dx = false) noexcept;
 
 /// Reverse-mode VJP of `Y = LayerNorm(X; gamma, beta, eps)` across each row of `[T, C]`:
 ///   - Computes `dX` (`[T, C]`, `dX` may alias `dY` when `accumulate_dx == false`).
@@ -103,10 +98,7 @@ void rmsnorm_vjp(ConstMatrixView X,
                  bool accumulate_dx = false);
 
 /// Reverse-mode VJP of row-wise `P = softmax(S)` on `[T, K]` from primal logits `S`.
-void softmax_vjp(ConstMatrixView S,
-                 ConstMatrixView dP,
-                 MatrixView<double> dS,
-                 bool accumulate_ds = false);
+void softmax_vjp(ConstMatrixView S, ConstMatrixView dP, MatrixView<double> dS, bool accumulate_ds = false);
 
 /// Reverse-mode VJP of row-wise `P = softmax(S)` on `[T, K]` using cached probabilities `P`.
 void softmax_vjp_from_probs(ConstMatrixView P,

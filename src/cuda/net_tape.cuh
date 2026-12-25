@@ -13,8 +13,12 @@ namespace ferminet::cuda::detail {
 // A changed parameter vector can differ at millions of bytes. Vote once per
 // block, preserving bitwise equality (including signed zeros and NaN payloads).
 template <typename T>
-__global__ void compare_tape_kernel(const T* positions, const T* R, std::size_t nr,
-                                    const T* params, const T* current, std::size_t np,
+__global__ void compare_tape_kernel(const T* positions,
+                                    const T* R,
+                                    std::size_t nr,
+                                    const T* params,
+                                    const T* current,
+                                    std::size_t np,
                                     int* mismatch) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   bool different = false;
@@ -27,14 +31,20 @@ __global__ void compare_tape_kernel(const T* positions, const T* R, std::size_t 
       different = __double_as_longlong(a) != __double_as_longlong(b);
     }
   }
-  if (__syncthreads_or(different) && threadIdx.x == 0) atomicExch(mismatch, 1);
+  if (__syncthreads_or(different) && threadIdx.x == 0)
+    atomicExch(mismatch, 1);
 }
 
 template <typename T>
-bool tape_inputs_match(CudaContext& ctx, const DeviceBuffer<T>& positions, const T* R,
-                       const DeviceBuffer<T>& params, const T* current, DeviceBuffer<int>& flag) {
+bool tape_inputs_match(CudaContext& ctx,
+                       const DeviceBuffer<T>& positions,
+                       const T* R,
+                       const DeviceBuffer<T>& params,
+                       const T* current,
+                       DeviceBuffer<int>& flag) {
   const std::size_t n = positions.size() + params.size();
-  if (!n) return true;
+  if (!n)
+    return true;
   flag.zero(ctx.stream());
   compare_tape_kernel<<<static_cast<unsigned int>((n + 255) / 256), 256, 0, ctx.stream()>>>(
       positions.data(), R, positions.size(), params.data(), current, params.size(), flag.data());

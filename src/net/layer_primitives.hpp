@@ -54,11 +54,7 @@ inline void rescale_scale_and_derivs(double r, double& s, double& ds, double& d2
 }
 
 /// Evaluate 16 smooth C^infinity RBF values (and optional d1, d2 wrt u = r^2).
-inline void eval_rbf_16(double u,
-                        bool core_rbf,
-                        double* vals,
-                        double* d1 = nullptr,
-                        double* d2 = nullptr) noexcept {
+inline void eval_rbf_16(double u, bool core_rbf, double* vals, double* d1 = nullptr, double* d2 = nullptr) noexcept {
   if (core_rbf) {
     for (int k = 0; k < static_cast<int>(kNumRbfPerSpin); ++k) {
       eval_rbf_single_hd<double, true>(k, u, vals[k], d1 ? &d1[k] : nullptr, d2 ? &d2[k] : nullptr);
@@ -70,10 +66,7 @@ inline void eval_rbf_16(double u,
   }
 }
 
-inline void eval_rbf_16(double u,
-                        double* vals,
-                        double* d1 = nullptr,
-                        double* d2 = nullptr) noexcept {
+inline void eval_rbf_16(double u, double* vals, double* d1 = nullptr, double* d2 = nullptr) noexcept {
   eval_rbf_16(u, false, vals, d1, d2);
 }
 
@@ -110,15 +103,18 @@ inline void apply_rmsnorm_primal(core::ConstMatrixView X,
                                  double eps = kDefaultRmsNormEps) noexcept {
   const std::size_t T = X.rows();
   const std::size_t C = X.cols();
-  if (T == 0 || C == 0) return;
+  if (T == 0 || C == 0)
+    return;
   const double inv_c = 1.0 / static_cast<double>(C);
   for (std::size_t t = 0; t < T; ++t) {
     const double* xr = X.row_ptr(t);
     double* yr = Y.row_ptr(t);
     double ms = 0.0;
-    for (std::size_t c = 0; c < C; ++c) ms += xr[c] * xr[c];
+    for (std::size_t c = 0; c < C; ++c)
+      ms += xr[c] * xr[c];
     const double s = 1.0 / std::sqrt(ms * inv_c + eps);
-    for (std::size_t c = 0; c < C; ++c) yr[c] = scale[c] * xr[c] * s;
+    for (std::size_t c = 0; c < C; ++c)
+      yr[c] = scale[c] * xr[c] * s;
   }
 }
 
@@ -127,12 +123,15 @@ inline void apply_rmsnorm_row_inplace(double* x,
                                       const double* scale,
                                       std::size_t C,
                                       double eps = kDefaultRmsNormEps) noexcept {
-  if (C == 0) return;
+  if (C == 0)
+    return;
   const double inv_c = 1.0 / static_cast<double>(C);
   double ms = 0.0;
-  for (std::size_t c = 0; c < C; ++c) ms += x[c] * x[c];
+  for (std::size_t c = 0; c < C; ++c)
+    ms += x[c] * x[c];
   const double s = 1.0 / std::sqrt(ms * inv_c + eps);
-  for (std::size_t c = 0; c < C; ++c) x[c] = scale[c] * x[c] * s;
+  for (std::size_t c = 0; c < C; ++c)
+    x[c] = scale[c] * x[c] * s;
 }
 
 /// Exact Forward-Laplacian RMSNorm for any JetView (supports in-place `X.data() == Y.data()`).
@@ -145,7 +144,8 @@ inline void apply_rmsnorm_jet(core::jet::ConstJetView X,
   const std::size_t D = X.coord_dim();
   const std::size_t T = X.num_tokens();
   const std::size_t C = X.channels();
-  if (T == 0 || C == 0) return;
+  if (T == 0 || C == 0)
+    return;
   const double inv_c = 1.0 / static_cast<double>(C);
 
   double* y_unit = arena.alloc<double>(C);
@@ -158,7 +158,8 @@ inline void apply_rmsnorm_jet(core::jet::ConstJetView X,
     double* ly_out = Y.lap_matrix().row_ptr(t);
 
     double ms = 0.0;
-    for (std::size_t c = 0; c < C; ++c) ms += x[c] * x[c];
+    for (std::size_t c = 0; c < C; ++c)
+      ms += x[c] * x[c];
     const double s = 1.0 / std::sqrt(ms * inv_c + eps);
 
     double beta = 0.0;
@@ -194,8 +195,7 @@ inline void apply_rmsnorm_jet(core::jet::ConstJetView X,
 
     const double s2 = s * s;
     for (std::size_t c = 0; c < C; ++c) {
-      const double lu =
-          s * (lx[c] - y_unit[c] * beta) + s2 * (y_unit[c] * sum_quad - 2.0 * sum_ag[c]);
+      const double lu = s * (lx[c] - y_unit[c] * beta) + s2 * (y_unit[c] * sum_quad - 2.0 * sum_ag[c]);
       ly_out[c] = scale[c] * lu;
     }
   }
@@ -215,7 +215,8 @@ inline void apply_rmsnorm_vjp(core::ConstMatrixView X,
   core::ArenaScope scope(arena);
   const std::size_t T = X.rows();
   const std::size_t C = X.cols();
-  if (C == 0) return;
+  if (C == 0)
+    return;
   const double inv_c = 1.0 / static_cast<double>(C);
   double* ds_local = kfac_acc ? arena.alloc_zero<double>(C) : nullptr;
 
@@ -225,15 +226,18 @@ inline void apply_rmsnorm_vjp(core::ConstMatrixView X,
     double* dxr = dX.row_ptr(t);
 
     double ms = 0.0;
-    for (std::size_t c = 0; c < C; ++c) ms += xr[c] * xr[c];
+    for (std::size_t c = 0; c < C; ++c)
+      ms += xr[c] * xr[c];
     const double s = 1.0 / std::sqrt(ms * inv_c + eps);
 
     double dot = 0.0;
     for (std::size_t c = 0; c < C; ++c) {
       const double yu = xr[c] * s;
       const double ds = dyr[c] * yu;
-      if (dscale) dscale[c] += ds;
-      if (ds_local) ds_local[c] += ds;
+      if (dscale)
+        dscale[c] += ds;
+      if (ds_local)
+        ds_local[c] += ds;
       dot += (dyr[c] * scale[c]) * yu;
     }
     const double coeff = dot * inv_c;

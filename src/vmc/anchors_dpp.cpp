@@ -27,7 +27,8 @@ bool matrix_all_finite(core::ConstMatrixView M) noexcept {
   for (std::size_t i = 0; i < M.rows(); ++i) {
     const double* row = M.row_ptr(i);
     for (std::size_t j = 0; j < M.cols(); ++j) {
-      if (!std::isfinite(row[j])) return false;
+      if (!std::isfinite(row[j]))
+        return false;
     }
   }
   return true;
@@ -35,29 +36,31 @@ bool matrix_all_finite(core::ConstMatrixView M) noexcept {
 
 bool vec_all_finite(const std::vector<double>& v) noexcept {
   for (double x : v) {
-    if (!std::isfinite(x)) return false;
+    if (!std::isfinite(x))
+      return false;
   }
   return true;
 }
 
-
 double logaddexp2(double a, double b) noexcept {
-  if (a == kNegInf) return b;
-  if (b == kNegInf) return a;
-  if (a < b) std::swap(a, b);
+  if (a == kNegInf)
+    return b;
+  if (b == kNegInf)
+    return a;
+  if (a < b)
+    std::swap(a, b);
   return a + std::log1p(std::exp(b - a));
 }
 
 double logsumexp3(double a, double b, double c) noexcept {
   const double m = std::max({a, b, c});
-  if (!std::isfinite(m)) return m;
+  if (!std::isfinite(m))
+    return m;
   return m + std::log(std::exp(a - m) + std::exp(b - m) + std::exp(c - m));
 }
 
 /// Solve `A * X = B` (`A` is `N x N`, `B` and `X` are `N x K` row-major) via partial-pivoting LU.
-bool solve_linear_system_lu(core::ConstMatrixView A,
-                            core::ConstMatrixView B,
-                            core::MatrixView<double> X) {
+bool solve_linear_system_lu(core::ConstMatrixView A, core::ConstMatrixView B, core::MatrixView<double> X) {
   const std::size_t N = A.rows();
   const std::size_t K = B.cols();
   assert(A.cols() == N && B.rows() == N && X.rows() == N && X.cols() == K);
@@ -78,10 +81,13 @@ bool solve_linear_system_lu(core::ConstMatrixView A,
         piv = i;
       }
     }
-    if (max_abs < 1.0e-15) return false;
+    if (max_abs < 1.0e-15)
+      return false;
     if (piv != k) {
-      for (std::size_t j = k; j < N; ++j) std::swap(lu(k, j), lu(piv, j));
-      for (std::size_t j = 0; j < K; ++j) std::swap(rhs(k, j), rhs(piv, j));
+      for (std::size_t j = k; j < N; ++j)
+        std::swap(lu(k, j), lu(piv, j));
+      for (std::size_t j = 0; j < K; ++j)
+        std::swap(rhs(k, j), rhs(piv, j));
     }
     const double inv_diag = 1.0 / lu(k, k);
     for (std::size_t i = k + 1; i < N; ++i) {
@@ -112,15 +118,15 @@ bool solve_linear_system_lu(core::ConstMatrixView A,
 
 /// Spectral 2-norm `sigma_max(M)` via `core::linalg::svd_thin`.
 double matrix_spectral_norm(core::ConstMatrixView M) {
-  if (M.empty()) return 0.0;
+  if (M.empty())
+    return 0.0;
   const std::size_t r = M.rows();
   const std::size_t c = M.cols();
   const std::size_t k = std::min(r, c);
   core::Tensor<double> U({r, k}, false);
   core::Tensor<double> Vt({k, c}, false);
   std::vector<double> S(k, 0.0);
-  if (!matrix_all_finite(M) ||
-      core::linalg::svd_thin(M, U.matrix_view(), S.data(), Vt.matrix_view()) != 0 ||
+  if (!matrix_all_finite(M) || core::linalg::svd_thin(M, U.matrix_view(), S.data(), Vt.matrix_view()) != 0 ||
       !vec_all_finite(S)) {
     throw std::runtime_error("matrix_spectral_norm: svd_thin failed");
   }
@@ -146,14 +152,13 @@ core::Tensor<double> orthonormal_complement_basis(core::ConstMatrixView cols_n_x
   assert(r < N);
   core::Tensor<double> P({N, N}, true);
   if (r > 0) {
-    core::linalg::gemm(cols_n_x_r, cols_n_x_r, P.matrix_view(), 1.0, 0.0,
-                       core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kTrans);
+    core::linalg::gemm(cols_n_x_r, cols_n_x_r, P.matrix_view(), 1.0, 0.0, core::linalg::Transpose::kNoTrans,
+                       core::linalg::Transpose::kTrans);
   }
   std::vector<double> evals(N, 0.0);
   core::Tensor<double> evecs({N, N}, false);
   if (!matrix_all_finite(P.matrix_view()) ||
-      core::linalg::eigh_symmetric(P.matrix_view(), evals.data(), evecs.matrix_view()) != 0 ||
-      !vec_all_finite(evals)) {
+      core::linalg::eigh_symmetric(P.matrix_view(), evals.data(), evecs.matrix_view()) != 0 || !vec_all_finite(evals)) {
     throw std::runtime_error("orthonormal_complement_basis: eigh_symmetric failed");
   }
   const std::size_t null_dim = N - r;
@@ -175,7 +180,8 @@ core::Tensor<double> sample_dpp_spin_sector(const AOBasisParams& ao_params,
                                             std::uint64_t seed,
                                             core::ThreadArenaPool& pool) {
   core::Tensor<double> out({n_samples, static_cast<std::size_t>(n_occ), 3}, true);
-  if (n_occ <= 0 || n_samples == 0) return out;
+  if (n_occ <= 0 || n_samples == 0)
+    return out;
 
   const std::size_t n_atoms = ao_params.atom_coords.dim(0);
   const std::size_t n_cart = ao_params.n_ao_cart;
@@ -219,8 +225,8 @@ core::Tensor<double> sample_dpp_spin_sector(const AOBasisParams& ao_params,
     core::ConstMatrixView r_mat(r, 1, 3);
     core::MatrixView<double> cart_mat(cart_scratch, 1, n_cart);
     eval_ao_raw_cart(ao_params, r_mat, cart_mat);
-    core::linalg::gemv(core::linalg::Transpose::kTrans, n_cart, n_occ_sz, 1.0,
-                       cart_to_mo_spin.data(), cart_to_mo_spin.ld(), cart_scratch, 0.0, phi_out);
+    core::linalg::gemv(core::linalg::Transpose::kTrans, n_cart, n_occ_sz, 1.0, cart_to_mo_spin.data(),
+                       cart_to_mo_spin.ld(), cart_scratch, 0.0, phi_out);
   };
 
   // Pilot calibration of global rejection envelope `M_env`
@@ -265,12 +271,12 @@ core::Tensor<double> sample_dpp_spin_sector(const AOBasisParams& ao_params,
         double* cart_buf = arena.alloc<double>(n_cart);
         double* phi_buf = arena.alloc<double>(n_occ_sz);
         core::MatrixView<double> Q = core::make_arena_matrix<double>(arena, n_occ_sz, n_occ_sz, true);
-        core::MatrixView<double> Q_next =
-            core::make_arena_matrix<double>(arena, n_occ_sz, n_occ_sz, false);
+        core::MatrixView<double> Q_next = core::make_arena_matrix<double>(arena, n_occ_sz, n_occ_sz, false);
         double* v = arena.alloc<double>(n_occ_sz);
         double* u = arena.alloc<double>(n_occ_sz);
 
-        for (std::size_t i = 0; i < n_occ_sz; ++i) Q(i, i) = 1.0;
+        for (std::size_t i = 0; i < n_occ_sz; ++i)
+          Q(i, i) = 1.0;
         double local_m = base_m_env;
 
         for (std::size_t k_rem = n_occ_sz; k_rem >= 1; --k_rem) {
@@ -314,10 +320,12 @@ core::Tensor<double> sample_dpp_spin_sector(const AOBasisParams& ao_params,
                 // Exact Householder reflector mapping v_hat -> sigma * e_0:
                 // columns 1 .. k_rem - 1 form an orthonormal basis V_perp of v^perp!
                 const double inv_v = 1.0 / std::sqrt(v_norm2);
-                for (std::size_t j = 0; j < k_rem; ++j) v[j] *= inv_v;
+                for (std::size_t j = 0; j < k_rem; ++j)
+                  v[j] *= inv_v;
                 const double sigma = (v[0] >= 0.0) ? -1.0 : 1.0;
                 u[0] = v[0] - sigma;
-                for (std::size_t j = 1; j < k_rem; ++j) u[j] = v[j];
+                for (std::size_t j = 1; j < k_rem; ++j)
+                  u[j] = v[j];
                 const double beta = 1.0 / (-sigma * u[0]);  // 2 / ||u||^2
 
                 for (std::size_t i = 0; i < n_occ_sz; ++i) {
@@ -340,8 +348,7 @@ core::Tensor<double> sample_dpp_spin_sector(const AOBasisParams& ao_params,
             }
           }
           if (!accepted) {
-            throw std::runtime_error(
-                "sample_dpp_spin_sector: rejection sampler exceeded kMaxDppIters");
+            throw std::runtime_error("sample_dpp_spin_sector: rejection sampler exceeded kMaxDppIters");
           }
 
           const std::size_t slot = n_occ_sz - k_rem;
@@ -367,16 +374,11 @@ core::Tensor<double> sample_dpp_spin_sector(const AOBasisParams& ao_params,
 
 }  // namespace
 
-
 // =============================================================================
 // 2. Log-Domain Overlap, Multiplier, DPP & Guiding Estimators (`overlap_estimators.py`)
 // =============================================================================
 
-EstimateWithError EstimateWithError::from_log_stats(double s,
-                                                    double la,
-                                                    double lse,
-                                                    int n_blk,
-                                                    int blk_sz) noexcept {
+EstimateWithError EstimateWithError::from_log_stats(double s, double la, double lse, int n_blk, int blk_sz) noexcept {
   EstimateWithError e;
   e.sign = s;
   e.log_abs = la;
@@ -384,22 +386,21 @@ EstimateWithError EstimateWithError::from_log_stats(double s,
   e.n_blocks = n_blk;
   e.block_size = blk_sz;
   e.value = (s != 0.0 && std::isfinite(la) && la < 700.0) ? (s * std::exp(la)) : 0.0;
-  e.std_err = (std::isfinite(lse) && lse < 700.0) ? std::exp(lse)
-              : (lse == kNegInf ? 0.0 : kPosInf);
+  e.std_err = (std::isfinite(lse) && lse < 700.0) ? std::exp(lse) : (lse == kNegInf ? 0.0 : kPosInf);
   return e;
 }
 
-std::pair<double, double> signed_logmeanexp(const double* signs,
-                                            const double* log_abs,
-                                            std::size_t n) noexcept {
-  if (n == 0) return {0.0, kNegInf};
+std::pair<double, double> signed_logmeanexp(const double* signs, const double* log_abs, std::size_t n) noexcept {
+  if (n == 0)
+    return {0.0, kNegInf};
   double max_la = kNegInf;
   for (std::size_t i = 0; i < n; ++i) {
     if (signs[i] != 0.0 && std::isfinite(log_abs[i]) && log_abs[i] > max_la) {
       max_la = log_abs[i];
     }
   }
-  if (!std::isfinite(max_la)) return {0.0, kNegInf};
+  if (!std::isfinite(max_la))
+    return {0.0, kNegInf};
 
   double sum_u = 0.0;
   for (std::size_t i = 0; i < n; ++i) {
@@ -408,7 +409,8 @@ std::pair<double, double> signed_logmeanexp(const double* signs,
     }
   }
   const double mean_u = sum_u / static_cast<double>(n);
-  if (mean_u == 0.0 || !std::isfinite(mean_u)) return {0.0, kNegInf};
+  if (mean_u == 0.0 || !std::isfinite(mean_u))
+    return {0.0, kNegInf};
   return {mean_u > 0.0 ? 1.0 : -1.0, max_la + std::log(std::abs(mean_u))};
 }
 
@@ -428,15 +430,16 @@ EstimateWithError blocking_estimate_log_domain(const double* signs,
     std::vector<double> bs_la(static_cast<std::size_t>(n_blk));
     double max_b = kNegInf;
     for (int k = 0; k < n_blk; ++k) {
-      const auto [sk, lak] = signed_logmeanexp(
-          signs + static_cast<std::size_t>(k * bs),
-          log_abs + static_cast<std::size_t>(k * bs),
-          static_cast<std::size_t>(bs));
+      const auto [sk, lak] =
+          signed_logmeanexp(signs + static_cast<std::size_t>(k * bs), log_abs + static_cast<std::size_t>(k * bs),
+                            static_cast<std::size_t>(bs));
       bs_s[static_cast<std::size_t>(k)] = sk;
       bs_la[static_cast<std::size_t>(k)] = lak;
-      if (sk != 0.0 && std::isfinite(lak) && lak > max_b) max_b = lak;
+      if (sk != 0.0 && std::isfinite(lak) && lak > max_b)
+        max_b = lak;
     }
-    if (!std::isfinite(max_b)) return {kNegInf, n_blk, bs};
+    if (!std::isfinite(max_b))
+      return {kNegInf, n_blk, bs};
 
     std::vector<double> u(static_cast<std::size_t>(n_blk), 0.0);
     double u_mean = 0.0;
@@ -453,9 +456,9 @@ EstimateWithError blocking_estimate_log_domain(const double* signs,
       const double d = uk - u_mean;
       sum_sq += d * d;
     }
-    const double u_var_mean =
-        sum_sq / (static_cast<double>(n_blk) * static_cast<double>(n_blk - 1));
-    if (u_var_mean <= 0.0) return {kNegInf, n_blk, bs};
+    const double u_var_mean = sum_sq / (static_cast<double>(n_blk) * static_cast<double>(n_blk - 1));
+    if (u_var_mean <= 0.0)
+      return {kNegInf, n_blk, bs};
     return {max_b + 0.5 * std::log(u_var_mean), n_blk, bs};
   };
 
@@ -500,10 +503,8 @@ EstimateWithError product_of_independent_estimates(const EstimateWithError& est_
   const double t3 = 2.0 * est_a.log_std_err + 2.0 * est_b.log_std_err;
   const double lse_ab = 0.5 * logsumexp3(t1, t2, t3);
 
-  return EstimateWithError::from_log_stats(
-      s_ab, la_ab, lse_ab,
-      std::min(est_a.n_blocks, est_b.n_blocks),
-      std::max(est_a.block_size, est_b.block_size));
+  return EstimateWithError::from_log_stats(s_ab, la_ab, lse_ab, std::min(est_a.n_blocks, est_b.n_blocks),
+                                           std::max(est_a.block_size, est_b.block_size));
 }
 
 EstimateWithError blocking_ratio_log_domain(const double* num_signs,
@@ -542,10 +543,13 @@ EstimateWithError blocking_ratio_log_domain(const double* num_signs,
     blk_ns[idx] = ns;
     blk_nla[idx] = nla;
     blk_dla[idx] = dla;
-    if (ns != 0.0 && std::isfinite(nla) && nla > shift_num) shift_num = nla;
-    if (std::isfinite(dla) && dla > shift_den) shift_den = dla;
+    if (ns != 0.0 && std::isfinite(nla) && nla > shift_num)
+      shift_num = nla;
+    if (std::isfinite(dla) && dla > shift_den)
+      shift_den = dla;
   }
-  if (!std::isfinite(shift_num)) shift_num = 0.0;
+  if (!std::isfinite(shift_num))
+    shift_num = 0.0;
 
   std::vector<double> y(static_cast<std::size_t>(eff_blocks), 0.0);
   std::vector<double> x(static_cast<std::size_t>(eff_blocks), 0.0);
@@ -572,21 +576,19 @@ EstimateWithError blocking_ratio_log_domain(const double* num_signs,
     const double res = (y[idx] - r_tilde * x[idx]) / x_bar;
     sum_res2 += res * res;
   }
-  const double var_r =
-      sum_res2 / (static_cast<double>(eff_blocks) * static_cast<double>(eff_blocks - 1));
+  const double var_r = sum_res2 / (static_cast<double>(eff_blocks) * static_cast<double>(eff_blocks - 1));
   const double lse = (var_r > 0.0) ? ((shift_num - shift_den) + 0.5 * std::log(var_r)) : kNegInf;
   return EstimateWithError::from_log_stats(s_rat, la_rat, lse, eff_blocks, bs);
 }
 
-std::pair<core::Tensor<double>, double> sample_wavefunction_chain(
-    const Wavefunction& wf,
-    std::size_t n_samples,
-    core::ConstMatrixView init_walkers_w_x_d,
-    std::uint64_t seed,
-    int burn_in_steps,
-    int thin_steps,
-    double step_size,
-    core::ThreadArenaPool& pool) {
+std::pair<core::Tensor<double>, double> sample_wavefunction_chain(const Wavefunction& wf,
+                                                                  std::size_t n_samples,
+                                                                  core::ConstMatrixView init_walkers_w_x_d,
+                                                                  std::uint64_t seed,
+                                                                  int burn_in_steps,
+                                                                  int thin_steps,
+                                                                  double step_size,
+                                                                  core::ThreadArenaPool& pool) {
   const std::size_t n_w = init_walkers_w_x_d.rows();
   const std::size_t ne = wf.system().num_electrons();
   const std::size_t ndim = static_cast<std::size_t>(wf.system().ndim);
@@ -620,8 +622,7 @@ std::pair<core::Tensor<double>, double> sample_wavefunction_chain(
     acc_sum += legacy_mcmc_step(wf, walkers.matrix_view(), step_size, tcfg, seed, step_counter++, pool);
     const std::size_t take = std::min(n_w, n_samples - cursor);
     for (std::size_t w = 0; w < take; ++w) {
-      std::memcpy(collected.data() + (cursor + w) * D, walkers.matrix_view().row_ptr(w),
-                  D * sizeof(double));
+      std::memcpy(collected.data() + (cursor + w) * D, walkers.matrix_view().row_ptr(w), D * sizeof(double));
     }
     cursor += take;
   }
@@ -648,8 +649,7 @@ AnchorCache sample_wavefunction_anchor_cache(const Wavefunction& wf,
   core::PCG64 init_rng(seed, 0xA11C0ULL);
   for (std::size_t w = 0; w < nw; ++w) {
     for (std::size_t i = 0; i < ne; ++i) {
-      const std::size_t ia =
-          sys.num_atoms() > 0 ? static_cast<std::size_t>(init_rng.bounded_u64(sys.num_atoms())) : 0;
+      const std::size_t ia = sys.num_atoms() > 0 ? static_cast<std::size_t>(init_rng.bounded_u64(sys.num_atoms())) : 0;
       for (std::size_t d = 0; d < ndim; ++d) {
         const double c = (sys.num_atoms() > 0 && d < 3) ? sys.atoms[ia].coords[d] : 0.0;
         init_pos(w, i * ndim + d) = c + 0.5 * init_rng.normal();
@@ -657,9 +657,8 @@ AnchorCache sample_wavefunction_anchor_cache(const Wavefunction& wf,
     }
   }
 
-  auto [pos_3d, acc] = sample_wavefunction_chain(
-      wf, n_cache, init_pos.matrix_view(), seed ^ 0x9E3779B9ULL,
-      burn_in_steps, thin_steps, step_size, pool);
+  auto [pos_3d, acc] = sample_wavefunction_chain(wf, n_cache, init_pos.matrix_view(), seed ^ 0x9E3779B9ULL,
+                                                 burn_in_steps, thin_steps, step_size, pool);
 
   AnchorCache cache;
   cache.positions = std::move(pos_3d);
@@ -703,8 +702,8 @@ AnchorCache sample_anchor_cache(const SystemSpec& sys,
 
   BasisAnchorWavefunction ref_wf(sys, ref_params);
   if (eff_method == "mcmc") {
-    return sample_wavefunction_anchor_cache(
-        ref_wf, n_cache, seed, n_walkers, burn_in_steps, thin_steps, step_size, "mcmc", pool);
+    return sample_wavefunction_anchor_cache(ref_wf, n_cache, seed, n_walkers, burn_in_steps, thin_steps, step_size,
+                                            "mcmc", pool);
   }
   if (eff_method != "dpp") {
     throw std::invalid_argument("sample_anchor_cache: method must be 'auto', 'dpp', or 'mcmc'");
@@ -717,25 +716,21 @@ AnchorCache sample_anchor_cache(const SystemSpec& sys,
   const std::size_t nb = static_cast<std::size_t>(ref_params.n_beta);
   const std::size_t ne = na + nb;
 
-  const core::Tensor<double> pos_a = sample_dpp_spin_sector(
-      ref_params.ao_params, ref_params.cart_to_mo_alpha.matrix_view(),
-      ref_params.n_alpha, n_cache, seed ^ 0xA1FAULL, pool);
-  const core::Tensor<double> pos_b = sample_dpp_spin_sector(
-      ref_params.ao_params, ref_params.cart_to_mo_beta.matrix_view(),
-      ref_params.n_beta, n_cache, seed ^ 0xBE7AULL, pool);
+  const core::Tensor<double> pos_a =
+      sample_dpp_spin_sector(ref_params.ao_params, ref_params.cart_to_mo_alpha.matrix_view(), ref_params.n_alpha,
+                             n_cache, seed ^ 0xA1FAULL, pool);
+  const core::Tensor<double> pos_b =
+      sample_dpp_spin_sector(ref_params.ao_params, ref_params.cart_to_mo_beta.matrix_view(), ref_params.n_beta, n_cache,
+                             seed ^ 0xBE7AULL, pool);
 
   AnchorCache cache;
   cache.positions.resize({n_cache, ne, 3}, false);
   for (std::size_t m = 0; m < n_cache; ++m) {
     if (na > 0) {
-      std::memcpy(cache.positions.data() + m * ne * 3,
-                  pos_a.data() + m * na * 3,
-                  na * 3 * sizeof(double));
+      std::memcpy(cache.positions.data() + m * ne * 3, pos_a.data() + m * na * 3, na * 3 * sizeof(double));
     }
     if (nb > 0) {
-      std::memcpy(cache.positions.data() + m * ne * 3 + na * 3,
-                  pos_b.data() + m * nb * 3,
-                  nb * 3 * sizeof(double));
+      std::memcpy(cache.positions.data() + m * ne * 3 + na * 3, pos_b.data() + m * nb * 3, nb * 3 * sizeof(double));
     }
   }
 
@@ -759,22 +754,18 @@ AnchorCache sample_anchor_cache(const SystemSpec& sys,
   return cache;
 }
 
-GuidingWavefunction::GuidingWavefunction(const Wavefunction& psi_wf,
-                                         const Wavefunction& phi_wf,
-                                         double log_w)
+GuidingWavefunction::GuidingWavefunction(const Wavefunction& psi_wf, const Wavefunction& phi_wf, double log_w)
     : psi_wf_(psi_wf), phi_wf_(phi_wf), log_w_(log_w), empty_blocks_() {}
 
 PsiVal GuidingWavefunction::eval_log_psi(core::ConstMatrixView R, core::Arena& arena) const {
   const PsiVal p_psi = psi_wf_.eval_log_psi(R, arena);
   const PsiVal p_phi = phi_wf_.eval_log_psi(R, arena);
-  const double t_psi = (p_psi.sign_or_phase != 0.0 && std::isfinite(p_psi.log_abs))
-                           ? (2.0 * p_psi.log_abs)
-                           : kNegInf;
-  const double t_phi = (p_phi.sign_or_phase != 0.0 && std::isfinite(p_phi.log_abs))
-                           ? (log_w_ + 2.0 * p_phi.log_abs)
-                           : kNegInf;
+  const double t_psi = (p_psi.sign_or_phase != 0.0 && std::isfinite(p_psi.log_abs)) ? (2.0 * p_psi.log_abs) : kNegInf;
+  const double t_phi =
+      (p_phi.sign_or_phase != 0.0 && std::isfinite(p_phi.log_abs)) ? (log_w_ + 2.0 * p_phi.log_abs) : kNegInf;
   const double l_rho = logaddexp2(t_psi, t_phi);
-  if (!std::isfinite(l_rho)) return PsiVal{0.0, kNegInf, false};
+  if (!std::isfinite(l_rho))
+    return PsiVal{0.0, kNegInf, false};
   return PsiVal{1.0, 0.5 * l_rho, false};
 }
 
@@ -794,17 +785,15 @@ PsiVal GuidingWavefunction::eval_param_grad(core::ConstMatrixView,
   throw std::logic_error("GuidingWavefunction::eval_param_grad not implemented");
 }
 
-LinearCombinationWavefunction::LinearCombinationWavefunction(
-    std::vector<const Wavefunction*> basis_wfs,
-    std::vector<double> coeffs)
+LinearCombinationWavefunction::LinearCombinationWavefunction(std::vector<const Wavefunction*> basis_wfs,
+                                                             std::vector<double> coeffs)
     : basis_wfs_(std::move(basis_wfs)), coeffs_(std::move(coeffs)), empty_blocks_() {
   if (basis_wfs_.empty() || basis_wfs_.size() != coeffs_.size()) {
     throw std::invalid_argument("LinearCombinationWavefunction: basis/coeffs size mismatch");
   }
 }
 
-PsiVal LinearCombinationWavefunction::eval_log_psi(core::ConstMatrixView R,
-                                                   core::Arena& arena) const {
+PsiVal LinearCombinationWavefunction::eval_log_psi(core::ConstMatrixView R, core::Arena& arena) const {
   const std::size_t P = basis_wfs_.size();
   core::ArenaScope scope(arena);
   double* s_arr = arena.alloc<double>(P);
@@ -825,10 +814,12 @@ PsiVal LinearCombinationWavefunction::eval_log_psi(core::ConstMatrixView R,
     } else {
       s_arr[p] = ((c >= 0.0) ? 1.0 : -1.0) * pv.sign_or_phase;
       l_arr[p] = std::log(std::abs(c)) + pv.log_abs;
-      if (l_arr[p] > max_l) max_l = l_arr[p];
+      if (l_arr[p] > max_l)
+        max_l = l_arr[p];
     }
   }
-  if (!std::isfinite(max_l)) return PsiVal{0.0, kNegInf, false};
+  if (!std::isfinite(max_l))
+    return PsiVal{0.0, kNegInf, false};
 
   double sum_u = 0.0;
   for (std::size_t p = 0; p < P; ++p) {
@@ -836,7 +827,8 @@ PsiVal LinearCombinationWavefunction::eval_log_psi(core::ConstMatrixView R,
       sum_u += s_arr[p] * std::exp(l_arr[p] - max_l);
     }
   }
-  if (sum_u == 0.0 || !std::isfinite(sum_u)) return PsiVal{0.0, kNegInf, false};
+  if (sum_u == 0.0 || !std::isfinite(sum_u))
+    return PsiVal{0.0, kNegInf, false};
   return PsiVal{sum_u > 0.0 ? 1.0 : -1.0, max_l + std::log(std::abs(sum_u)), false};
 }
 
@@ -877,8 +869,8 @@ OverlapResult estimate_overlap_and_fidelity(const Wavefunction& psi_wf,
         core::ConstMatrixView r(samples_psi_n1_x_d.row_ptr(m), ne, ndim);
         const PsiVal p_psi = psi_wf.eval_log_psi(r, arena);
         const PsiVal p_phi = phi_wf.eval_log_psi(r, arena);
-        if (p_psi.sign_or_phase != 0.0 && p_phi.sign_or_phase != 0.0 &&
-            std::isfinite(p_psi.log_abs) && std::isfinite(p_phi.log_abs)) {
+        if (p_psi.sign_or_phase != 0.0 && p_phi.sign_or_phase != 0.0 && std::isfinite(p_psi.log_abs) &&
+            std::isfinite(p_phi.log_abs)) {
           s_r1[m] = p_phi.sign_or_phase * p_psi.sign_or_phase;
           la_r1[m] = p_phi.log_abs - p_psi.log_abs;
         }
@@ -894,22 +886,19 @@ OverlapResult estimate_overlap_and_fidelity(const Wavefunction& psi_wf,
         const PsiVal p_psi = psi_wf.eval_log_psi(r, arena);
         const double sphi = anchor_cache.signs[m];
         const double lphi = anchor_cache.log_abs_phi[m];
-        if (p_psi.sign_or_phase != 0.0 && sphi != 0.0 &&
-            std::isfinite(p_psi.log_abs) && std::isfinite(lphi)) {
+        if (p_psi.sign_or_phase != 0.0 && sphi != 0.0 && std::isfinite(p_psi.log_abs) && std::isfinite(lphi)) {
           s_r2[m] = p_psi.sign_or_phase * sphi;
           la_r2[m] = p_psi.log_abs - lphi;
         }
       },
       pool);
 
-  const int eff_bs_phi =
-      (block_size_phi > 0) ? block_size_phi : ((anchor_cache.method == "dpp") ? 1 : 0);
+  const int eff_bs_phi = (block_size_phi > 0) ? block_size_phi : ((anchor_cache.method == "dpp") ? 1 : 0);
   OverlapResult res;
   res.ratio_psi_chain = blocking_estimate_log_domain(s_r1.data(), la_r1.data(), n1, block_size_psi);
   res.ratio_phi_chain = blocking_estimate_log_domain(s_r2.data(), la_r2.data(), n2, eff_bs_phi);
   res.fidelity = product_of_independent_estimates(res.ratio_psi_chain, res.ratio_phi_chain);
-  res.signed_overlap_proxy =
-      res.ratio_phi_chain.sign * std::sqrt(std::max(res.fidelity.value, 0.0));
+  res.signed_overlap_proxy = res.ratio_phi_chain.sign * std::sqrt(std::max(res.fidelity.value, 0.0));
   return res;
 }
 
@@ -938,9 +927,8 @@ MultiplierResult estimate_multiplier_squared(const Wavefunction& psi_wf,
         const PsiVal p_psi = psi_wf.eval_log_psi(r, arena);
         const PsiVal p_phi = phi_wf.eval_log_psi(r, arena);
         const double de = psi_local_energy_fn(r, rng, arena) - e_ref;
-        if (de != 0.0 && std::isfinite(de) && p_psi.sign_or_phase != 0.0 &&
-            p_phi.sign_or_phase != 0.0 && std::isfinite(p_psi.log_abs) &&
-            std::isfinite(p_phi.log_abs)) {
+        if (de != 0.0 && std::isfinite(de) && p_psi.sign_or_phase != 0.0 && p_phi.sign_or_phase != 0.0 &&
+            std::isfinite(p_psi.log_abs) && std::isfinite(p_phi.log_abs)) {
           s_a[m] = p_phi.sign_or_phase * p_psi.sign_or_phase * (de > 0.0 ? 1.0 : -1.0);
           la_a[m] = p_phi.log_abs - p_psi.log_abs + std::log(std::abs(de));
         }
@@ -965,35 +953,30 @@ MultiplierResult estimate_multiplier_squared(const Wavefunction& psi_wf,
       },
       pool);
 
-  const int eff_bs_phi =
-      (block_size_phi > 0) ? block_size_phi : ((anchor_cache.method == "dpp") ? 1 : 0);
+  const int eff_bs_phi = (block_size_phi > 0) ? block_size_phi : ((anchor_cache.method == "dpp") ? 1 : 0);
   MultiplierResult res;
   res.factor_psi_chain = blocking_estimate_log_domain(s_a.data(), la_a.data(), n1, block_size_psi);
   res.factor_phi_chain = blocking_estimate_log_domain(s_b.data(), la_b.data(), n2, eff_bs_phi);
   res.mu_squared = product_of_independent_estimates(res.factor_psi_chain, res.factor_phi_chain);
   const double mu_abs = std::sqrt(std::max(res.mu_squared.value, 0.0));
   res.mu_estimate = res.factor_phi_chain.sign * mu_abs;
-  res.mu_std_err = (mu_abs > 1.0e-12) ? (res.mu_squared.std_err / (2.0 * mu_abs))
-                                      : std::sqrt(std::max(res.mu_squared.std_err, 0.0));
+  res.mu_std_err =
+      (mu_abs > 1.0e-12) ? (res.mu_squared.std_err / (2.0 * mu_abs)) : std::sqrt(std::max(res.mu_squared.std_err, 0.0));
   return res;
 }
 
-OverlapResult estimate_guided_overlap_and_fidelity(
-    const Wavefunction& psi_wf,
-    const Wavefunction& phi_wf,
-    core::ConstMatrixView guide_samples_1_n_x_d,
-    core::ConstMatrixView guide_samples_2_n_x_d,
-    double log_w,
-    int n_blocks,
-    core::ThreadArenaPool& pool) {
+OverlapResult estimate_guided_overlap_and_fidelity(const Wavefunction& psi_wf,
+                                                   const Wavefunction& phi_wf,
+                                                   core::ConstMatrixView guide_samples_1_n_x_d,
+                                                   core::ConstMatrixView guide_samples_2_n_x_d,
+                                                   double log_w,
+                                                   int n_blocks,
+                                                   core::ThreadArenaPool& pool) {
   const std::size_t ne = psi_wf.system().num_electrons();
   const std::size_t ndim = static_cast<std::size_t>(psi_wf.system().ndim);
 
-  const auto eval_chain = [&](core::ConstMatrixView samples,
-                              std::vector<double>& s_ov,
-                              std::vector<double>& la_ov,
-                              std::vector<double>& lw_psi,
-                              std::vector<double>& lw_phi) {
+  const auto eval_chain = [&](core::ConstMatrixView samples, std::vector<double>& s_ov, std::vector<double>& la_ov,
+                              std::vector<double>& lw_psi, std::vector<double>& lw_phi) {
     const std::size_t n = samples.rows();
     s_ov.assign(n, 0.0);
     la_ov.assign(n, kNegInf);
@@ -1006,20 +989,20 @@ OverlapResult estimate_guided_overlap_and_fidelity(
           core::ConstMatrixView r(samples.row_ptr(m), ne, ndim);
           const PsiVal p_psi = psi_wf.eval_log_psi(r, arena);
           const PsiVal p_phi = phi_wf.eval_log_psi(r, arena);
-          const double t1 = (p_psi.sign_or_phase != 0.0 && std::isfinite(p_psi.log_abs))
-                                ? (2.0 * p_psi.log_abs)
-                                : kNegInf;
-          const double t2 = (p_phi.sign_or_phase != 0.0 && std::isfinite(p_phi.log_abs))
-                                ? (log_w + 2.0 * p_phi.log_abs)
-                                : kNegInf;
+          const double t1 =
+              (p_psi.sign_or_phase != 0.0 && std::isfinite(p_psi.log_abs)) ? (2.0 * p_psi.log_abs) : kNegInf;
+          const double t2 =
+              (p_phi.sign_or_phase != 0.0 && std::isfinite(p_phi.log_abs)) ? (log_w + 2.0 * p_phi.log_abs) : kNegInf;
           const double l_rho = logaddexp2(t1, t2);
-          if (!std::isfinite(l_rho)) return;
-          if (std::isfinite(t1)) lw_psi[m] = t1 - l_rho;
+          if (!std::isfinite(l_rho))
+            return;
+          if (std::isfinite(t1))
+            lw_psi[m] = t1 - l_rho;
           if (p_phi.sign_or_phase != 0.0 && std::isfinite(p_phi.log_abs)) {
             lw_phi[m] = 2.0 * p_phi.log_abs - l_rho;
           }
-          if (p_psi.sign_or_phase != 0.0 && p_phi.sign_or_phase != 0.0 &&
-              std::isfinite(p_psi.log_abs) && std::isfinite(p_phi.log_abs)) {
+          if (p_psi.sign_or_phase != 0.0 && p_phi.sign_or_phase != 0.0 && std::isfinite(p_psi.log_abs) &&
+              std::isfinite(p_phi.log_abs)) {
             s_ov[m] = p_psi.sign_or_phase * p_phi.sign_or_phase;
             la_ov[m] = p_psi.log_abs + p_phi.log_abs - l_rho;
           }
@@ -1033,36 +1016,30 @@ OverlapResult estimate_guided_overlap_and_fidelity(
   eval_chain(guide_samples_2_n_x_d, s2, la2, lw_psi2, lw_phi2);
 
   OverlapResult res;
-  res.ratio_psi_chain = blocking_ratio_log_domain(
-      s1.data(), la1.data(), lw_psi1.data(), guide_samples_1_n_x_d.rows(), n_blocks);
-  res.ratio_phi_chain = blocking_ratio_log_domain(
-      s2.data(), la2.data(), lw_phi2.data(), guide_samples_2_n_x_d.rows(), n_blocks);
+  res.ratio_psi_chain =
+      blocking_ratio_log_domain(s1.data(), la1.data(), lw_psi1.data(), guide_samples_1_n_x_d.rows(), n_blocks);
+  res.ratio_phi_chain =
+      blocking_ratio_log_domain(s2.data(), la2.data(), lw_phi2.data(), guide_samples_2_n_x_d.rows(), n_blocks);
   res.fidelity = product_of_independent_estimates(res.ratio_psi_chain, res.ratio_phi_chain);
-  res.signed_overlap_proxy =
-      res.ratio_phi_chain.sign * std::sqrt(std::max(res.fidelity.value, 0.0));
+  res.signed_overlap_proxy = res.ratio_phi_chain.sign * std::sqrt(std::max(res.fidelity.value, 0.0));
   return res;
 }
 
-MultiplierResult estimate_guided_multiplier_squared(
-    const Wavefunction& psi_wf,
-    const Wavefunction& phi_wf,
-    const RealLocalEnergyFn& psi_local_energy_fn,
-    core::ConstMatrixView guide_samples_1_n_x_d,
-    core::ConstMatrixView guide_samples_2_n_x_d,
-    double e_ref,
-    double log_w,
-    std::uint64_t seed,
-    int n_blocks,
-    core::ThreadArenaPool& pool) {
+MultiplierResult estimate_guided_multiplier_squared(const Wavefunction& psi_wf,
+                                                    const Wavefunction& phi_wf,
+                                                    const RealLocalEnergyFn& psi_local_energy_fn,
+                                                    core::ConstMatrixView guide_samples_1_n_x_d,
+                                                    core::ConstMatrixView guide_samples_2_n_x_d,
+                                                    double e_ref,
+                                                    double log_w,
+                                                    std::uint64_t seed,
+                                                    int n_blocks,
+                                                    core::ThreadArenaPool& pool) {
   const std::size_t ne = psi_wf.system().num_electrons();
   const std::size_t ndim = static_cast<std::size_t>(psi_wf.system().ndim);
 
-  const auto eval_chain = [&](core::ConstMatrixView samples,
-                              std::uint64_t step_tag,
-                              std::vector<double>& s_hov,
-                              std::vector<double>& la_hov,
-                              std::vector<double>& lw_psi,
-                              std::vector<double>& lw_phi) {
+  const auto eval_chain = [&](core::ConstMatrixView samples, std::uint64_t step_tag, std::vector<double>& s_hov,
+                              std::vector<double>& la_hov, std::vector<double>& lw_psi, std::vector<double>& lw_phi) {
     const std::size_t n = samples.rows();
     s_hov.assign(n, 0.0);
     la_hov.assign(n, kNegInf);
@@ -1076,21 +1053,20 @@ MultiplierResult estimate_guided_multiplier_squared(
           const PsiVal p_psi = psi_wf.eval_log_psi(r, arena);
           const PsiVal p_phi = phi_wf.eval_log_psi(r, arena);
           const double de = psi_local_energy_fn(r, rng, arena) - e_ref;
-          const double t1 = (p_psi.sign_or_phase != 0.0 && std::isfinite(p_psi.log_abs))
-                                ? (2.0 * p_psi.log_abs)
-                                : kNegInf;
-          const double t2 = (p_phi.sign_or_phase != 0.0 && std::isfinite(p_phi.log_abs))
-                                ? (log_w + 2.0 * p_phi.log_abs)
-                                : kNegInf;
+          const double t1 =
+              (p_psi.sign_or_phase != 0.0 && std::isfinite(p_psi.log_abs)) ? (2.0 * p_psi.log_abs) : kNegInf;
+          const double t2 =
+              (p_phi.sign_or_phase != 0.0 && std::isfinite(p_phi.log_abs)) ? (log_w + 2.0 * p_phi.log_abs) : kNegInf;
           const double l_rho = logaddexp2(t1, t2);
-          if (!std::isfinite(l_rho)) return;
-          if (std::isfinite(t1)) lw_psi[m] = t1 - l_rho;
+          if (!std::isfinite(l_rho))
+            return;
+          if (std::isfinite(t1))
+            lw_psi[m] = t1 - l_rho;
           if (p_phi.sign_or_phase != 0.0 && std::isfinite(p_phi.log_abs)) {
             lw_phi[m] = 2.0 * p_phi.log_abs - l_rho;
           }
-          if (de != 0.0 && std::isfinite(de) && p_psi.sign_or_phase != 0.0 &&
-              p_phi.sign_or_phase != 0.0 && std::isfinite(p_psi.log_abs) &&
-              std::isfinite(p_phi.log_abs)) {
+          if (de != 0.0 && std::isfinite(de) && p_psi.sign_or_phase != 0.0 && p_phi.sign_or_phase != 0.0 &&
+              std::isfinite(p_psi.log_abs) && std::isfinite(p_phi.log_abs)) {
             s_hov[m] = p_psi.sign_or_phase * p_phi.sign_or_phase * (de > 0.0 ? 1.0 : -1.0);
             la_hov[m] = p_psi.log_abs + p_phi.log_abs + std::log(std::abs(de)) - l_rho;
           }
@@ -1104,15 +1080,15 @@ MultiplierResult estimate_guided_multiplier_squared(
   eval_chain(guide_samples_2_n_x_d, 0x77ULL, s2, la2, lw_psi2, lw_phi2);
 
   MultiplierResult res;
-  res.factor_psi_chain = blocking_ratio_log_domain(
-      s1.data(), la1.data(), lw_psi1.data(), guide_samples_1_n_x_d.rows(), n_blocks);
-  res.factor_phi_chain = blocking_ratio_log_domain(
-      s2.data(), la2.data(), lw_phi2.data(), guide_samples_2_n_x_d.rows(), n_blocks);
+  res.factor_psi_chain =
+      blocking_ratio_log_domain(s1.data(), la1.data(), lw_psi1.data(), guide_samples_1_n_x_d.rows(), n_blocks);
+  res.factor_phi_chain =
+      blocking_ratio_log_domain(s2.data(), la2.data(), lw_phi2.data(), guide_samples_2_n_x_d.rows(), n_blocks);
   res.mu_squared = product_of_independent_estimates(res.factor_psi_chain, res.factor_phi_chain);
   const double mu_abs = std::sqrt(std::max(res.mu_squared.value, 0.0));
   res.mu_estimate = res.factor_phi_chain.sign * mu_abs;
-  res.mu_std_err = (mu_abs > 1.0e-12) ? (res.mu_squared.std_err / (2.0 * mu_abs))
-                                      : std::sqrt(std::max(res.mu_squared.std_err, 0.0));
+  res.mu_std_err =
+      (mu_abs > 1.0e-12) ? (res.mu_squared.std_err / (2.0 * mu_abs)) : std::sqrt(std::max(res.mu_squared.std_err, 0.0));
   return res;
 }
 
@@ -1135,14 +1111,14 @@ core::Tensor<double> project_stiefel_tangent(core::ConstMatrixView U_p_x_k,
   if (metric == StiefelMetric::kCanonical) {
     // Delta = G - U * (G^T * U)
     core::Tensor<double> gtu({k, k}, true);
-    core::linalg::gemm(G_p_x_k, U_p_x_k, gtu.matrix_view(), 1.0, 0.0,
-                       core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans);
+    core::linalg::gemm(G_p_x_k, U_p_x_k, gtu.matrix_view(), 1.0, 0.0, core::linalg::Transpose::kTrans,
+                       core::linalg::Transpose::kNoTrans);
     core::linalg::gemm(U_p_x_k, gtu.matrix_view(), out.matrix_view(), -1.0, 1.0);
   } else {
     // Delta = G - 0.5 * U * (U^T G + G^T U)
     core::Tensor<double> utg({k, k}, true);
-    core::linalg::gemm(U_p_x_k, G_p_x_k, utg.matrix_view(), 1.0, 0.0,
-                       core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans);
+    core::linalg::gemm(U_p_x_k, G_p_x_k, utg.matrix_view(), 1.0, 0.0, core::linalg::Transpose::kTrans,
+                       core::linalg::Transpose::kNoTrans);
     core::Tensor<double> sym({k, k}, false);
     for (std::size_t i = 0; i < k; ++i) {
       for (std::size_t j = 0; j < k; ++j) {
@@ -1164,9 +1140,8 @@ core::Tensor<double> stiefel_retract_polar(core::ConstMatrixView M_p_x_k) {
   core::Tensor<double> Vt({k, k}, false);
   std::vector<double> S(k, 0.0);
   if (!matrix_all_finite(M_p_x_k) ||
-      core::linalg::svd_thin(M_p_x_k, W.matrix_view(), S.data(), Vt.matrix_view()) != 0 ||
-      !vec_all_finite(S) || !matrix_all_finite(W.matrix_view()) ||
-      !matrix_all_finite(Vt.matrix_view())) {
+      core::linalg::svd_thin(M_p_x_k, W.matrix_view(), S.data(), Vt.matrix_view()) != 0 || !vec_all_finite(S) ||
+      !matrix_all_finite(W.matrix_view()) || !matrix_all_finite(Vt.matrix_view())) {
     throw std::runtime_error("stiefel_retract_polar: svd_thin failed");
   }
   core::Tensor<double> out({P, k}, true);
@@ -1186,8 +1161,8 @@ StiefelAscentResult stiefel_cayley_ascent(core::ConstMatrixView U_p_x_k,
 
   // W = G * U^T - U * G^T, skew-symmetrized A = 0.5 * (W - W^T) in so(P)
   core::Tensor<double> gut({P, P}, true);
-  core::linalg::gemm(G_p_x_k, U_p_x_k, gut.matrix_view(), 1.0, 0.0,
-                     core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kTrans);
+  core::linalg::gemm(G_p_x_k, U_p_x_k, gut.matrix_view(), 1.0, 0.0, core::linalg::Transpose::kNoTrans,
+                     core::linalg::Transpose::kTrans);
   core::Tensor<double> A({P, P}, false);
   for (std::size_t i = 0; i < P; ++i) {
     for (std::size_t j = 0; j < P; ++j) {
@@ -1241,7 +1216,8 @@ StiefelAscentResult stiefel_cayley_ascent(core::ConstMatrixView U_p_x_k,
   core::Tensor<double> utu({k, k}, true);
   core::linalg::gemm(res.u_new.matrix_view(), res.u_new.matrix_view(), utu.matrix_view(), 1.0, 0.0,
                      core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans);
-  for (std::size_t i = 0; i < k; ++i) utu(i, i) -= 1.0;
+  for (std::size_t i = 0; i < k; ++i)
+    utu(i, i) -= 1.0;
   if (!ok || matrix_fro_norm(utu.matrix_view()) > 1.0e-12) {
     res.u_new = stiefel_retract_polar(res.u_new.matrix_view());
   }
@@ -1254,8 +1230,7 @@ StiefelAscentResult stiefel_polar_ascent(core::ConstMatrixView U_p_x_k,
                                          double max_step_angle) {
   const std::size_t P = U_p_x_k.rows();
   const std::size_t k = U_p_x_k.cols();
-  core::Tensor<double> tangent =
-      project_stiefel_tangent(U_p_x_k, G_p_x_k, StiefelMetric::kEuclidean);
+  core::Tensor<double> tangent = project_stiefel_tangent(U_p_x_k, G_p_x_k, StiefelMetric::kEuclidean);
   const double tan_fro = matrix_fro_norm(tangent.matrix_view());
 
   StiefelAscentResult res;
@@ -1288,8 +1263,7 @@ StiefelAscentResult stiefel_polar_ascent(core::ConstMatrixView U_p_x_k,
   return res;
 }
 
-std::vector<double> subspace_principal_angles(core::ConstMatrixView U1_p_x_k,
-                                              core::ConstMatrixView U2_p_x_k) {
+std::vector<double> subspace_principal_angles(core::ConstMatrixView U1_p_x_k, core::ConstMatrixView U2_p_x_k) {
   const std::size_t P = U1_p_x_k.rows();
   const std::size_t k1 = U1_p_x_k.cols();
   const std::size_t k2 = U2_p_x_k.cols();
@@ -1297,8 +1271,8 @@ std::vector<double> subspace_principal_angles(core::ConstMatrixView U1_p_x_k,
   (void)P;
   const std::size_t km = std::min(k1, k2);
   core::Tensor<double> prod({k1, k2}, true);
-  core::linalg::gemm(U1_p_x_k, U2_p_x_k, prod.matrix_view(), 1.0, 0.0,
-                     core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans);
+  core::linalg::gemm(U1_p_x_k, U2_p_x_k, prod.matrix_view(), 1.0, 0.0, core::linalg::Transpose::kTrans,
+                     core::linalg::Transpose::kNoTrans);
   core::Tensor<double> W({k1, km}, false);
   core::Tensor<double> Vt({km, k2}, false);
   std::vector<double> S(km, 0.0);
@@ -1315,12 +1289,11 @@ std::vector<double> subspace_principal_angles(core::ConstMatrixView U1_p_x_k,
   return angles;
 }
 
-core::Tensor<double> compute_stiefel_u_gradient(
-    core::ConstMatrixView U_p_x_k,
-    core::ConstMatrixView overlap_matrix_p_x_p,
-    const std::vector<double>& lambdas,
-    core::ConstMatrixView hamiltonian_overlap_p_x_p,
-    StiefelGradMode mode) {
+core::Tensor<double> compute_stiefel_u_gradient(core::ConstMatrixView U_p_x_k,
+                                                core::ConstMatrixView overlap_matrix_p_x_p,
+                                                const std::vector<double>& lambdas,
+                                                core::ConstMatrixView hamiltonian_overlap_p_x_p,
+                                                StiefelGradMode mode) {
   const std::size_t P = U_p_x_k.rows();
   const std::size_t k = U_p_x_k.cols();
   if (lambdas.size() != k) {
@@ -1343,28 +1316,26 @@ core::Tensor<double> compute_stiefel_u_gradient(
     }
   } else {
     if (hamiltonian_overlap_p_x_p.empty()) {
-      throw std::invalid_argument(
-          "compute_stiefel_u_gradient: hamiltonian_overlap_p_x_p required for kEulerLagrange");
+      throw std::invalid_argument("compute_stiefel_u_gradient: hamiltonian_overlap_p_x_p required for kEulerLagrange");
     }
     core::linalg::gemm(hamiltonian_overlap_p_x_p, U_p_x_k, G.matrix_view(), -2.0, 0.0);
   }
   return G;
 }
 
-MatrixMaxMinResult solve_exact_matrix_maxmin(
-    core::ConstMatrixView h_mat_n_x_n,
-    const std::vector<double>& evals_n,
-    core::ConstMatrixView psi_exact_n_x_n,
-    core::ConstMatrixView phi_basis_n_x_p,
-    std::size_t k_target,
-    const std::vector<double>& lambdas,
-    double penalty_factor,
-    core::ConstMatrixView u_init_p_x_k,
-    int n_steps,
-    double lr_u,
-    double max_step_angle,
-    const std::string& inner_mode,
-    StiefelRetraction retraction) {
+MatrixMaxMinResult solve_exact_matrix_maxmin(core::ConstMatrixView h_mat_n_x_n,
+                                             const std::vector<double>& evals_n,
+                                             core::ConstMatrixView psi_exact_n_x_n,
+                                             core::ConstMatrixView phi_basis_n_x_p,
+                                             std::size_t k_target,
+                                             const std::vector<double>& lambdas,
+                                             double penalty_factor,
+                                             core::ConstMatrixView u_init_p_x_k,
+                                             int n_steps,
+                                             double lr_u,
+                                             double max_step_angle,
+                                             const std::string& inner_mode,
+                                             StiefelRetraction retraction) {
   const std::size_t N = phi_basis_n_x_p.rows();
   const std::size_t P = phi_basis_n_x_p.cols();
   if (P <= k_target || k_target == 0) {
@@ -1379,7 +1350,8 @@ MatrixMaxMinResult solve_exact_matrix_maxmin(
 
   core::Tensor<double> u_cur({P, k_target}, true);
   if (u_init_p_x_k.empty()) {
-    for (std::size_t j = 0; j < k_target; ++j) u_cur(j, j) = 1.0;
+    for (std::size_t j = 0; j < k_target; ++j)
+      u_cur(j, j) = 1.0;
   } else {
     u_cur = stiefel_retract_polar(u_init_p_x_k);
   }
@@ -1390,7 +1362,8 @@ MatrixMaxMinResult solve_exact_matrix_maxmin(
 
   // Optimal zero-leakage subspace inside B_P: orthogonal complement of `w_k = Phi_basis^T Psi_k`
   std::vector<double> psi_k_col(N, 0.0);
-  for (std::size_t i = 0; i < N; ++i) psi_k_col[i] = psi_exact_n_x_n(i, k_target);
+  for (std::size_t i = 0; i < N; ++i)
+    psi_k_col[i] = psi_exact_n_x_n(i, k_target);
   std::vector<double> w_k(P, 0.0);
   core::linalg::gemv(core::linalg::Transpose::kTrans, phi_basis_n_x_p, psi_k_col.data(), w_k.data());
   const double w_norm = core::linalg::nrm2(P, w_k.data());
@@ -1398,11 +1371,13 @@ MatrixMaxMinResult solve_exact_matrix_maxmin(
   core::Tensor<double> null_w;
   if (w_norm > 1.0e-14) {
     core::Tensor<double> w_unit({P, 1}, false);
-    for (std::size_t p = 0; p < P; ++p) w_unit(p, 0) = w_k[p] / w_norm;
+    for (std::size_t p = 0; p < P; ++p)
+      w_unit(p, 0) = w_k[p] / w_norm;
     null_w = orthonormal_complement_basis(w_unit.matrix_view());  // [P, P - 1]
   } else {
     null_w.resize({P, P}, true);
-    for (std::size_t p = 0; p < P; ++p) null_w(p, p) = 1.0;
+    for (std::size_t p = 0; p < P; ++p)
+      null_w(p, p) = 1.0;
   }
 
   // Pick the `k_target` directions inside `null_w` with largest overlap onto `Psi_0 .. Psi_{k-1}`
@@ -1411,40 +1386,39 @@ MatrixMaxMinResult solve_exact_matrix_maxmin(
   core::linalg::gemm(phi_basis_n_x_p, null_w.matrix_view(), phi_null.matrix_view());
   core::ConstMatrixView psi_low = psi_exact_n_x_n.submatrix(0, 0, N, k_target);
   core::Tensor<double> c_null({null_dim, k_target}, true);
-  core::linalg::gemm(phi_null.matrix_view(), psi_low, c_null.matrix_view(), 1.0, 0.0,
-                     core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans);
+  core::linalg::gemm(phi_null.matrix_view(), psi_low, c_null.matrix_view(), 1.0, 0.0, core::linalg::Transpose::kTrans,
+                     core::linalg::Transpose::kNoTrans);
 
   core::Tensor<double> u_low_svd({null_dim, k_target}, false);
   core::Tensor<double> vt_dummy({k_target, k_target}, false);
   std::vector<double> s_dummy(k_target, 0.0);
   if (!matrix_all_finite(c_null.matrix_view()) ||
-      core::linalg::svd_thin(c_null.matrix_view(), u_low_svd.matrix_view(), s_dummy.data(),
-                             vt_dummy.matrix_view()) != 0 ||
+      core::linalg::svd_thin(c_null.matrix_view(), u_low_svd.matrix_view(), s_dummy.data(), vt_dummy.matrix_view()) !=
+          0 ||
       !vec_all_finite(s_dummy)) {
     throw std::runtime_error("solve_exact_matrix_maxmin: svd_thin failed");
   }
   result.u_zero_leak_opt.resize({P, k_target}, true);
-  core::linalg::gemm(null_w.matrix_view(), u_low_svd.matrix_view(),
-                     result.u_zero_leak_opt.matrix_view());
+  core::linalg::gemm(null_w.matrix_view(), u_low_svd.matrix_view(), result.u_zero_leak_opt.matrix_view());
 
   for (int step = 0; step <= n_steps; ++step) {
     core::Tensor<double> phi_u({N, k_target}, true);
     core::linalg::gemm(phi_basis_n_x_p, u_cur.matrix_view(), phi_u.matrix_view());
 
     std::vector<double> leak_vec(k_target, 0.0);
-    core::linalg::gemv(core::linalg::Transpose::kTrans, phi_u.matrix_view(), psi_k_col.data(),
-                       leak_vec.data());
+    core::linalg::gemv(core::linalg::Transpose::kTrans, phi_u.matrix_view(), psi_k_col.data(), leak_vec.data());
     double max_leak = 0.0;
-    for (double lv : leak_vec) max_leak = std::max(max_leak, std::abs(lv));
+    for (double lv : leak_vec)
+      max_leak = std::max(max_leak, std::abs(lv));
 
     core::Tensor<double> utu({k_target, k_target}, true);
     core::linalg::gemm(u_cur.matrix_view(), u_cur.matrix_view(), utu.matrix_view(), 1.0, 0.0,
                        core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans);
-    for (std::size_t j = 0; j < k_target; ++j) utu(j, j) -= 1.0;
+    for (std::size_t j = 0; j < k_target; ++j)
+      utu(j, j) -= 1.0;
     const double orth_err = matrix_fro_norm(utu.matrix_view());
 
-    const auto angs =
-        subspace_principal_angles(u_cur.matrix_view(), result.u_zero_leak_opt.matrix_view());
+    const auto angs = subspace_principal_angles(u_cur.matrix_view(), result.u_zero_leak_opt.matrix_view());
     const double angle_opt = angs.empty() ? 0.0 : *std::max_element(angs.begin(), angs.end());
 
     double e_inner = 0.0;
@@ -1480,7 +1454,8 @@ MatrixMaxMinResult solve_exact_matrix_maxmin(
         throw std::runtime_error("solve_exact_matrix_maxmin: penalty eigh_symmetric failed");
       }
       e_pen = w_ev[0];
-      for (std::size_t i = 0; i < N; ++i) psi_star[i] = v_ev(i, 0);
+      for (std::size_t i = 0; i < N; ++i)
+        psi_star[i] = v_ev(i, 0);
 
       std::vector<double> h_psi(N, 0.0);
       core::linalg::gemv(core::linalg::Transpose::kNoTrans, h_mat_n_x_n, psi_star.data(), h_psi.data());
@@ -1490,9 +1465,9 @@ MatrixMaxMinResult solve_exact_matrix_maxmin(
       core::linalg::gemv(core::linalg::Transpose::kTrans, phi_basis_n_x_p, psi_star.data(), s_vec.data());
 
       std::vector<double> res_psi(N, 0.0);
-      for (std::size_t i = 0; i < N; ++i) res_psi[i] = h_psi[i] - e_inner * psi_star[i];
-      core::linalg::gemv(core::linalg::Transpose::kTrans, phi_u.matrix_view(), res_psi.data(),
-                         mu_vec.data());
+      for (std::size_t i = 0; i < N; ++i)
+        res_psi[i] = h_psi[i] - e_inner * psi_star[i];
+      core::linalg::gemv(core::linalg::Transpose::kTrans, phi_u.matrix_view(), res_psi.data(), mu_vec.data());
 
       std::vector<double> stu(k_target, 0.0);
       core::linalg::gemv(core::linalg::Transpose::kTrans, u_cur.matrix_view(), s_vec.data(), stu.data());
@@ -1527,9 +1502,9 @@ MatrixMaxMinResult solve_exact_matrix_maxmin(
       e_pen = e_inner;
 
       std::vector<double> v0(m_perp, 0.0);
-      for (std::size_t i = 0; i < m_perp; ++i) v0[i] = v_ev(i, 0);
-      core::linalg::gemv(core::linalg::Transpose::kNoTrans, b_perp.matrix_view(), v0.data(),
-                         psi_star.data());
+      for (std::size_t i = 0; i < m_perp; ++i)
+        v0[i] = v_ev(i, 0);
+      core::linalg::gemv(core::linalg::Transpose::kNoTrans, b_perp.matrix_view(), v0.data(), psi_star.data());
 
       std::vector<double> h_psi(N, 0.0);
       core::linalg::gemv(core::linalg::Transpose::kNoTrans, h_mat_n_x_n, psi_star.data(), h_psi.data());
@@ -1537,9 +1512,9 @@ MatrixMaxMinResult solve_exact_matrix_maxmin(
       core::linalg::gemv(core::linalg::Transpose::kTrans, phi_basis_n_x_p, psi_star.data(), s_vec.data());
 
       std::vector<double> res_psi(N, 0.0);
-      for (std::size_t i = 0; i < N; ++i) res_psi[i] = h_psi[i] - e_inner * psi_star[i];
-      core::linalg::gemv(core::linalg::Transpose::kTrans, phi_u.matrix_view(), res_psi.data(),
-                         mu_vec.data());
+      for (std::size_t i = 0; i < N; ++i)
+        res_psi[i] = h_psi[i] - e_inner * psi_star[i];
+      core::linalg::gemv(core::linalg::Transpose::kTrans, phi_u.matrix_view(), res_psi.data(), mu_vec.data());
 
       for (std::size_t p = 0; p < P; ++p) {
         for (std::size_t j = 0; j < k_target; ++j) {
@@ -1597,19 +1572,18 @@ MaxMinLossEvaluator::MaxMinLossEvaluator(RealLocalEnergyFn local_energy_fn,
   }
 }
 
-MaxMinAuxData MaxMinLossEvaluator::evaluate(
-    const Wavefunction& wf,
-    core::ConstMatrixView walkers_b_x_d,
-    core::ConstMatrixView u_rot_p_x_k,
-    std::uint64_t base_seed,
-    std::uint64_t step_idx,
-    double* grad_params_out,
-    KfacBlockAccumulator* kfac_acc,
-    core::MatrixView<double> O_bar_out,
-    double* eps_bar_out,
-    double* mu_O_out,
-    const double* smc_weights,
-    core::ThreadArenaPool& pool) const {
+MaxMinAuxData MaxMinLossEvaluator::evaluate(const Wavefunction& wf,
+                                            core::ConstMatrixView walkers_b_x_d,
+                                            core::ConstMatrixView u_rot_p_x_k,
+                                            std::uint64_t base_seed,
+                                            std::uint64_t step_idx,
+                                            double* grad_params_out,
+                                            KfacBlockAccumulator* kfac_acc,
+                                            core::MatrixView<double> O_bar_out,
+                                            double* eps_bar_out,
+                                            double* mu_O_out,
+                                            const double* smc_weights,
+                                            core::ThreadArenaPool& pool) const {
   const std::size_t B = walkers_b_x_d.rows();
   const std::size_t P_sub = subspace_.dim();
   const std::size_t k_dim = lambdas_.size();
@@ -1627,7 +1601,8 @@ MaxMinAuxData MaxMinLossEvaluator::evaluate(
   aux.overlap_matrix.resize({P_sub, P_sub}, true);
   aux.overlap_matrix_raw.resize({P_sub, P_sub}, true);
   aux.hamiltonian_overlap_matrix.resize({P_sub, P_sub}, true);
-  if (B == 0) return aux;
+  if (B == 0)
+    return aux;
   aux.local_energy.resize({B}, true);
   aux.local_fidelities.resize({B, k_dim}, true);
 
@@ -1648,8 +1623,8 @@ MaxMinAuxData MaxMinLossEvaluator::evaluate(
         la_psi_main[n] = pv.log_abs;
         for (std::size_t p = 0; p < P_sub; ++p) {
           const PsiVal ph = subspace_.phi_wfs[p]->eval_log_psi(r, arena);
-          if (pv.sign_or_phase != 0.0 && ph.sign_or_phase != 0.0 &&
-              std::isfinite(pv.log_abs) && std::isfinite(ph.log_abs)) {
+          if (pv.sign_or_phase != 0.0 && ph.sign_or_phase != 0.0 && std::isfinite(pv.log_abs) &&
+              std::isfinite(ph.log_abs)) {
             s_r_main(n, p) = ph.sign_or_phase * pv.sign_or_phase;
             la_r_main(n, p) = ph.log_abs - pv.log_abs;
           }
@@ -1701,16 +1676,16 @@ MaxMinAuxData MaxMinLossEvaluator::evaluate(
           const std::size_t idx = sub_idx[m];
           core::ConstMatrixView r(cache.positions.data() + idx * D, ne, ndim);
           const PsiVal pv = wf.eval_log_psi(r, arena);
-          if (pv.sign_or_phase != 0.0 && cache.signs[idx] != 0.0 &&
-              std::isfinite(pv.log_abs) && std::isfinite(cache.log_abs_phi[idx])) {
+          if (pv.sign_or_phase != 0.0 && cache.signs[idx] != 0.0 && std::isfinite(pv.log_abs) &&
+              std::isfinite(cache.log_abs_phi[idx])) {
             s_r2[m] = pv.sign_or_phase * cache.signs[idx];
             la_r2[m] = pv.log_abs - cache.log_abs_phi[idx];
           }
         },
         pool);
 
-    const auto [sa_p, laa_p] = detail::clipped_signed_logmeanexp(
-        s_r2.data(), la_r2.data(), m_sub, cfg_.clip_overlap, cfg_.clip_from_median);
+    const auto [sa_p, laa_p] =
+        detail::clipped_signed_logmeanexp(s_r2.data(), la_r2.data(), m_sub, cfg_.clip_overlap, cfg_.clip_from_median);
     sign_a[p] = sa_p;
     la_a[p] = laa_p;
     if (sa_p != 0.0 && std::isfinite(laa_p) && laa_p > l_a_max) {
@@ -1779,10 +1754,10 @@ MaxMinAuxData MaxMinLossEvaluator::evaluate(
   if (cfg_.clip_overlap > 0.0) {
     std::vector<double> b_clip(P_sub, 0.0);
     for (std::size_t p = 0; p < P_sub; ++p) {
-      for (std::size_t n = 0; n < B; ++n) col_buf[n] = r_hat(n, p);
-      b_clip[p] = clip_local_values(
-          col_buf.data(), B, b_raw[p], cfg_.clip_overlap, cfg_.clip_from_median,
-          /*center_at_clipped_value=*/true, diff_buf.data(), w_ptr, /*use_p95_cap=*/true);
+      for (std::size_t n = 0; n < B; ++n)
+        col_buf[n] = r_hat(n, p);
+      b_clip[p] = clip_local_values(col_buf.data(), B, b_raw[p], cfg_.clip_overlap, cfg_.clip_from_median,
+                                    /*center_at_clipped_value=*/true, diff_buf.data(), w_ptr, /*use_p95_cap=*/true);
     }
     for (std::size_t p = 0; p < P_sub; ++p) {
       for (std::size_t q = 0; q < P_sub; ++q) {
@@ -1795,12 +1770,12 @@ MaxMinAuxData MaxMinLossEvaluator::evaluate(
 
   std::vector<double> e_diff(B, 0.0);
   if (cfg_.clip_local_energy > 0.0) {
-    aux.clipped_energy = clip_local_values(
-        aux.local_energy.data(), B, mean_e, cfg_.clip_local_energy,
-        cfg_.clip_from_median, cfg_.center_at_clipped_energy, e_diff.data(), w_ptr);
+    aux.clipped_energy = clip_local_values(aux.local_energy.data(), B, mean_e, cfg_.clip_local_energy,
+                                           cfg_.clip_from_median, cfg_.center_at_clipped_energy, e_diff.data(), w_ptr);
   } else {
     aux.clipped_energy = mean_e;
-    for (std::size_t n = 0; n < B; ++n) e_diff[n] = aux.local_energy[n] - mean_e;
+    for (std::size_t n = 0; n < B; ++n)
+      e_diff[n] = aux.local_energy[n] - mean_e;
   }
 
   std::vector<double> h_vec(P_sub, 0.0);
@@ -1811,9 +1786,8 @@ MaxMinAuxData MaxMinLossEvaluator::evaluate(
       hr_mean += (has_smc ? p_norm[n] : inv_b) * col_buf[n];
     }
     if (cfg_.clip_overlap > 0.0) {
-      h_vec[p] = clip_local_values(
-          col_buf.data(), B, hr_mean, cfg_.clip_overlap, cfg_.clip_from_median,
-          /*center_at_clipped_value=*/true, diff_buf.data(), w_ptr, /*use_p95_cap=*/true);
+      h_vec[p] = clip_local_values(col_buf.data(), B, hr_mean, cfg_.clip_overlap, cfg_.clip_from_median,
+                                   /*center_at_clipped_value=*/true, diff_buf.data(), w_ptr, /*use_p95_cap=*/true);
     } else {
       h_vec[p] = hr_mean;
     }
@@ -1827,13 +1801,14 @@ MaxMinAuxData MaxMinLossEvaluator::evaluate(
   // 6. Merged custom-JVP parameter sensitivity on `|psi_theta|^2`
   std::vector<double> total_diff = e_diff;
   for (std::size_t j = 0; j < k_dim; ++j) {
-    for (std::size_t n = 0; n < B; ++n) col_buf[n] = aux.local_fidelities(n, j);
+    for (std::size_t n = 0; n < B; ++n)
+      col_buf[n] = aux.local_fidelities(n, j);
     if (cfg_.clip_overlap > 0.0) {
-      clip_local_values(col_buf.data(), B, aux.fidelities[j], cfg_.clip_overlap,
-                        cfg_.clip_from_median, /*center_at_clipped_value=*/true,
-                        diff_buf.data(), w_ptr, /*use_p95_cap=*/true);
+      clip_local_values(col_buf.data(), B, aux.fidelities[j], cfg_.clip_overlap, cfg_.clip_from_median,
+                        /*center_at_clipped_value=*/true, diff_buf.data(), w_ptr, /*use_p95_cap=*/true);
     } else {
-      for (std::size_t n = 0; n < B; ++n) diff_buf[n] = col_buf[n] - aux.fidelities[j];
+      for (std::size_t n = 0; n < B; ++n)
+        diff_buf[n] = col_buf[n] - aux.fidelities[j];
     }
     const double lam = lambdas_[j];
     for (std::size_t n = 0; n < B; ++n) {
@@ -1884,7 +1859,8 @@ MaxMinAuxData MaxMinLossEvaluator::evaluate(
     std::vector<double> mu_vec(n_params, 0.0);
     for (std::size_t n = 0; n < B; ++n) {
       const double pn = has_smc ? p_norm[n] : inv_b;
-      if (n_params > 0) core::linalg::axpy(n_params, pn, O_mat.row_ptr(n), mu_vec.data());
+      if (n_params > 0)
+        core::linalg::axpy(n_params, pn, O_mat.row_ptr(n), mu_vec.data());
     }
     if (mu_O_out != nullptr && n_params > 0) {
       std::memcpy(mu_O_out, mu_vec.data(), n_params * sizeof(double));
@@ -1914,16 +1890,14 @@ MaxMinAnchorOptimizer::MaxMinAnchorOptimizer(std::size_t p_dim,
                                              std::vector<double> lambdas,
                                              MaxMinScheduleConfig cfg,
                                              core::ConstMatrixView u_init_p_x_k)
-    : p_dim_(p_dim),
-      k_dim_(k_dim),
-      lambdas_(std::move(lambdas)),
-      cfg_(cfg) {
+    : p_dim_(p_dim), k_dim_(k_dim), lambdas_(std::move(lambdas)), cfg_(cfg) {
   if (p_dim_ <= k_dim_ || k_dim_ == 0 || lambdas_.size() != k_dim_) {
     throw std::invalid_argument("MaxMinAnchorOptimizer requires P > k >= 1 and len(lambdas) == k");
   }
   u_cur_.resize({p_dim_, k_dim_}, true);
   if (u_init_p_x_k.empty()) {
-    for (std::size_t j = 0; j < k_dim_; ++j) u_cur_(j, j) = 1.0;
+    for (std::size_t j = 0; j < k_dim_; ++j)
+      u_cur_(j, j) = 1.0;
   } else {
     u_cur_ = stiefel_retract_polar(u_init_p_x_k);
   }
@@ -1934,12 +1908,10 @@ MaxMinAnchorOptimizer::MaxMinAnchorOptimizer(std::size_t p_dim,
   h_ema_.resize({p_dim_, p_dim_}, true);
 }
 
-MaxMinOptimizerStepInfo MaxMinAnchorOptimizer::observe_and_maybe_step(int step,
-                                                                      const MaxMinAuxData& aux) {
+MaxMinOptimizerStepInfo MaxMinAnchorOptimizer::observe_and_maybe_step(int step, const MaxMinAuxData& aux) {
   MaxMinOptimizerStepInfo info;
   const int freeze_start = std::max(0, cfg_.total_iterations - cfg_.u_freeze_last_steps);
-  const bool in_u_window =
-      (cfg_.u_update_every > 0) && (step >= cfg_.u_warmup_steps) && (step < freeze_start);
+  const bool in_u_window = (cfg_.u_update_every > 0) && (step >= cfg_.u_warmup_steps) && (step < freeze_start);
   if (!in_u_window) {
     m_block_sum_.set_zero();
     h_block_sum_.set_zero();
@@ -1948,9 +1920,8 @@ MaxMinOptimizerStepInfo MaxMinAnchorOptimizer::observe_and_maybe_step(int step,
     return info;
   }
 
-  const int settle_steps = static_cast<int>(std::floor(
-      std::clamp(cfg_.u_settle_frac, 0.0, 0.95) *
-      static_cast<double>(std::max(cfg_.u_update_every - 1, 0))));
+  const int settle_steps = static_cast<int>(std::floor(std::clamp(cfg_.u_settle_frac, 0.0, 0.95) *
+                                                       static_cast<double>(std::max(cfg_.u_update_every - 1, 0))));
   ++block_pos_;
   if (block_pos_ > settle_steps) {
     for (std::size_t i = 0; i < m_block_sum_.size(); ++i) {
@@ -1985,19 +1956,15 @@ MaxMinOptimizerStepInfo MaxMinAnchorOptimizer::observe_and_maybe_step(int step,
       h_mean = h_ema_;
     }
 
-    const core::Tensor<double> grad_u = compute_stiefel_u_gradient(
-        u_cur_.matrix_view(), m_mean.matrix_view(), lambdas_,
-        h_mean.matrix_view(), cfg_.grad_mode);
-    const double cur_lr =
-        cfg_.u_lr / (1.0 + cfg_.u_lr_decay * static_cast<double>(u_updates_done_));
+    const core::Tensor<double> grad_u = compute_stiefel_u_gradient(u_cur_.matrix_view(), m_mean.matrix_view(), lambdas_,
+                                                                   h_mean.matrix_view(), cfg_.grad_mode);
+    const double cur_lr = cfg_.u_lr / (1.0 + cfg_.u_lr_decay * static_cast<double>(u_updates_done_));
 
     core::Tensor<double> u_prev = u_cur_;
     const StiefelAscentResult asc =
         (cfg_.retraction == StiefelRetraction::kCayley)
-            ? stiefel_cayley_ascent(u_cur_.matrix_view(), grad_u.matrix_view(), cur_lr,
-                                    cfg_.u_max_step_angle)
-            : stiefel_polar_ascent(u_cur_.matrix_view(), grad_u.matrix_view(), cur_lr,
-                                   cfg_.u_max_step_angle);
+            ? stiefel_cayley_ascent(u_cur_.matrix_view(), grad_u.matrix_view(), cur_lr, cfg_.u_max_step_angle)
+            : stiefel_polar_ascent(u_cur_.matrix_view(), grad_u.matrix_view(), cur_lr, cfg_.u_max_step_angle);
     u_cur_ = asc.u_new;
 
     const auto angs = subspace_principal_angles(u_prev.matrix_view(), u_cur_.matrix_view());

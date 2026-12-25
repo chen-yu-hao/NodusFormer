@@ -44,11 +44,9 @@ inline std::size_t envelope_pi_cols(const EnvelopeSpec& spec, const EnvelopeChan
   return (spec.cfg.kind == EnvelopeKind::kBottleneck) ? spec.cfg.bottleneck_nenv : cm.out_dim;
 }
 
-inline void apply_pi_rms_norm_cols(std::size_t na,
-                                   std::size_t n_cols,
-                                   const double* raw_pi,
-                                   double* eff_pi) noexcept {
-  if (na == 0 || n_cols == 0) return;
+inline void apply_pi_rms_norm_cols(std::size_t na, std::size_t n_cols, const double* raw_pi, double* eff_pi) noexcept {
+  if (na == 0 || n_cols == 0)
+    return;
   const double inv_na = 1.0 / static_cast<double>(na);
   constexpr double eps = NodusFormerWavefunction::kEnvelopePiNormEps;
   for (std::size_t m = 0; m < n_cols; ++m) {
@@ -69,7 +67,8 @@ inline void apply_pi_rms_norm_vjp_cols(std::size_t na,
                                        const double* raw_pi,
                                        const double* g_eff,
                                        double* g_raw) noexcept {
-  if (na == 0 || n_cols == 0) return;
+  if (na == 0 || n_cols == 0)
+    return;
   const double inv_na = 1.0 / static_cast<double>(na);
   constexpr double eps = NodusFormerWavefunction::kEnvelopePiNormEps;
   for (std::size_t m = 0; m < n_cols; ++m) {
@@ -105,7 +104,8 @@ inline void apply_olr_det_rms_norm(std::size_t d_a,
                                    std::size_t rank,
                                    const double* raw_w,
                                    double* eff_w) noexcept {
-  if (d_a == 0 || k_tot == 0 || rank == 0) return;
+  if (d_a == 0 || k_tot == 0 || rank == 0)
+    return;
   const std::size_t mr = k_tot * rank;
   const double inv_n = 1.0 / static_cast<double>(d_a * rank);
   const double target = olr_det_target_rms(d_a);
@@ -114,13 +114,15 @@ inline void apply_olr_det_rms_norm(std::size_t d_a,
     double ms = 0.0;
     for (std::size_t i = 0; i < d_a; ++i) {
       const double* row = raw_w + i * mr + k * rank;
-      for (std::size_t r = 0; r < rank; ++r) ms += row[r] * row[r];
+      for (std::size_t r = 0; r < rank; ++r)
+        ms += row[r] * row[r];
     }
     const double s = target / std::sqrt(ms * inv_n + eps);
     for (std::size_t i = 0; i < d_a; ++i) {
       const double* src = raw_w + i * mr + k * rank;
       double* dst = eff_w + i * mr + k * rank;
-      for (std::size_t r = 0; r < rank; ++r) dst[r] = src[r] * s;
+      for (std::size_t r = 0; r < rank; ++r)
+        dst[r] = src[r] * s;
     }
   }
 }
@@ -132,7 +134,8 @@ inline void apply_olr_det_rms_norm_vjp_accum(std::size_t d_a,
                                              const double* g_eff,
                                              double* g_raw_accum,
                                              double* s_out = nullptr) noexcept {
-  if (d_a == 0 || k_tot == 0 || rank == 0) return;
+  if (d_a == 0 || k_tot == 0 || rank == 0)
+    return;
   const std::size_t mr = k_tot * rank;
   const double inv_n = 1.0 / static_cast<double>(d_a * rank);
   const double target = olr_det_target_rms(d_a);
@@ -141,17 +144,21 @@ inline void apply_olr_det_rms_norm_vjp_accum(std::size_t d_a,
     double ms = 0.0;
     for (std::size_t i = 0; i < d_a; ++i) {
       const double* row = raw_w + i * mr + k * rank;
-      for (std::size_t r = 0; r < rank; ++r) ms += row[r] * row[r];
+      for (std::size_t r = 0; r < rank; ++r)
+        ms += row[r] * row[r];
     }
     const double inv_r = 1.0 / std::sqrt(ms * inv_n + eps);
     const double s = target * inv_r;
-    if (s_out) s_out[k] = s;
-    if (!g_raw_accum) continue;
+    if (s_out)
+      s_out[k] = s;
+    if (!g_raw_accum)
+      continue;
     double dot = 0.0;
     for (std::size_t i = 0; i < d_a; ++i) {
       const double* r_row = raw_w + i * mr + k * rank;
       const double* g_row = g_eff + i * mr + k * rank;
-      for (std::size_t r = 0; r < rank; ++r) dot += g_row[r] * (r_row[r] * inv_r);
+      for (std::size_t r = 0; r < rank; ++r)
+        dot += g_row[r] * (r_row[r] * inv_r);
     }
     const double c = dot * inv_n;
     for (std::size_t i = 0; i < d_a; ++i) {
@@ -172,7 +179,8 @@ inline void apply_lv_det_rms_norm(std::size_t k_tot,
                                   const double* raw_v,
                                   double* eff_v) noexcept {
   const std::size_t n = rank * ne;
-  if (k_tot == 0 || n == 0) return;
+  if (k_tot == 0 || n == 0)
+    return;
   const double inv_n = 1.0 / static_cast<double>(n);
   const double target = lv_det_target_rms(rank);
   constexpr double eps = NodusFormerWavefunction::kLowrankHeadNormEps;
@@ -180,9 +188,11 @@ inline void apply_lv_det_rms_norm(std::size_t k_tot,
     const double* src = raw_v + k * n;
     double* dst = eff_v + k * n;
     double ms = 0.0;
-    for (std::size_t j = 0; j < n; ++j) ms += src[j] * src[j];
+    for (std::size_t j = 0; j < n; ++j)
+      ms += src[j] * src[j];
     const double s = target / std::sqrt(ms * inv_n + eps);
-    for (std::size_t j = 0; j < n; ++j) dst[j] = src[j] * s;
+    for (std::size_t j = 0; j < n; ++j)
+      dst[j] = src[j] * s;
   }
 }
 
@@ -193,7 +203,8 @@ inline void apply_lv_det_rms_norm_vjp_inplace(std::size_t k_tot,
                                               double* g_inout,
                                               double* s_out = nullptr) noexcept {
   const std::size_t n = rank * ne;
-  if (k_tot == 0 || n == 0) return;
+  if (k_tot == 0 || n == 0)
+    return;
   const double inv_n = 1.0 / static_cast<double>(n);
   const double target = lv_det_target_rms(rank);
   constexpr double eps = NodusFormerWavefunction::kLowrankHeadNormEps;
@@ -201,12 +212,15 @@ inline void apply_lv_det_rms_norm_vjp_inplace(std::size_t k_tot,
     const double* src = raw_v + k * n;
     double* g = g_inout + k * n;
     double ms = 0.0;
-    for (std::size_t j = 0; j < n; ++j) ms += src[j] * src[j];
+    for (std::size_t j = 0; j < n; ++j)
+      ms += src[j] * src[j];
     const double inv_r = 1.0 / std::sqrt(ms * inv_n + eps);
     const double s = target * inv_r;
-    if (s_out) s_out[k] = s;
+    if (s_out)
+      s_out[k] = s;
     double dot = 0.0;
-    for (std::size_t j = 0; j < n; ++j) dot += g[j] * (src[j] * inv_r);
+    for (std::size_t j = 0; j < n; ++j)
+      dot += g[j] * (src[j] * inv_r);
     const double c = dot * inv_n;
     for (std::size_t j = 0; j < n; ++j) {
       const double u = src[j] * inv_r;
@@ -219,11 +233,11 @@ inline double eval_en_jastrow_primal(std::size_t N,
                                      std::size_t na,
                                      const double* en_params,
                                      core::ConstMatrixView r_ae) noexcept {
-  if (N == 0 || na == 0) return 0.0;
+  if (N == 0 || na == 0)
+    return 0.0;
   const double* c_arr = en_params;
   const double* alp_arr = en_params + na;
-  constexpr double eps2 = NodusFormerWavefunction::kEnJastrowAlphaEps *
-                          NodusFormerWavefunction::kEnJastrowAlphaEps;
+  constexpr double eps2 = NodusFormerWavefunction::kEnJastrowAlphaEps * NodusFormerWavefunction::kEnJastrowAlphaEps;
   double sum = 0.0;
   for (std::size_t I = 0; I < na; ++I) {
     const double cI = c_arr[I];
@@ -244,11 +258,11 @@ inline void eval_en_jastrow_jet_accum(std::size_t N,
                                       double* j_grad,
                                       double& j_val,
                                       double& j_lap) noexcept {
-  if (N == 0 || na == 0) return;
+  if (N == 0 || na == 0)
+    return;
   const double* c_arr = en_params;
   const double* alp_arr = en_params + na;
-  constexpr double eps2 = NodusFormerWavefunction::kEnJastrowAlphaEps *
-                          NodusFormerWavefunction::kEnJastrowAlphaEps;
+  constexpr double eps2 = NodusFormerWavefunction::kEnJastrowAlphaEps * NodusFormerWavefunction::kEnJastrowAlphaEps;
   constexpr double kTiny = 1e-30;
   for (std::size_t I = 0; I < na; ++I) {
     const double cI = c_arr[I];
@@ -288,12 +302,12 @@ inline void eval_en_jastrow_vjp(std::size_t N,
                                 double* dp,
                                 KfacBlockAccumulator* kfac_s,
                                 core::Arena& arena) {
-  if (N == 0 || na == 0) return;
+  if (N == 0 || na == 0)
+    return;
   core::ArenaScope scope(arena);
   const double* c_arr = en_params;
   const double* alp_arr = en_params + na;
-  constexpr double eps2 = NodusFormerWavefunction::kEnJastrowAlphaEps *
-                          NodusFormerWavefunction::kEnJastrowAlphaEps;
+  constexpr double eps2 = NodusFormerWavefunction::kEnJastrowAlphaEps * NodusFormerWavefunction::kEnJastrowAlphaEps;
   double* den_local = kfac_s ? arena.alloc<double>(2 * na) : nullptr;
   for (std::size_t I = 0; I < na; ++I) {
     const double cI = c_arr[I];
@@ -324,7 +338,8 @@ inline void eval_en_jastrow_vjp(std::size_t N,
 }
 
 inline double eval_sigma_eff(double s, double sigma_min) noexcept {
-  if (sigma_min <= 0.0) return s;
+  if (sigma_min <= 0.0)
+    return s;
   constexpr double beta = NodusFormerWavefunction::kEnvelopeSigmaSoftplusBeta;
   const double x = beta * (s - sigma_min);
   const double sp = (x > 0.0) ? (x + std::log1p(std::exp(-x))) : std::log1p(std::exp(x));
@@ -332,7 +347,8 @@ inline double eval_sigma_eff(double s, double sigma_min) noexcept {
 }
 
 inline double eval_sigma_eff_deriv(double s, double sigma_min) noexcept {
-  if (sigma_min <= 0.0) return 1.0;
+  if (sigma_min <= 0.0)
+    return 1.0;
   constexpr double beta = NodusFormerWavefunction::kEnvelopeSigmaSoftplusBeta;
   const double x = beta * (s - sigma_min);
   if (x >= 0.0) {
@@ -394,8 +410,10 @@ class EnvParamTransformKfacProxy final : public KfacBlockAccumulator {
       double* scaled_im = grad_im ? arena_.alloc<double>(size) : nullptr;
       for (std::size_t i = 0; i < size; ++i) {
         const double deriv = eval_sigma_eff_deriv(raw_sigma_[i], sigma_min_);
-        if (scaled_re) scaled_re[i] = grad_re[i] * deriv;
-        if (scaled_im) scaled_im[i] = grad_im[i] * deriv;
+        if (scaled_re)
+          scaled_re[i] = grad_re[i] * deriv;
+        if (scaled_im)
+          scaled_im[i] = grad_im[i] * deriv;
       }
       inner_->accumulate_diagonal(block_idx, scaled_re, scaled_im, size);
       return;
@@ -404,8 +422,10 @@ class EnvParamTransformKfacProxy final : public KfacBlockAccumulator {
       core::ArenaScope scope(arena_);
       double* proj_re = grad_re ? arena_.alloc<double>(size) : nullptr;
       double* proj_im = grad_im ? arena_.alloc<double>(size) : nullptr;
-      if (proj_re) apply_pi_rms_norm_vjp_cols(na_, pi_cols_, raw_pi_, grad_re, proj_re);
-      if (proj_im) apply_pi_rms_norm_vjp_cols(na_, pi_cols_, raw_pi_, grad_im, proj_im);
+      if (proj_re)
+        apply_pi_rms_norm_vjp_cols(na_, pi_cols_, raw_pi_, grad_re, proj_re);
+      if (proj_im)
+        apply_pi_rms_norm_vjp_cols(na_, pi_cols_, raw_pi_, grad_im, proj_im);
       inner_->accumulate_diagonal(block_idx, proj_re, proj_im, size);
       return;
     }
@@ -447,7 +467,8 @@ void eval_biased_attention_primal(core::ConstMatrixView Q,
   const std::size_t N = Q.rows();
   const std::size_t d_v = H * v_dim;
   if (!accum_out) {
-    for (std::size_t i = 0; i < N; ++i) std::memset(out.row_ptr(i), 0, d_v * sizeof(double));
+    for (std::size_t i = 0; i < N; ++i)
+      std::memset(out.row_ptr(i), 0, d_v * sizeof(double));
   }
   double* logits = arena.alloc<double>(N);
   for (std::size_t h = 0; h < H; ++h) {
@@ -459,14 +480,16 @@ void eval_biased_attention_primal(core::ConstMatrixView Q,
       // replace the whole moved query row or just the moved key column.
       const auto offset = (h * N + i) * N;
       const bool column_only = accepted_logits && i != electron;
-      if (column_only) std::copy_n(accepted_logits + offset, N, logits);
+      if (column_only)
+        std::copy_n(accepted_logits + offset, N, logits);
       const auto begin = column_only ? electron : 0;
       const auto end = column_only ? electron + 1 : N;
       for (std::size_t j = begin; j < end; ++j) {
         const double* kj = K.row_ptr(j) + qh0;
         const auto pair = accepted_logits ? (column_only ? i : j) : i * N + j;
         double dot = bias(pair, h);
-        for (std::size_t m = 0; m < qk_dim; ++m) dot += qi[m] * kj[m];
+        for (std::size_t m = 0; m < qk_dim; ++m)
+          dot += qi[m] * kj[m];
         logits[j] = dot;
       }
       if (saved_logits) {
@@ -488,9 +511,11 @@ void eval_biased_attention_primal(core::ConstMatrixView Q,
       double* oi = out.row_ptr(i) + vh0;
       for (std::size_t j = 0; j < N; ++j) {
         const double p = logits[j] * inv_s;
-        if (probs_h_n_n_out) probs_h_n_n_out[(h * N + i) * N + j] = p;
+        if (probs_h_n_n_out)
+          probs_h_n_n_out[(h * N + i) * N + j] = p;
         const double* vj = V.row_ptr(j) + vh0;
-        for (std::size_t d = 0; d < v_dim; ++d) oi[d] += p * vj[d];
+        for (std::size_t d = 0; d < v_dim; ++d)
+          oi[d] += p * vj[d];
       }
     }
   }
@@ -660,9 +685,11 @@ void sparse_qk_bias_attention_jet(core::jet::ConstJetView q_5p,
       for (std::size_t j = 0; j < N; ++j) {
         const double* kjx = k_5p.val_matrix().row_ptr(j) + qh0;
         double z = b_8p.val_matrix()(i * N + j, h);
-        for (std::size_t m = 0; m < qk_dim; ++m) z += qix[m] * kjx[m];
+        for (std::size_t m = 0; m < qk_dim; ++m)
+          z += qix[m] * kjx[m];
         s_arr[j] = z;
-        if (z > max_z) max_z = z;
+        if (z > max_z)
+          max_z = z;
       }
       double sum_e = 0.0;
       for (std::size_t j = 0; j < N; ++j) {
@@ -670,14 +697,16 @@ void sparse_qk_bias_attention_jet(core::jet::ConstJetView q_5p,
         sum_e += s_arr[j];
       }
       const double inv_sum = 1.0 / sum_e;
-      for (std::size_t j = 0; j < N; ++j) s_arr[j] *= inv_sum;
+      for (std::size_t j = 0; j < N; ++j)
+        s_arr[j] *= inv_sum;
 
       // Primal output o_i
       std::memset(o_row, 0, v_dim * sizeof(double));
       for (std::size_t j = 0; j < N; ++j) {
         const double sij = s_arr[j];
         const double* vjx = v_5p.val_matrix().row_ptr(j) + vh0;
-        for (std::size_t d = 0; d < v_dim; ++d) o_row[d] += sij * vjx[d];
+        for (std::size_t d = 0; d < v_dim; ++d)
+          o_row[d] += sij * vjx[d];
       }
       std::memcpy(out.val_matrix().row_ptr(i) + vh0, o_row, v_dim * sizeof(double));
 
@@ -687,7 +716,8 @@ void sparse_qk_bias_attention_jet(core::jet::ConstJetView q_5p,
         const double* kjx = k_5p.val_matrix().row_ptr(j) + qh0;
         const double* kjl = k_5p.lap_matrix().row_ptr(j) + qh0;
         double lzj = b_8p.lap_matrix()(p, h);
-        for (std::size_t m = 0; m < qk_dim; ++m) lzj += qil[m] * kjx[m] + qix[m] * kjl[m];
+        for (std::size_t m = 0; m < qk_dim; ++m)
+          lzj += qil[m] * kjx[m] + qix[m] * kjl[m];
 
         for (int c = 0; c < 3; ++c) {
           const double* kjg = k_5p.grad_matrix(static_cast<std::size_t>(c)).row_ptr(j) + qh0;
@@ -696,7 +726,8 @@ void sparse_qk_bias_attention_jet(core::jet::ConstJetView q_5p,
           for (std::size_t m = 0; m < qk_dim; ++m) {
             d_q += qig[c][m] * kjx[m];
             d_k += qix[m] * kjg[m];
-            if (j == i) lzj += 2.0 * qig[c][m] * kjg[m];
+            if (j == i)
+              lzj += 2.0 * qig[c][m] * kjg[m];
           }
           dqk[c * N + j] = d_q;
           qdk[c * N + j] = d_k;
@@ -707,37 +738,38 @@ void sparse_qk_bias_attention_jet(core::jet::ConstJetView q_5p,
       // Center dqk along j: dqk_c = dqk - sum_m s_im dqk_im
       for (int c = 0; c < 3; ++c) {
         double mean_dq = 0.0;
-        for (std::size_t j = 0; j < N; ++j) mean_dq += s_arr[j] * dqk[c * N + j];
-        for (std::size_t j = 0; j < N; ++j) dqk_c[c * N + j] = dqk[c * N + j] - mean_dq;
+        for (std::size_t j = 0; j < N; ++j)
+          mean_dq += s_arr[j] * dqk[c * N + j];
+        for (std::size_t j = 0; j < N; ++j)
+          dqk_c[c * N + j] = dqk[c * N + j] - mean_dq;
       }
 
       // Softmax quadratic term d_quad & ls
       double sum_s2_qdk2 = 0.0;
       for (std::size_t j = 0; j < N; ++j) {
-        const double q2 = qdk[0 * N + j] * qdk[0 * N + j] +
-                          qdk[1 * N + j] * qdk[1 * N + j] +
-                          qdk[2 * N + j] * qdk[2 * N + j];
+        const double q2 =
+            qdk[0 * N + j] * qdk[0 * N + j] + qdk[1 * N + j] * qdk[1 * N + j] + qdk[2 * N + j] * qdk[2 * N + j];
         sum_s2_qdk2 += s_arr[j] * s_arr[j] * q2;
       }
       const double s_ii = s_arr[i];
       double mean_inner = 0.0;
       for (std::size_t j = 0; j < N; ++j) {
-        const double q2 = qdk[0 * N + j] * qdk[0 * N + j] +
-                          qdk[1 * N + j] * qdk[1 * N + j] +
-                          qdk[2 * N + j] * qdk[2 * N + j];
-        const double dqc2 = dqk_c[0 * N + j] * dqk_c[0 * N + j] +
-                            dqk_c[1 * N + j] * dqk_c[1 * N + j] +
+        const double q2 =
+            qdk[0 * N + j] * qdk[0 * N + j] + qdk[1 * N + j] * qdk[1 * N + j] + qdk[2 * N + j] * qdk[2 * N + j];
+        const double dqc2 = dqk_c[0 * N + j] * dqk_c[0 * N + j] + dqk_c[1 * N + j] * dqk_c[1 * N + j] +
                             dqk_c[2 * N + j] * dqk_c[2 * N + j];
         double cross = 0.0;
         for (int c = 0; c < 3; ++c) {
           cross += dqk_c[c * N + j] * (-s_ii * qdk[c * N + i]);
-          if (j == i) cross += dqk_c[c * N + i] * qdk[c * N + i];
+          if (j == i)
+            cross += dqk_c[c * N + i] * qdk[c * N + i];
         }
         const double dq = (1.0 - 2.0 * s_arr[j]) * q2 + sum_s2_qdk2 + dqc2 + 2.0 * cross;
         inner[j] = lz[j] + dq;
         mean_inner += s_arr[j] * inner[j];
       }
-      for (std::size_t j = 0; j < N; ++j) ls[j] = s_arr[j] * (inner[j] - mean_inner);
+      for (std::size_t j = 0; j < N; ++j)
+        ls[j] = s_arr[j] * (inner[j] - mean_inner);
 
       // First derivative do[e*3+c, i, h, d]
       for (std::size_t e = 0; e < N; ++e) {
@@ -758,7 +790,8 @@ void sparse_qk_bias_attention_jet(core::jet::ConstJetView q_5p,
         for (std::size_t j = 0; j < N; ++j) {
           const double w = s_arr[j] * dqk_c[c * N + j];
           const double* vjx = v_5p.val_matrix().row_ptr(j) + vh0;
-          for (std::size_t d = 0; d < v_dim; ++d) dst[d] += w * vjx[d];
+          for (std::size_t d = 0; d < v_dim; ++d)
+            dst[d] += w * vjx[d];
         }
       }
 
@@ -769,13 +802,16 @@ void sparse_qk_bias_attention_jet(core::jet::ConstJetView q_5p,
         const double lsj = ls[j];
         const double* vjx = v_5p.val_matrix().row_ptr(j) + vh0;
         const double* vjl = v_5p.lap_matrix().row_ptr(j) + vh0;
-        for (std::size_t d = 0; d < v_dim; ++d) l_dst[d] += lsj * vjx[d] + sij * vjl[d];
+        for (std::size_t d = 0; d < v_dim; ++d)
+          l_dst[d] += lsj * vjx[d] + sij * vjl[d];
         for (int c = 0; c < 3; ++c) {
           double c_diag = (1.0 - sij) * qdk[c * N + j];
-          if (j == i) c_diag += dqk_c[c * N + i];
+          if (j == i)
+            c_diag += dqk_c[c * N + i];
           const double w2 = 2.0 * sij * c_diag;
           const double* vjg = v_5p.grad_matrix(static_cast<std::size_t>(c)).row_ptr(j) + vh0;
-          for (std::size_t d = 0; d < v_dim; ++d) l_dst[d] += w2 * vjg[d];
+          for (std::size_t d = 0; d < v_dim; ++d)
+            l_dst[d] += w2 * vjg[d];
         }
       }
     }
@@ -829,9 +865,11 @@ void sparse_qk_dense_v_bias_attention_jet(core::jet::ConstJetView q_5p,
       for (std::size_t j = 0; j < N; ++j) {
         const double* kjx = k_5p.val_matrix().row_ptr(j) + qh0;
         double z = b_8p.val_matrix()(i * N + j, h);
-        for (std::size_t m = 0; m < qk_dim; ++m) z += qix[m] * kjx[m];
+        for (std::size_t m = 0; m < qk_dim; ++m)
+          z += qix[m] * kjx[m];
         s_arr[j] = z;
-        if (z > max_z) max_z = z;
+        if (z > max_z)
+          max_z = z;
       }
       double sum_e = 0.0;
       for (std::size_t j = 0; j < N; ++j) {
@@ -839,14 +877,16 @@ void sparse_qk_dense_v_bias_attention_jet(core::jet::ConstJetView q_5p,
         sum_e += s_arr[j];
       }
       const double inv_sum = 1.0 / sum_e;
-      for (std::size_t j = 0; j < N; ++j) s_arr[j] *= inv_sum;
+      for (std::size_t j = 0; j < N; ++j)
+        s_arr[j] *= inv_sum;
 
       // 2. Primal output o_i = sum_j s_ij * v_j
       std::memset(o_row, 0, v_dim * sizeof(double));
       for (std::size_t j = 0; j < N; ++j) {
         const double sij = s_arr[j];
         const double* vjx = v_full.val_matrix().row_ptr(j) + vh0;
-        for (std::size_t d = 0; d < v_dim; ++d) o_row[d] += sij * vjx[d];
+        for (std::size_t d = 0; d < v_dim; ++d)
+          o_row[d] += sij * vjx[d];
       }
       std::memcpy(out.val_matrix().row_ptr(i) + vh0, o_row, v_dim * sizeof(double));
 
@@ -856,7 +896,8 @@ void sparse_qk_dense_v_bias_attention_jet(core::jet::ConstJetView q_5p,
         const double* kjx = k_5p.val_matrix().row_ptr(j) + qh0;
         const double* kjl = k_5p.lap_matrix().row_ptr(j) + qh0;
         double lzj = b_8p.lap_matrix()(p, h);
-        for (std::size_t m = 0; m < qk_dim; ++m) lzj += qil[m] * kjx[m] + qix[m] * kjl[m];
+        for (std::size_t m = 0; m < qk_dim; ++m)
+          lzj += qil[m] * kjx[m] + qix[m] * kjl[m];
 
         for (int c = 0; c < 3; ++c) {
           const double* kjg = k_5p.grad_matrix(static_cast<std::size_t>(c)).row_ptr(j) + qh0;
@@ -865,7 +906,8 @@ void sparse_qk_dense_v_bias_attention_jet(core::jet::ConstJetView q_5p,
           for (std::size_t m = 0; m < qk_dim; ++m) {
             d_q += qig[c][m] * kjx[m];
             d_k += qix[m] * kjg[m];
-            if (j == i) lzj += 2.0 * qig[c][m] * kjg[m];
+            if (j == i)
+              lzj += 2.0 * qig[c][m] * kjg[m];
           }
           dqk[c * N + j] = d_q;
           qdk[c * N + j] = d_k;
@@ -875,36 +917,37 @@ void sparse_qk_dense_v_bias_attention_jet(core::jet::ConstJetView q_5p,
 
       for (int c = 0; c < 3; ++c) {
         double mean_dq = 0.0;
-        for (std::size_t j = 0; j < N; ++j) mean_dq += s_arr[j] * dqk[c * N + j];
-        for (std::size_t j = 0; j < N; ++j) dqk_c[c * N + j] = dqk[c * N + j] - mean_dq;
+        for (std::size_t j = 0; j < N; ++j)
+          mean_dq += s_arr[j] * dqk[c * N + j];
+        for (std::size_t j = 0; j < N; ++j)
+          dqk_c[c * N + j] = dqk[c * N + j] - mean_dq;
       }
 
       double sum_s2_qdk2 = 0.0;
       for (std::size_t j = 0; j < N; ++j) {
-        const double q2 = qdk[0 * N + j] * qdk[0 * N + j] +
-                          qdk[1 * N + j] * qdk[1 * N + j] +
-                          qdk[2 * N + j] * qdk[2 * N + j];
+        const double q2 =
+            qdk[0 * N + j] * qdk[0 * N + j] + qdk[1 * N + j] * qdk[1 * N + j] + qdk[2 * N + j] * qdk[2 * N + j];
         sum_s2_qdk2 += s_arr[j] * s_arr[j] * q2;
       }
       const double s_ii = s_arr[i];
       double mean_inner = 0.0;
       for (std::size_t j = 0; j < N; ++j) {
-        const double q2 = qdk[0 * N + j] * qdk[0 * N + j] +
-                          qdk[1 * N + j] * qdk[1 * N + j] +
-                          qdk[2 * N + j] * qdk[2 * N + j];
-        const double dqc2 = dqk_c[0 * N + j] * dqk_c[0 * N + j] +
-                            dqk_c[1 * N + j] * dqk_c[1 * N + j] +
+        const double q2 =
+            qdk[0 * N + j] * qdk[0 * N + j] + qdk[1 * N + j] * qdk[1 * N + j] + qdk[2 * N + j] * qdk[2 * N + j];
+        const double dqc2 = dqk_c[0 * N + j] * dqk_c[0 * N + j] + dqk_c[1 * N + j] * dqk_c[1 * N + j] +
                             dqk_c[2 * N + j] * dqk_c[2 * N + j];
         double cross = 0.0;
         for (int c = 0; c < 3; ++c) {
           cross += dqk_c[c * N + j] * (-s_ii * qdk[c * N + i]);
-          if (j == i) cross += dqk_c[c * N + i] * qdk[c * N + i];
+          if (j == i)
+            cross += dqk_c[c * N + i] * qdk[c * N + i];
         }
         const double dq = (1.0 - 2.0 * s_arr[j]) * q2 + sum_s2_qdk2 + dqc2 + 2.0 * cross;
         inner[j] = lz[j] + dq;
         mean_inner += s_arr[j] * inner[j];
       }
-      for (std::size_t j = 0; j < N; ++j) ls[j] = s_arr[j] * (inner[j] - mean_inner);
+      for (std::size_t j = 0; j < N; ++j)
+        ls[j] = s_arr[j] * (inner[j] - mean_inner);
 
       // 4. Diagonal e == i query contribution `do_q_diag` and `cross_q`
       std::memset(do_q_diag, 0, 3 * v_dim * sizeof(double));
@@ -935,7 +978,8 @@ void sparse_qk_dense_v_bias_attention_jet(core::jet::ConstJetView q_5p,
           for (std::size_t j = 0; j < N; ++j) {
             const double sij = s_arr[j];
             const double* vjg = v_full.grad_matrix(ec).row_ptr(j) + vh0;
-            for (std::size_t d = 0; d < v_dim; ++d) s_dv_vec[d] += sij * vjg[d];
+            for (std::size_t d = 0; d < v_dim; ++d)
+              s_dv_vec[d] += sij * vjg[d];
           }
           const double* veg_e = v_full.grad_matrix(ec).row_ptr(e) + vh0;
           double* dst = out.grad_matrix(ec).row_ptr(i) + vh0;
@@ -943,7 +987,8 @@ void sparse_qk_dense_v_bias_attention_jet(core::jet::ConstJetView q_5p,
           for (std::size_t d = 0; d < v_dim; ++d) {
             cross_k[d] += s_q * (veg_e[d] - s_dv_vec[d]);
             double g_val = s_dv_vec[d] + s_q * (vex[d] - o_row[d]);
-            if (dqd_c) g_val += dqd_c[d];
+            if (dqd_c)
+              g_val += dqd_c[d];
             dst[d] = g_val;
           }
         }
@@ -951,13 +996,15 @@ void sparse_qk_dense_v_bias_attention_jet(core::jet::ConstJetView q_5p,
 
       // 6. Exact Laplacian `lo[i, h, d]`
       double* l_dst = out.lap_matrix().row_ptr(i) + vh0;
-      for (std::size_t d = 0; d < v_dim; ++d) l_dst[d] = 2.0 * (cross_q[d] + cross_k[d]);
+      for (std::size_t d = 0; d < v_dim; ++d)
+        l_dst[d] = 2.0 * (cross_q[d] + cross_k[d]);
       for (std::size_t j = 0; j < N; ++j) {
         const double sij = s_arr[j];
         const double lsj = ls[j];
         const double* vjx = v_full.val_matrix().row_ptr(j) + vh0;
         const double* vjl = v_full.lap_matrix().row_ptr(j) + vh0;
-        for (std::size_t d = 0; d < v_dim; ++d) l_dst[d] += lsj * vjx[d] + sij * vjl[d];
+        for (std::size_t d = 0; d < v_dim; ++d)
+          l_dst[d] += lsj * vjx[d] + sij * vjl[d];
       }
     }
   }
@@ -1006,9 +1053,11 @@ void factored_dense_q_bias_attention_jet_accum(core::jet::ConstJetView q_full,
       for (std::size_t j = 0; j < N; ++j) {
         const double* kjx = k_5p.val_matrix().row_ptr(j) + qh0;
         double z = b_8p.val_matrix()(i * N + j, h);
-        for (std::size_t m = 0; m < qk_dim; ++m) z += qix[m] * kjx[m];
+        for (std::size_t m = 0; m < qk_dim; ++m)
+          z += qix[m] * kjx[m];
         s_arr[j] = z;
-        if (z > max_z) max_z = z;
+        if (z > max_z)
+          max_z = z;
       }
       double sum_e = 0.0;
       for (std::size_t j = 0; j < N; ++j) {
@@ -1016,7 +1065,8 @@ void factored_dense_q_bias_attention_jet_accum(core::jet::ConstJetView q_full,
         sum_e += s_arr[j];
       }
       const double inv_s = 1.0 / sum_e;
-      for (std::size_t j = 0; j < N; ++j) s_arr[j] *= inv_s;
+      for (std::size_t j = 0; j < N; ++j)
+        s_arr[j] *= inv_s;
 
       // 2. o_row, k_bar, m_cov[m, d] = sum_j s_ij k_jm v_jd - k_bar_m o_d
       std::memset(o_row, 0, v_dim * sizeof(double));
@@ -1026,20 +1076,24 @@ void factored_dense_q_bias_attention_jet_accum(core::jet::ConstJetView q_full,
         const double sij = s_arr[j];
         const double* kjx = k_5p.val_matrix().row_ptr(j) + qh0;
         const double* vjx = v_5p.val_matrix().row_ptr(j) + vh0;
-        for (std::size_t d = 0; d < v_dim; ++d) o_row[d] += sij * vjx[d];
+        for (std::size_t d = 0; d < v_dim; ++d)
+          o_row[d] += sij * vjx[d];
         for (std::size_t m = 0; m < qk_dim; ++m) {
           const double sk = sij * kjx[m];
           k_bar[m] += sk;
           double* mc_m = m_cov + m * v_dim;
-          for (std::size_t d = 0; d < v_dim; ++d) mc_m[d] += sk * vjx[d];
+          for (std::size_t d = 0; d < v_dim; ++d)
+            mc_m[d] += sk * vjx[d];
         }
       }
       for (std::size_t m = 0; m < qk_dim; ++m) {
         double* mc_m = m_cov + m * v_dim;
-        for (std::size_t d = 0; d < v_dim; ++d) mc_m[d] -= k_bar[m] * o_row[d];
+        for (std::size_t d = 0; d < v_dim; ++d)
+          mc_m[d] -= k_bar[m] * o_row[d];
       }
       double* out_v = out.val_matrix().row_ptr(i) + vh0;
-      for (std::size_t d = 0; d < v_dim; ++d) out_v[d] += o_row[d];
+      for (std::size_t d = 0; d < v_dim; ++d)
+        out_v[d] += o_row[d];
 
       // 3. b_j_term[c, j] = q_i . dk_j[c] + b.g_j[c, i, j], and a_c[c, j] = b.g_i - sum_m s b.g_i
       for (int c = 0; c < 3; ++c) {
@@ -1048,13 +1102,15 @@ void factored_dense_q_bias_attention_jet_accum(core::jet::ConstJetView q_full,
           const std::size_t p = i * N + j;
           const double* kjg = k_5p.grad_matrix(static_cast<std::size_t>(c)).row_ptr(j) + qh0;
           double bj = b_8p.grad_matrix(static_cast<std::size_t>(3 + c))(p, h);
-          for (std::size_t m = 0; m < qk_dim; ++m) bj += qix[m] * kjg[m];
+          for (std::size_t m = 0; m < qk_dim; ++m)
+            bj += qix[m] * kjg[m];
           b_j[c * N + j] = bj;
           const double bi = b_8p.grad_matrix(static_cast<std::size_t>(c))(p, h);
           a_c[c * N + j] = bi;
           mean_bi += s_arr[j] * bi;
         }
-        for (std::size_t j = 0; j < N; ++j) a_c[c * N + j] -= mean_bi;
+        for (std::size_t j = 0; j < N; ++j)
+          a_c[c * N + j] -= mean_bi;
       }
 
       // 4. First derivative do[e*3+c, i, h, d] += q_jac[e*3+c, i] @ m_cov + kv + b_diag
@@ -1069,7 +1125,8 @@ void factored_dense_q_bias_attention_jet_accum(core::jet::ConstJetView q_full,
           double* dst = out.grad_matrix(ec).row_ptr(i) + vh0;
           for (std::size_t d = 0; d < v_dim; ++d) {
             double acc = s_sm * (vex[d] - o_row[d]) + sie * veg[d];
-            for (std::size_t m = 0; m < qk_dim; ++m) acc += qg[m] * m_cov[m * v_dim + d];
+            for (std::size_t m = 0; m < qk_dim; ++m)
+              acc += qg[m] * m_cov[m * v_dim + d];
             dst[d] += acc;
           }
         }
@@ -1080,7 +1137,8 @@ void factored_dense_q_bias_attention_jet_accum(core::jet::ConstJetView q_full,
         for (std::size_t j = 0; j < N; ++j) {
           const double w = s_arr[j] * a_c[c * N + j];
           const double* vjx = v_5p.val_matrix().row_ptr(j) + vh0;
-          for (std::size_t d = 0; d < v_dim; ++d) dst[d] += w * vjx[d];
+          for (std::size_t d = 0; d < v_dim; ++d)
+            dst[d] += w * vjx[d];
         }
       }
 
@@ -1091,7 +1149,8 @@ void factored_dense_q_bias_attention_jet_accum(core::jet::ConstJetView q_full,
         for (std::size_t m = 0; m < qk_dim; ++m) {
           const double qgm = qg[m];
           double* gc_m = g_cov + m * qk_dim;
-          for (std::size_t n = 0; n < qk_dim; ++n) gc_m[n] += qgm * qg[n];
+          for (std::size_t n = 0; n < qk_dim; ++n)
+            gc_m[n] += qgm * qg[n];
         }
       }
 
@@ -1101,18 +1160,21 @@ void factored_dense_q_bias_attention_jet_accum(core::jet::ConstJetView q_full,
         for (int c = 0; c < 3; ++c) {
           const double s_sm = s_arr[e] * b_j[c * N + e];
           const double* qg = q_full.grad_matrix(e * 3 + static_cast<std::size_t>(c)).row_ptr(i) + qh0;
-          for (std::size_t m = 0; m < qk_dim; ++m) u_bar[m] += s_sm * qg[m];
+          for (std::size_t m = 0; m < qk_dim; ++m)
+            u_bar[m] += s_sm * qg[m];
         }
       }
       for (std::size_t m = 0; m < qk_dim; ++m) {
         double gk_m = 0.0;
-        for (std::size_t n = 0; n < qk_dim; ++n) gk_m += g_cov[m * qk_dim + n] * k_bar[n];
+        for (std::size_t n = 0; n < qk_dim; ++n)
+          gk_m += g_cov[m * qk_dim + n] * k_bar[n];
         c_coeff[m] = qil[m] - 2.0 * gk_m - 2.0 * u_bar[m];
       }
       double* l_dst = out.lap_matrix().row_ptr(i) + vh0;
       for (std::size_t d = 0; d < v_dim; ++d) {
         double acc = 0.0;
-        for (std::size_t m = 0; m < qk_dim; ++m) acc += c_coeff[m] * m_cov[m * v_dim + d];
+        for (std::size_t m = 0; m < qk_dim; ++m)
+          acc += c_coeff[m] * m_cov[m * v_dim + d];
         l_dst[d] += acc;
       }
 
@@ -1120,7 +1182,8 @@ void factored_dense_q_bias_attention_jet_accum(core::jet::ConstJetView q_full,
       double qgi_kbar[3] = {0.0, 0.0, 0.0};
       for (int c = 0; c < 3; ++c) {
         const double* qgi = q_full.grad_matrix(i * 3 + static_cast<std::size_t>(c)).row_ptr(i) + qh0;
-        for (std::size_t m = 0; m < qk_dim; ++m) qgi_kbar[c] += qgi[m] * k_bar[m];
+        for (std::size_t m = 0; m < qk_dim; ++m)
+          qgi_kbar[c] += qgi[m] * k_bar[m];
       }
 
       const double s_ii = s_arr[i];
@@ -1135,7 +1198,8 @@ void factored_dense_q_bias_attention_jet_accum(core::jet::ConstJetView q_full,
         for (std::size_t m = 0; m < qk_dim; ++m) {
           q_kl += qix[m] * kjl[m];
           double gk = 0.0;
-          for (std::size_t n = 0; n < qk_dim; ++n) gk += g_cov[m * qk_dim + n] * kjx[n];
+          for (std::size_t n = 0; n < qk_dim; ++n)
+            gk += g_cov[m * qk_dim + n] * kjx[n];
           g_k2 += kjx[m] * gk;
         }
 
@@ -1166,29 +1230,33 @@ void factored_dense_q_bias_attention_jet_accum(core::jet::ConstJetView q_full,
           ac_sq += ac * ac;
           ac_cqi += ac * cqi;
           ac_bii += ac * (-s_ii * bii);
-          if (j == i) ac_bii += ac * bii;
+          if (j == i)
+            ac_bii += ac * bii;
         }
 
-        inner_rem[j] = q_kl + 2.0 * qg_kj + g_k2 + 2.0 * bj_cqd +
-                       (1.0 - 2.0 * s_arr[j]) * bj_sq +
+        inner_rem[j] = q_kl + 2.0 * qg_kj + g_k2 + 2.0 * bj_cqd + (1.0 - 2.0 * s_arr[j]) * bj_sq +
                        b_8p.lap_matrix()(p, h) + ac_sq + 2.0 * ac_cqi + 2.0 * ac_bii;
         mean_ir += s_arr[j] * inner_rem[j];
       }
 
-      for (std::size_t j = 0; j < N; ++j) ls_rem[j] = s_arr[j] * (inner_rem[j] - mean_ir);
+      for (std::size_t j = 0; j < N; ++j)
+        ls_rem[j] = s_arr[j] * (inner_rem[j] - mean_ir);
 
       for (std::size_t j = 0; j < N; ++j) {
         const double sij = s_arr[j];
         const double lsj = ls_rem[j];
         const double* vjx = v_5p.val_matrix().row_ptr(j) + vh0;
         const double* vjl = v_5p.lap_matrix().row_ptr(j) + vh0;
-        for (std::size_t d = 0; d < v_dim; ++d) l_dst[d] += lsj * vjx[d] + sij * vjl[d];
+        for (std::size_t d = 0; d < v_dim; ++d)
+          l_dst[d] += lsj * vjx[d] + sij * vjl[d];
         for (int c = 0; c < 3; ++c) {
           double cd = c_q_diag[c * N + j] + (1.0 - sij) * b_j[c * N + j];
-          if (j == i) cd += a_c[c * N + i];
+          if (j == i)
+            cd += a_c[c * N + i];
           const double w2 = 2.0 * sij * cd;
           const double* vjg = v_5p.grad_matrix(static_cast<std::size_t>(c)).row_ptr(j) + vh0;
-          for (std::size_t d = 0; d < v_dim; ++d) l_dst[d] += w2 * vjg[d];
+          for (std::size_t d = 0; d < v_dim; ++d)
+            l_dst[d] += w2 * vjg[d];
         }
       }
     }
@@ -1211,10 +1279,10 @@ void eval_envelope_5plane_and_mul(const EnvelopeSpec& spec,
   // Actually for 1-token 5-plane: `fuse_envelope_electron_jet_sparse` works on (D+2)-plane where
   // D = 3 and i_global = 0! Let's verify: D = 3, i_local = 0, i_global = 0 -> exact 5-plane!
   core::jet::JetView<double> env_5p = core::jet::make_arena_jet(arena, 3, 1, D_out, true);
-  for (std::size_t m = 0; m < D_out; ++m) env_5p.val_ptr()[m] = 1.0;
-  fuse_envelope_electron_jet_sparse(
-      spec, ch_idx, theta, /*i_local=*/0, /*i_global=*/0,
-      ae_loc_5p, rae_loc_5p, /*complex_interleaved=*/false, env_5p, arena);
+  for (std::size_t m = 0; m < D_out; ++m)
+    env_5p.val_ptr()[m] = 1.0;
+  fuse_envelope_electron_jet_sparse(spec, ch_idx, theta, /*i_local=*/0, /*i_global=*/0, ae_loc_5p, rae_loc_5p,
+                                    /*complex_interleaved=*/false, env_5p, arena);
 
   double* ox = orb_5p.val_matrix().row_ptr(i_local);
   double* ol = orb_5p.lap_matrix().row_ptr(i_local);
@@ -1246,9 +1314,7 @@ void eval_envelope_5plane_and_mul(const EnvelopeSpec& spec,
 // Constructor: Strict JAX Alphabetical PyTree Parameter Layout
 // =============================================================================
 
-NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
-                                                 NodusFormerConfig cfg,
-                                                 std::uint64_t init_seed)
+NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys, NodusFormerConfig cfg, std::uint64_t init_seed)
     : sys_(std::move(sys)), cfg_(std::move(cfg)) {
   if (sys_.num_electrons() == 0) {
     throw std::invalid_argument("NodusFormerWavefunction: System has zero electrons");
@@ -1260,8 +1326,7 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
     throw std::invalid_argument("NodusFormerWavefunction: PBC (lattice) is not supported");
   }
   if (cfg_.feature_layer.kind != FeatureLayerKind::kStandard) {
-    throw std::invalid_argument(
-        "NodusFormerWavefunction: only kStandard OBC features are supported");
+    throw std::invalid_argument("NodusFormerWavefunction: only kStandard OBC features are supported");
   }
   if (cfg_.num_layers < 1) {
     throw std::invalid_argument("NodusFormerWavefunction: num_layers must be >= 1");
@@ -1278,14 +1343,11 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
   }
   for (std::size_t width : cfg_.mlp_hidden_dims) {
     if (width < 1) {
-      throw std::invalid_argument(
-          "NodusFormerWavefunction: mlp_hidden_dims entries must all be >= 1");
+      throw std::invalid_argument("NodusFormerWavefunction: mlp_hidden_dims entries must all be >= 1");
     }
   }
-  if (cfg_.use_neural_pair_jastrow &&
-      (cfg_.pair_jastrow_ctx_dim < 1 || cfg_.pair_jastrow_hidden_dim < 1)) {
-    throw std::invalid_argument(
-        "NodusFormerWavefunction: pair Jastrow context and hidden dimensions must be >= 1");
+  if (cfg_.use_neural_pair_jastrow && (cfg_.pair_jastrow_ctx_dim < 1 || cfg_.pair_jastrow_hidden_dim < 1)) {
+    throw std::invalid_argument("NodusFormerWavefunction: pair Jastrow context and hidden dimensions must be >= 1");
   }
   if (!std::isfinite(cfg_.pair_jastrow_scale)) {
     throw std::invalid_argument("NodusFormerWavefunction: pair_jastrow_scale must be finite");
@@ -1297,39 +1359,32 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
     throw std::invalid_argument("NodusFormerWavefunction: pair_jastrow_r0 must be > 0");
   }
   if (cfg_.jastrow == JastrowKind::kSpatialEE) {
-    throw std::invalid_argument(
-        "NodusFormerWavefunction: spatial_ee Jastrow is unsupported; use simple_ee or none");
+    throw std::invalid_argument("NodusFormerWavefunction: spatial_ee Jastrow is unsupported; use simple_ee or none");
   }
   if (EnvelopeSpec::stage_for(cfg_.envelope.kind) != EnvelopeApplyStage::kPreDeterminant ||
       cfg_.envelope.kind == EnvelopeKind::kPbcMultiwave) {
-    throw std::invalid_argument(
-        "NodusFormerWavefunction: requires an OBC PRE_DETERMINANT envelope");
+    throw std::invalid_argument("NodusFormerWavefunction: requires an OBC PRE_DETERMINANT envelope");
   }
   std::transform(cfg_.attn_mode.begin(), cfg_.attn_mode.end(), cfg_.attn_mode.begin(),
                  [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   if (cfg_.attn_mode != "dense_q" && cfg_.attn_mode != "dense_v" && cfg_.attn_mode != "hybrid") {
-    throw std::invalid_argument(
-        "NodusFormerWavefunction: attn_mode must be 'dense_q', 'dense_v', or 'hybrid'; got '" +
-        cfg_.attn_mode + "'");
+    throw std::invalid_argument("NodusFormerWavefunction: attn_mode must be 'dense_q', 'dense_v', or 'hybrid'; got '" +
+                                cfg_.attn_mode + "'");
   }
   if (!std::isfinite(cfg_.envelope_sigma_min) || cfg_.envelope_sigma_min < 0.0) {
-    throw std::invalid_argument(
-        "NodusFormerWavefunction: envelope_sigma_min must be finite and >= 0");
+    throw std::invalid_argument("NodusFormerWavefunction: envelope_sigma_min must be finite and >= 0");
   }
-  std::transform(cfg_.pair_rbf_profile.begin(), cfg_.pair_rbf_profile.end(),
-                 cfg_.pair_rbf_profile.begin(),
+  std::transform(cfg_.pair_rbf_profile.begin(), cfg_.pair_rbf_profile.end(), cfg_.pair_rbf_profile.begin(),
                  [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   if (cfg_.pair_rbf_profile != "legacy" && cfg_.pair_rbf_profile != "core_resolved") {
-    throw std::invalid_argument(
-        "NodusFormerWavefunction: pair_rbf_profile must be 'legacy' or 'core_resolved'; got '" +
-        cfg_.pair_rbf_profile + "'");
+    throw std::invalid_argument("NodusFormerWavefunction: pair_rbf_profile must be 'legacy' or 'core_resolved'; got '" +
+                                cfg_.pair_rbf_profile + "'");
   }
   if (cfg_.mb_jastrow_hidden_dim < 1) {
     throw std::invalid_argument("NodusFormerWavefunction: mb_jastrow_hidden_dim must be >= 1");
   }
   if (!std::isfinite(cfg_.en_jastrow_init_cusp_frac)) {
-    throw std::invalid_argument(
-        "NodusFormerWavefunction: en_jastrow_init_cusp_frac must be finite");
+    throw std::invalid_argument("NodusFormerWavefunction: en_jastrow_init_cusp_frac must be finite");
   }
 
   atoms_tensor_ = sys_.atom_coords_tensor();
@@ -1370,21 +1425,16 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
     if (s == 0 || s >= cfg_.num_layers) {
       throw std::invalid_argument("NodusFormerWavefunction: dense_steps must satisfy 0 < s < num_layers");
     }
-    if (seen_ds.insert(s).second) lay_.dense_steps.push_back(s);
+    if (seen_ds.insert(s).second)
+      lay_.dense_steps.push_back(s);
   }
   cfg_.dense_steps = lay_.dense_steps;
 
   core::PCG64 rng(init_seed);
   std::size_t cur_offset = 0;
 
-  auto alloc_linear = [&](const std::string& name,
-                          std::size_t in_d,
-                          std::size_t out_d,
-                          std::size_t repeat_cnt,
-                          bool bias,
-                          double w_scale,
-                          double b_std,
-                          LinearRef& ref) {
+  auto alloc_linear = [&](const std::string& name, std::size_t in_d, std::size_t out_d, std::size_t repeat_cnt,
+                          bool bias, double w_scale, double b_std, LinearRef& ref) {
     ref.in_dim = in_d;
     ref.out_dim = out_d;
     ref.has_bias = bias;
@@ -1394,14 +1444,14 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
       ref.off_b = cur_offset;
       const std::size_t b0 = theta_.size();
       theta_.resize(b0 + sz_b, 0.0);
-      if (b_std > 0.0) rng.fill_normal(theta_.data() + b0, sz_b, 0.0, b_std);
+      if (b_std > 0.0)
+        rng.fill_normal(theta_.data() + b0, sz_b, 0.0, b_std);
       cur_offset += sz_b;
     }
     ref.off_w = cur_offset;
     const std::size_t w0 = theta_.size();
     theta_.resize(w0 + sz_w);
-    rng.fill_normal(theta_.data() + w0, sz_w, 0.0,
-                    w_scale / std::sqrt(static_cast<double>(in_d)));
+    rng.fill_normal(theta_.data() + w0, sz_w, 0.0, w_scale / std::sqrt(static_cast<double>(in_d)));
     cur_offset += sz_w;
 
     ref.blk_idx = blocks_.size();
@@ -1485,27 +1535,24 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
   {
     const std::size_t blk_start = blocks_.size();
     std::vector<std::size_t> dims_1e(n_ch, k_tot * ne);
-    lay_.env_1e_spec = EnvelopeSpec::build(
-        sys_, cfg_.envelope, d_g, lay_.active_spin_counts, dims_1e,
-        cur_offset, blocks_, theta_);
+    lay_.env_1e_spec =
+        EnvelopeSpec::build(sys_, cfg_.envelope, d_g, lay_.active_spin_counts, dims_1e, cur_offset, blocks_, theta_);
     for (std::size_t i = blk_start; i < blocks_.size(); ++i) {
       if (blocks_[i].name.rfind("envelope/", 0) == 0) {
         blocks_[i].name.replace(0, 9, "envelope_1e/");
       }
     }
-    if (cfg_.zora_envelope_init && cfg_.envelope.kind == EnvelopeKind::kIsotropic &&
-        sys_.num_atoms() > 0 && !lay_.env_1e_spec.channels.empty()) {
+    if (cfg_.zora_envelope_init && cfg_.envelope.kind == EnvelopeKind::kIsotropic && sys_.num_atoms() > 0 &&
+        !lay_.env_1e_spec.channels.empty()) {
       const std::size_t na_e = sys_.num_atoms();
-      const double n_shell_max =
-          (ne <= 2) ? 1.0 : ((ne <= 10) ? 2.0 : ((ne <= 28) ? 3.0 : 4.0));
+      const double n_shell_max = (ne <= 2) ? 1.0 : ((ne <= 10) ? 2.0 : ((ne <= 28) ? 3.0 : 4.0));
       const double inv_sqrt_na = 1.0 / std::sqrt(static_cast<double>(na_e));
       for (std::size_t ch = 0; ch < lay_.env_1e_spec.channels.size(); ++ch) {
         const auto& ec = lay_.env_1e_spec.channels[ch];
         const std::size_t nenv = ec.out_dim;
         for (std::size_t a = 0; a < na_e; ++a) {
           const double z_a = std::max(sys_.atoms[a].charge, 1.0);
-          const double sig_outer =
-              std::max((z_a - static_cast<double>(ne) + 1.0) / n_shell_max, 1.0);
+          const double sig_outer = std::max((z_a - static_cast<double>(ne) + 1.0) / n_shell_max, 1.0);
           double* sig_row = theta_.data() + ec.off_sigma + a * nenv;
           if (ne == 1) {
             if (nenv > 1) {
@@ -1529,11 +1576,11 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
                 }
               }
             }
-            for (std::size_t m = 0; m < nenv; ++m) sig_row[m] = orb_row[m % ne];
+            for (std::size_t m = 0; m < nenv; ++m)
+              sig_row[m] = orb_row[m % ne];
           } else {
             for (std::size_t m = 0; m < nenv; ++m) {
-              const double t =
-                  (nenv > 1) ? (static_cast<double>(m) / static_cast<double>(nenv - 1)) : 0.0;
+              const double t = (nenv > 1) ? (static_cast<double>(m) / static_cast<double>(nenv - 1)) : 0.0;
               sig_row[m] = z_a * std::pow(sig_outer / z_a, t);
             }
           }
@@ -1552,9 +1599,8 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
   {
     const std::size_t blk_start = blocks_.size();
     std::vector<std::size_t> dims_lr(n_ch, k_tot * R);
-    lay_.env_lr_spec = EnvelopeSpec::build(
-        sys_, cfg_.envelope, d_a, lay_.active_spin_counts, dims_lr,
-        cur_offset, blocks_, theta_);
+    lay_.env_lr_spec =
+        EnvelopeSpec::build(sys_, cfg_.envelope, d_a, lay_.active_spin_counts, dims_lr, cur_offset, blocks_, theta_);
     for (std::size_t i = blk_start; i < blocks_.size(); ++i) {
       if (blocks_[i].name.rfind("envelope/", 0) == 0) {
         blocks_[i].name.replace(0, 9, "envelope_lr/");
@@ -1573,8 +1619,7 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
   if (cfg_.use_attn_out_proj) {
     alloc_linear("layers/attn_l0/o_w", d_a, d_a, ne, false, 1.0, 0.0, lay_.attn_l0.o_w);
   }
-  alloc_linear("layers/attn_l0/pair_w", kPairFeatDim, cfg_.num_heads, ne * ne, false, 0.1, 0.0,
-               lay_.attn_l0.pair_w);
+  alloc_linear("layers/attn_l0/pair_w", kPairFeatDim, cfg_.num_heads, ne * ne, false, 0.1, 0.0, lay_.attn_l0.pair_w);
   alloc_linear("layers/attn_l0/q_w", d_g, d_qk, ne, false, 1.0, 0.0, lay_.attn_l0.q_w);
   if (lay_.attn_l0.has_res_proj) {
     alloc_linear("layers/attn_l0/res_w", d_g, d_a, ne, false, 1.0, 0.0, lay_.attn_l0.res_w);
@@ -1589,8 +1634,8 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
   lay_.dense_attn.resize(n_dense);
   for (std::size_t d = 0; d < n_dense; ++d) {
     const std::string pfx = "layers/dense_attn/" + std::to_string(d) + "/";
-    const bool is_dv = (cfg_.attn_mode == "dense_v") ||
-                       (cfg_.attn_mode == "hybrid" && (n_dense == 1 || d + 1 < n_dense));
+    const bool is_dv =
+        (cfg_.attn_mode == "dense_v") || (cfg_.attn_mode == "hybrid" && (n_dense == 1 || d + 1 < n_dense));
     DenseAttnRef& da = lay_.dense_attn[d];
     da.is_dense_v = is_dv;
     da.has_out_proj = cfg_.use_attn_out_proj;
@@ -1598,8 +1643,7 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
     if (cfg_.use_attn_out_proj) {
       alloc_linear(pfx + "o_w", d_a, d_a, ne, false, 1.0, 0.0, da.o_w);
     }
-    alloc_linear(pfx + "pair_w", kPairFeatDim, cfg_.num_heads, ne * ne, false, 0.1, 0.0,
-                 da.pair_w);
+    alloc_linear(pfx + "pair_w", kPairFeatDim, cfg_.num_heads, ne * ne, false, 0.1, 0.0, da.pair_w);
     alloc_linear(pfx + "q_w", d_g, d_qk, ne, false, 1.0, 0.0, da.q_w);
     if (!is_dv) {
       alloc_linear(pfx + "q_w_a", d_a, d_qk, ne, false, 1.0, 0.0, da.q_w_a);
@@ -1658,8 +1702,7 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
   if (cfg_.use_layer_norm && n_dense > 0) {
     lay_.dense_norm_a.resize(n_dense);
     for (std::size_t d = 0; d < n_dense; ++d) {
-      alloc_scale("layers/dense_norm_a/" + std::to_string(d) + "/scale",
-                  d_a, 1.0, lay_.dense_norm_a[d]);
+      alloc_scale("layers/dense_norm_a/" + std::to_string(d) + "/scale", d_a, 1.0, lay_.dense_norm_a[d]);
     }
   }
 
@@ -1682,8 +1725,8 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
     for (std::size_t p = 0; p < n_mlp; ++p) {
       const std::size_t din = (p == 0) ? d_g : cfg_.mlp_hidden_dims[p - 1];
       const std::size_t dout = (p < cfg_.mlp_hidden_dims.size()) ? cfg_.mlp_hidden_dims[p] : d_g;
-      alloc_linear("layers/mlp/" + std::to_string(t) + "/" + std::to_string(p),
-                   din, dout, ne, true, 1.0, 1.0, lay_.mlp[t][p]);
+      alloc_linear("layers/mlp/" + std::to_string(t) + "/" + std::to_string(p), din, dout, ne, true, 1.0, 1.0,
+                   lay_.mlp[t][p]);
     }
   }
 
@@ -1765,22 +1808,20 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
   // 7. `orbital_1e/{c}/[b, w]`
   lay_.orbital_1e.resize(n_ch);
   for (std::size_t c = 0; c < n_ch; ++c) {
-    alloc_linear("orbital_1e/" + std::to_string(c), d_g, k_tot * ne,
-                 lay_.active_spin_counts[c], cfg_.bias_orbitals, 1.0, 1.0, lay_.orbital_1e[c]);
+    alloc_linear("orbital_1e/" + std::to_string(c), d_g, k_tot * ne, lay_.active_spin_counts[c], cfg_.bias_orbitals,
+                 1.0, 1.0, lay_.orbital_1e[c]);
   }
 
   // 8. `orbital_lr/{c}/w` (0.2x init)
   lay_.orbital_lr.resize(n_ch);
   for (std::size_t c = 0; c < n_ch; ++c) {
-    alloc_linear("orbital_lr/" + std::to_string(c), d_a, k_tot * R,
-                 lay_.active_spin_counts[c], false, 0.2, 0.0, lay_.orbital_lr[c]);
+    alloc_linear("orbital_lr/" + std::to_string(c), d_a, k_tot * R, lay_.active_spin_counts[c], false, 0.2, 0.0,
+                 lay_.orbital_lr[c]);
   }
 
   assert(cur_offset == theta_.size());
-  use_sigma_floor_ = (cfg_.envelope_sigma_min > 0.0) &&
-                     envelope_uses_signed_sigma(cfg_.envelope.kind);
-  use_pi_norm_ = cfg_.normalize_envelope_pi && (sys_.num_atoms() > 0) &&
-                 envelope_uses_pi_norm(cfg_.envelope.kind);
+  use_sigma_floor_ = (cfg_.envelope_sigma_min > 0.0) && envelope_uses_signed_sigma(cfg_.envelope.kind);
+  use_pi_norm_ = cfg_.normalize_envelope_pi && (sys_.num_atoms() > 0) && envelope_uses_pi_norm(cfg_.envelope.kind);
   use_lr_head_norm_ = cfg_.normalize_lowrank_heads && (cfg_.lowrank_rank > 0) && (lay_.k_tot > 0) &&
                       (lay_.many_body_dim > 0) && (sys_.num_electrons() > 0);
   refresh_theta_eval();
@@ -1804,8 +1845,7 @@ void NodusFormerWavefunction::refresh_theta_eval() {
       }
       if (use_pi_norm_) {
         const std::size_t n_cols = envelope_pi_cols(spec, cm);
-        apply_pi_rms_norm_cols(spec.natoms, n_cols, theta_.data() + cm.off_pi,
-                               theta_eval_.data() + cm.off_pi);
+        apply_pi_rms_norm_cols(spec.natoms, n_cols, theta_.data() + cm.off_pi, theta_eval_.data() + cm.off_pi);
       }
     }
   };
@@ -1813,11 +1853,10 @@ void NodusFormerWavefunction::refresh_theta_eval() {
   apply_transforms(lay_.env_lr_spec);
   if (use_lr_head_norm_) {
     for (const auto& olr : lay_.orbital_lr) {
-      apply_olr_det_rms_norm(lay_.many_body_dim, lay_.k_tot, cfg_.lowrank_rank,
-                             theta_.data() + olr.off_w, theta_eval_.data() + olr.off_w);
+      apply_olr_det_rms_norm(lay_.many_body_dim, lay_.k_tot, cfg_.lowrank_rank, theta_.data() + olr.off_w,
+                             theta_eval_.data() + olr.off_w);
     }
-    apply_lv_det_rms_norm(lay_.k_tot, cfg_.lowrank_rank, sys_.num_electrons(),
-                          theta_.data() + lay_.off_lowrank_v,
+    apply_lv_det_rms_norm(lay_.k_tot, cfg_.lowrank_rank, sys_.num_electrons(), theta_.data() + lay_.off_lowrank_v,
                           theta_eval_.data() + lay_.off_lowrank_v);
   }
 }
@@ -1852,7 +1891,8 @@ struct ElectronPair {
 
 // Column-major upper triangle, excluding the diagonal.
 std::size_t pair_index(std::size_t i, std::size_t j) {
-  if (i > j) std::swap(i, j);
+  if (i > j)
+    std::swap(i, j);
   return j * (j - 1) / 2 + i;
 }
 }  // namespace
@@ -1869,7 +1909,7 @@ struct NodusFormerWavefunction::ElectronState : SingleElectronState {
 struct NodusFormerWavefunction::StreamUpdate {
   const ElectronState* base;
   std::size_t electron;
-  double* save;  // All rows during initialization, only the moved rows during acceptance.
+  double* save;         // All rows during initialization, only the moved rows during acceptance.
   ElectronPair* pairs;  // Full triangle during initialization, incident pairs during trial.
   long double& neural_sum;
   double* save_logits;  // Full at initialization, one row and column per head on acceptance.
@@ -1878,7 +1918,8 @@ struct NodusFormerWavefunction::StreamUpdate {
 void NodusFormerWavefunction::eval_backbone_primal(const RawCoordFeatures& raw,
                                                    core::MatrixView<double> g_out,
                                                    core::MatrixView<double> a_out,
-                                                   core::Arena& arena, const StreamUpdate* update) const {
+                                                   core::Arena& arena,
+                                                   const StreamUpdate* update) const {
   core::ArenaScope scope(arena);
   const std::size_t N = sys_.num_electrons();
   const std::size_t d_g = cfg_.embed_dim;
@@ -1912,8 +1953,7 @@ void NodusFormerWavefunction::eval_backbone_primal(const RawCoordFeatures& raw,
     for (std::size_t i = 0; i < j; ++i) {
       const auto p = pair_index(i, j);
       const bool incident = trial && (i == first || j == first);
-      double* dst = pair_f.row_ptr(i * N + j) +
-                    (spins_[i] * spins_[j] > 0.0 ? 0 : kNumRbfPerSpin);
+      double* dst = pair_f.row_ptr(i * N + j) + (spins_[i] * spins_[j] > 0.0 ? 0 : kNumRbfPerSpin);
       if (trial && !incident) {
         std::copy_n(update->base->pairs[p].rbf, kNumRbfPerSpin, dst);
       } else {
@@ -1944,19 +1984,22 @@ void NodusFormerWavefunction::eval_backbone_primal(const RawCoordFeatures& raw,
       const double* bv = theta_.data() + mr.off_b;
       for (std::size_t i = 0; i < rows; ++i) {
         double* row = zn.row_ptr(i);
-        for (std::size_t c = 0; c < mr.out_dim; ++c) row[c] = std::tanh(row[c] + bv[c]);
+        for (std::size_t c = 0; c < mr.out_dim; ++c)
+          row[c] = std::tanh(row[c] + bv[c]);
       }
       z = zn;
     }
     if (t == 0) {
-      for (std::size_t i = 0; i < rows * d_g; ++i) g_rows.data()[i] += z.data()[i];
+      for (std::size_t i = 0; i < rows * d_g; ++i)
+        g_rows.data()[i] += z.data()[i];
     } else {
       const double* gs = theta_.data() + lay_.g0_scale[t - 1].off;
       for (std::size_t i = 0; i < rows; ++i) {
         double* gr = g_rows.row_ptr(i);
         const double* zr = z.row_ptr(i);
         const double* g0r = g0.row_ptr(i);
-        for (std::size_t c = 0; c < d_g; ++c) gr[c] += zr[c] + gs[c] * g0r[c];
+        for (std::size_t c = 0; c < d_g; ++c)
+          gr[c] += zr[c] + gs[c] * g0r[c];
       }
     }
     if (cfg_.use_layer_norm) {
@@ -1984,8 +2027,7 @@ void NodusFormerWavefunction::eval_backbone_primal(const RawCoordFeatures& raw,
       const auto pair_count = trial ? N : N * N;
       core::MatrixView<double> bias(b_buf.data(), pair_count, cfg_.num_heads);
       core::linalg::gemm(core::ConstMatrixView(pair_f.row_ptr(pair_begin), pair_count, kPairFeatDim),
-                         core::ConstMatrixView(theta_.data() + a0.pair_w.off_w, kPairFeatDim, cfg_.num_heads),
-                         bias);
+                         core::ConstMatrixView(theta_.data() + a0.pair_w.off_w, kPairFeatDim, cfg_.num_heads), bias);
       eval_biased_attention_primal(q_buf, k_buf, v_buf, bias, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim,
                                    a0.has_out_proj ? tmp_a : a_out, /*accum_out=*/false, nullptr, arena,
                                    trial ? update->base->layer0_logits.data() : nullptr,
@@ -1995,11 +2037,11 @@ void NodusFormerWavefunction::eval_backbone_primal(const RawCoordFeatures& raw,
       }
       if (cfg_.use_l0_residual) {
         if (a0.has_res_proj) {
-          core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
-                             N, d_a, d_g, 1.0, g_out.data(), d_g,
-                             theta_.data() + a0.res_w.off_w, d_a, 1.0, a_out.data(), d_a);
+          core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans, N, d_a, d_g, 1.0,
+                             g_out.data(), d_g, theta_.data() + a0.res_w.off_w, d_a, 1.0, a_out.data(), d_a);
         } else {
-          for (std::size_t idx = 0; idx < N * d_a; ++idx) a_out.data()[idx] += g_out.data()[idx];
+          for (std::size_t idx = 0; idx < N * d_a; ++idx)
+            a_out.data()[idx] += g_out.data()[idx];
         }
       }
       if (cfg_.use_layer_norm) {
@@ -2009,41 +2051,39 @@ void NodusFormerWavefunction::eval_backbone_primal(const RawCoordFeatures& raw,
       const DenseAttnRef& da = lay_.dense_attn[d_idx];
       core::linalg::gemm(g_out, core::ConstMatrixView(theta_.data() + da.q_w.off_w, d_g, d_qk), q_buf);
       if (!da.is_dense_v) {
-        core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
-                           N, d_qk, d_a, 1.0, a_out.data(), d_a, theta_.data() + da.q_w_a.off_w, d_qk,
-                           1.0, q_buf.data(), d_qk);
+        core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans, N, d_qk, d_a, 1.0,
+                           a_out.data(), d_a, theta_.data() + da.q_w_a.off_w, d_qk, 1.0, q_buf.data(), d_qk);
       }
       core::linalg::scal(N * d_qk, inv_sqrt_qk, q_buf.data());
       core::linalg::gemm(g_out, core::ConstMatrixView(theta_.data() + da.k_w.off_w, d_g, d_qk), k_buf);
       core::linalg::gemm(g_out, core::ConstMatrixView(theta_.data() + da.v_w.off_w, d_g, d_a), v_buf);
       if (da.is_dense_v) {
-        core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
-                           N, d_a, d_a, 1.0, a_out.data(), d_a, theta_.data() + da.v_w_a.off_w, d_a,
-                           1.0, v_buf.data(), d_a);
+        core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans, N, d_a, d_a, 1.0,
+                           a_out.data(), d_a, theta_.data() + da.v_w_a.off_w, d_a, 1.0, v_buf.data(), d_a);
       }
-      core::linalg::gemm(pair_f, core::ConstMatrixView(theta_.data() + da.pair_w.off_w, kPairFeatDim, cfg_.num_heads), b_buf);
+      core::linalg::gemm(pair_f, core::ConstMatrixView(theta_.data() + da.pair_w.off_w, kPairFeatDim, cfg_.num_heads),
+                         b_buf);
       if (da.has_out_proj) {
-        eval_biased_attention_primal(q_buf, k_buf, v_buf, b_buf, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim,
-                                     tmp_a, /*accum_out=*/false, nullptr, arena);
-        core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
-                           N, d_a, d_a, 1.0, tmp_a.data(), d_a, theta_.data() + da.o_w.off_w, d_a,
-                           1.0, a_out.data(), d_a);
+        eval_biased_attention_primal(q_buf, k_buf, v_buf, b_buf, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim, tmp_a,
+                                     /*accum_out=*/false, nullptr, arena);
+        core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans, N, d_a, d_a, 1.0,
+                           tmp_a.data(), d_a, theta_.data() + da.o_w.off_w, d_a, 1.0, a_out.data(), d_a);
       } else {
-        eval_biased_attention_primal(q_buf, k_buf, v_buf, b_buf, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim,
-                                     a_out, /*accum_out=*/true, nullptr, arena);
+        eval_biased_attention_primal(q_buf, k_buf, v_buf, b_buf, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim, a_out,
+                                     /*accum_out=*/true, nullptr, arena);
       }
 
       // Fused dense MLP: a = a + tanh(g @ w_ga + b_a + a @ w_aa)
       const DenseMlpRef& dm = lay_.dense_mlp[d_idx];
       core::linalg::gemm(g_out, core::ConstMatrixView(theta_.data() + dm.w_ga.off_w, d_g, d_a), tmp_a);
-      core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
-                         N, d_a, d_a, 1.0, a_out.data(), d_a, theta_.data() + dm.w_aa.off_w, d_a,
-                         1.0, tmp_a.data(), d_a);
+      core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans, N, d_a, d_a, 1.0,
+                         a_out.data(), d_a, theta_.data() + dm.w_aa.off_w, d_a, 1.0, tmp_a.data(), d_a);
       const double* ba = theta_.data() + dm.off_b_a;
       for (std::size_t i = 0; i < N; ++i) {
         double* ar = a_out.row_ptr(i);
         const double* tr = tmp_a.row_ptr(i);
-        for (std::size_t c = 0; c < d_a; ++c) ar[c] += std::tanh(tr[c] + ba[c]);
+        for (std::size_t c = 0; c < d_a; ++c)
+          ar[c] += std::tanh(tr[c] + ba[c]);
       }
       if (cfg_.use_layer_norm) {
         apply_rmsnorm_primal(a_out, theta_.data() + lay_.dense_norm_a[d_idx].off, a_out);
@@ -2057,7 +2097,8 @@ void NodusFormerWavefunction::eval_factors_primal(const RawCoordFeatures& raw,
                                                   core::MatrixView<double> g_out,
                                                   core::TensorView<double> a1e_k_n_n,
                                                   core::TensorView<double> plr_k_n_r,
-                                                  core::Arena& arena, const StreamUpdate* update,
+                                                  core::Arena& arena,
+                                                  const StreamUpdate* update,
                                                   double* j_mb_out) const {
   core::ArenaScope scope(arena);
   const std::size_t N = sys_.num_electrons();
@@ -2074,13 +2115,13 @@ void NodusFormerWavefunction::eval_factors_primal(const RawCoordFeatures& raw,
     if (lay_.mbj.enabled) {
       const std::size_t d_h = cfg_.mb_jastrow_hidden_dim;
       core::MatrixView<double> h_mb = core::make_arena_matrix<double>(arena, N, d_h, false);
-      core::linalg::gemm(a_mat, core::ConstMatrixView(theta_.data() + lay_.mbj.w1.off_w, d_a, d_h),
-                         h_mb);
+      core::linalg::gemm(a_mat, core::ConstMatrixView(theta_.data() + lay_.mbj.w1.off_w, d_a, d_h), h_mb);
       const double* b1 = theta_.data() + lay_.mbj.off_b1;
       const double* w2 = theta_.data() + lay_.mbj.w2.off_w;
       for (std::size_t i = 0; i < N; ++i) {
         const double* hr = h_mb.row_ptr(i);
-        for (std::size_t c = 0; c < d_h; ++c) j_mb += w2[c] * std::tanh(hr[c] + b1[c]);
+        for (std::size_t c = 0; c < d_h; ++c)
+          j_mb += w2[c] * std::tanh(hr[c] + b1[c]);
       }
     }
     *j_mb_out = j_mb;
@@ -2136,8 +2177,10 @@ void NodusFormerWavefunction::eval_factors_primal(const RawCoordFeatures& raw,
 
 double NodusFormerWavefunction::eval_neural_jastrow_primal(const RawCoordFeatures& raw,
                                                            core::ConstMatrixView g,
-                                                           core::Arena& arena, const StreamUpdate* update) const {
-  if (!lay_.nj.enabled) return 0.0;
+                                                           core::Arena& arena,
+                                                           const StreamUpdate* update) const {
+  if (!lay_.nj.enabled)
+    return 0.0;
   core::ArenaScope scope(arena);
   const std::size_t N = sys_.num_electrons();
   const std::size_t d_g = cfg_.embed_dim;
@@ -2146,7 +2189,8 @@ double NodusFormerWavefunction::eval_neural_jastrow_primal(const RawCoordFeature
   const std::size_t pair_in = kPairFeatDim + 2 * d_u;
   const net::PairDamping<double> damping(cfg_.pair_jastrow_r0, cfg_.pair_jastrow_cutoff);
 
-  if (N < 2) return 0.0;
+  if (N < 2)
+    return 0.0;
   const bool trial = update && update->base;
   const std::size_t count = trial ? N - 1 : N * (N - 1) / 2;
   // The two passes use identical compact rows for the MLP input and its damped output.
@@ -2157,7 +2201,8 @@ double NodusFormerWavefunction::eval_neural_jastrow_primal(const RawCoordFeature
       }
     } else {
       for (std::size_t j = 1; j < N; ++j)
-        for (std::size_t i = 0; i < j; ++i) visit(pair_index(i, j), i, j);
+        for (std::size_t i = 0; i < j; ++i)
+          visit(pair_index(i, j), i, j);
     }
   };
   core::MatrixView<double> u_ctx = core::make_arena_matrix<double>(arena, N, d_u, false);
@@ -2185,7 +2230,8 @@ double NodusFormerWavefunction::eval_neural_jastrow_primal(const RawCoordFeature
   const double* b1 = theta_.data() + lay_.nj.off_b1;
   for (std::size_t p = 0; p < count; ++p) {
     double* hr = h_mat.row_ptr(p);
-    for (std::size_t c = 0; c < d_h; ++c) hr[c] = std::tanh(hr[c] + b1[c]);
+    for (std::size_t c = 0; c < d_h; ++c)
+      hr[c] = std::tanh(hr[c] + b1[c]);
   }
 
   core::MatrixView<double> z_mat = core::make_arena_matrix<double>(arena, count, 1, false);
@@ -2195,18 +2241,20 @@ double NodusFormerWavefunction::eval_neural_jastrow_primal(const RawCoordFeature
   for_each_pair([&](std::size_t row, std::size_t i, std::size_t j) {
     const double* ee = &raw.ee(i, j, 0);
     const double u_sq = ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2];
-    const double contribution = damping.value(cfg_.pair_jastrow_scale, u_sq) *
-                                std::tanh(z_mat(row, 0));
-    if (trial) sum -= update->base->pairs[pair_index(i, j)].neural_jastrow;
+    const double contribution = damping.value(cfg_.pair_jastrow_scale, u_sq) * std::tanh(z_mat(row, 0));
+    if (trial)
+      sum -= update->base->pairs[pair_index(i, j)].neural_jastrow;
     sum += contribution;
-    if (update) update->pairs[row].neural_jastrow = contribution;
+    if (update)
+      update->pairs[row].neural_jastrow = contribution;
   });
-  if (update) update->neural_sum = sum;
+  if (update)
+    update->neural_sum = sum;
   return static_cast<double>(sum);
 }
 
-std::vector<core::Tensor<double>> NodusFormerWavefunction::eval_orbitals(
-    core::ConstMatrixView R, core::Arena& arena) const {
+std::vector<core::Tensor<double>> NodusFormerWavefunction::eval_orbitals(core::ConstMatrixView R,
+                                                                         core::Arena& arena) const {
   core::ArenaScope scope(arena);
   const std::size_t N = sys_.num_electrons();
   const std::size_t k_tot = lay_.k_tot;
@@ -2223,11 +2271,8 @@ std::vector<core::Tensor<double>> NodusFormerWavefunction::eval_orbitals(
   std::memcpy(out.data(), a1e.data(), k_tot * N * N * sizeof(double));
   const double* v_ptr = eval_theta_data() + lay_.off_lowrank_v;
   for (std::size_t k = 0; k < k_tot; ++k) {
-    core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
-                       N, N, rank, 1.0,
-                       plr.data() + k * N * rank, rank,
-                       v_ptr + k * rank * N, N,
-                       1.0, out.data() + k * N * N, N);
+    core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans, N, N, rank, 1.0,
+                       plr.data() + k * N * rank, rank, v_ptr + k * rank * N, N, 1.0, out.data() + k * N * N, N);
   }
   return {std::move(out)};
 }
@@ -2238,8 +2283,10 @@ void NodusFormerWavefunction::eval_states_log_psi(core::ConstMatrixView R,
   eval_states_primal(R, states_out, arena, nullptr);
 }
 
-void NodusFormerWavefunction::eval_states_primal(core::ConstMatrixView R, PsiVal* states_out,
-                                                 core::Arena& arena, const StreamUpdate* update) const {
+void NodusFormerWavefunction::eval_states_primal(core::ConstMatrixView R,
+                                                 PsiVal* states_out,
+                                                 core::Arena& arena,
+                                                 const StreamUpdate* update) const {
   core::ArenaScope scope(arena);
   const std::size_t N = sys_.num_electrons();
   const std::size_t k_tot = lay_.k_tot;
@@ -2260,11 +2307,8 @@ void NodusFormerWavefunction::eval_states_primal(core::ConstMatrixView R, PsiVal
 
   for (std::size_t k = 0; k < k_tot; ++k) {
     std::memcpy(mat_k.data(), a1e.data() + k * N * N, N * N * sizeof(double));
-    core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
-                       N, N, rank, 1.0,
-                       plr.data() + k * N * rank, rank,
-                       v_ptr + k * rank * N, N,
-                       1.0, mat_k.data(), N);
+    core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans, N, N, rank, 1.0,
+                       plr.data() + k * N * rank, rank, v_ptr + k * rank * N, N, 1.0, mat_k.data(), N);
     const auto sd = core::linalg::slogdet(mat_k, &arena);
     signs_k[k] = (std::isfinite(sd.sign) && std::isfinite(sd.logabsdet)) ? sd.sign : 0.0;
     logdets_k[k] = (signs_k[k] == 0.0) ? -std::numeric_limits<double>::infinity() : sd.logabsdet;
@@ -2275,8 +2319,7 @@ void NodusFormerWavefunction::eval_states_primal(core::ConstMatrixView R, PsiVal
     j_total += eval_jastrow_primal(lay_.jas_spec, theta_.data(), raw);
   }
   if (lay_.has_en_jastrow) {
-    j_total += eval_en_jastrow_primal(N, sys_.num_atoms(), theta_.data() + lay_.off_en_jastrow,
-                                      raw.r_ae);
+    j_total += eval_en_jastrow_primal(N, sys_.num_atoms(), theta_.data() + lay_.off_en_jastrow, raw.r_ae);
   }
   if (lay_.nj.enabled) {
     j_total += eval_neural_jastrow_primal(raw, g_mat, arena, update);
@@ -2289,37 +2332,45 @@ void NodusFormerWavefunction::eval_states_primal(core::ConstMatrixView R, PsiVal
     double mean_w = 0.0;
     if (lay_.has_det_weights) {
       const double* dw = theta_.data() + lay_.off_det_log_weights + k0;
-      for (std::size_t k = 0; k < K; ++k) mean_w += dw[k];
+      for (std::size_t k = 0; k < K; ++k)
+        mean_w += dw[k];
       mean_w /= static_cast<double>(K);
-      for (std::size_t k = 0; k < K; ++k) eff_ld[k] = logdets_k[k0 + k] + (dw[k] - mean_w);
+      for (std::size_t k = 0; k < K; ++k)
+        eff_ld[k] = logdets_k[k0 + k] + (dw[k] - mean_w);
     } else {
-      for (std::size_t k = 0; k < K; ++k) eff_ld[k] = logdets_k[k0 + k];
+      for (std::size_t k = 0; k < K; ++k)
+        eff_ld[k] = logdets_k[k0 + k];
     }
     double max_ld = -std::numeric_limits<double>::infinity();
     for (std::size_t k = 0; k < K; ++k) {
-      if (signs_k[k0 + k] == 0.0) continue;
-      if (eff_ld[k] > max_ld) max_ld = eff_ld[k];
+      if (signs_k[k0 + k] == 0.0)
+        continue;
+      if (eff_ld[k] > max_ld)
+        max_ld = eff_ld[k];
     }
     double sum = 0.0;
     if (std::isfinite(max_ld)) {
       for (std::size_t k = 0; k < K; ++k) {
-        if (signs_k[k0 + k] == 0.0) continue;
+        if (signs_k[k0 + k] == 0.0)
+          continue;
         sum += signs_k[k0 + k] * std::exp(eff_ld[k] - max_ld);
       }
     }
-    if (!std::isfinite(sum)) sum = 0.0;
+    if (!std::isfinite(sum))
+      sum = 0.0;
     double sign = (sum > 0.0) ? 1.0 : ((sum < 0.0) ? -1.0 : 0.0);
-    double log_out = (sum == 0.0) ? -std::numeric_limits<double>::infinity()
-                                  : (std::log(std::abs(sum)) + max_ld);
+    double log_out = (sum == 0.0) ? -std::numeric_limits<double>::infinity() : (std::log(std::abs(sum)) + max_ld);
     log_out += j_total;
-    if (s < cfg_.state_scale.size()) log_out += cfg_.state_scale[s];
+    if (s < cfg_.state_scale.size())
+      log_out += cfg_.state_scale[s];
     states_out[s] = PsiVal{sign, log_out, false};
   }
 }
 
-std::unique_ptr<SingleElectronState> NodusFormerWavefunction::init_single_electron(
-    core::ConstMatrixView R, core::Arena& arena) const {
-  if (num_states_ != 1) throw std::logic_error("Single-electron state requires one wavefunction state");
+std::unique_ptr<SingleElectronState> NodusFormerWavefunction::init_single_electron(core::ConstMatrixView R,
+                                                                                   core::Arena& arena) const {
+  if (num_states_ != 1)
+    throw std::logic_error("Single-electron state requires one wavefunction state");
   auto state = std::make_unique<ElectronState>();
   const auto ne = sys_.num_electrons();
   state->positions.resize({ne, 3}, false);
@@ -2332,14 +2383,16 @@ std::unique_ptr<SingleElectronState> NodusFormerWavefunction::init_single_electr
   state->neural_sum = 0;
   state->owner = this;
   state->version = param_version_;
-  const StreamUpdate update{nullptr, 0, state->layers.data(), state->pairs.data(),
-                            state->neural_sum, state->layer0_logits.data()};
+  const StreamUpdate update{
+      nullptr, 0, state->layers.data(), state->pairs.data(), state->neural_sum, state->layer0_logits.data()};
   eval_states_primal(state->positions.matrix_view(), &state->current_psi, arena, &update);
   return state;
 }
 
-PsiVal NodusFormerWavefunction::eval_trial(const ElectronState& state, std::size_t electron,
-                                           const double* position, ElectronState* commit,
+PsiVal NodusFormerWavefunction::eval_trial(const ElectronState& state,
+                                           std::size_t electron,
+                                           const double* position,
+                                           ElectronState* commit,
                                            core::Arena& arena) const {
   core::ArenaScope scope(arena);
   auto trial = core::make_arena_matrix<double>(arena, sys_.num_electrons(), 3, false);
@@ -2367,11 +2420,13 @@ PsiVal NodusFormerWavefunction::eval_trial(const ElectronState& state, std::size
       const double* row = logits + 2 * h * ne;
       std::copy_n(row, ne, head + electron * ne);
       for (std::size_t i = 0; i < ne; ++i) {
-        if (i != electron) head[i * ne + electron] = row[ne + i];
+        if (i != electron)
+          head[i * ne + electron] = row[ne + i];
       }
     }
     long double exact_neural_sum = 0;
-    for (const auto& p : commit->pairs) exact_neural_sum += p.neural_jastrow;
+    for (const auto& p : commit->pairs)
+      exact_neural_sum += p.neural_jastrow;
     commit->neural_sum = exact_neural_sum;
     std::copy_n(position, 3, commit->positions.matrix_view().row_ptr(electron));
     commit->current_psi = psi;
@@ -2380,7 +2435,8 @@ PsiVal NodusFormerWavefunction::eval_trial(const ElectronState& state, std::size
 }
 
 PsiVal NodusFormerWavefunction::ratio_single_electron(const SingleElectronState& base,
-                                                      std::size_t electron, const double* position,
+                                                      std::size_t electron,
+                                                      const double* position,
                                                       core::Arena& arena) const {
   const auto* state = dynamic_cast<const ElectronState*>(&base);
   if (!supports_single_electron() || state == nullptr) {
@@ -2399,8 +2455,10 @@ PsiVal NodusFormerWavefunction::ratio_single_electron(const SingleElectronState&
   return PsiVal::ratio(eval_trial(*state, electron, position, nullptr, arena), state->current_psi);
 }
 
-void NodusFormerWavefunction::accept_single_electron(SingleElectronState& base, std::size_t electron,
-                                                     const double* position, core::Arena& arena) const {
+void NodusFormerWavefunction::accept_single_electron(SingleElectronState& base,
+                                                     std::size_t electron,
+                                                     const double* position,
+                                                     core::Arena& arena) const {
   auto* state = dynamic_cast<ElectronState*>(&base);
   if (!supports_single_electron() || state == nullptr) {
     Wavefunction::accept_single_electron(base, electron, position, arena);
@@ -2415,8 +2473,8 @@ void NodusFormerWavefunction::accept_single_electron(SingleElectronState& base, 
     state->neural_sum = 0;
     state->owner = this;
     state->version = param_version_;
-    const StreamUpdate update{nullptr, 0, state->layers.data(), state->pairs.data(),
-                              state->neural_sum, state->layer0_logits.data()};
+    const StreamUpdate update{
+        nullptr, 0, state->layers.data(), state->pairs.data(), state->neural_sum, state->layer0_logits.data()};
     eval_states_primal(state->positions.matrix_view(), &state->current_psi, arena, &update);
     return;
   }
@@ -2460,11 +2518,9 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
     ae_locs[i] = core::jet::make_arena_jet(arena, 3, na, 3, false);
     rae_locs[i] = core::jet::make_arena_jet(arena, 3, na, 1, false);
   }
-  core::jet::JetView<double> ae_feat_full =
-      core::jet::make_arena_jet(arena, D, N, lay_.feat_spec.d1_in, false);
-  build_one_electron_feature_jet(
-      lay_.feat_spec, R_ne3, atoms_tensor_.matrix_view(), metric_chol_LT,
-      ae_feat_full, ae_locs.data(), rae_locs.data(), arena);
+  core::jet::JetView<double> ae_feat_full = core::jet::make_arena_jet(arena, D, N, lay_.feat_spec.d1_in, false);
+  build_one_electron_feature_jet(lay_.feat_spec, R_ne3, atoms_tensor_.matrix_view(), metric_chol_LT, ae_feat_full,
+                                 ae_locs.data(), rae_locs.data(), arena);
 
   const std::size_t d_in = lay_.feat_spec.d1_in + 1;
   core::jet::JetView<double> feat_5p = core::jet::make_arena_jet(arena, 3, N, d_in, true);
@@ -2483,15 +2539,12 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
 
   // g0_5p = feat_5p @ embed
   core::jet::JetView<double> g0_5p = core::jet::make_arena_jet(arena, 3, N, d_g, false);
-  core::jet::linear_jet(feat_5p,
-                        core::ConstMatrixView(theta_.data() + lay_.embed.off_w, d_in, d_g),
-                        nullptr, g0_5p);
+  core::jet::linear_jet(feat_5p, core::ConstMatrixView(theta_.data() + lay_.embed.off_w, d_in, d_g), nullptr, g0_5p);
   core::jet::JetView<double> g_5p = core::jet::make_arena_jet(arena, 3, N, d_g, false);
   core::jet::copy_jet(g0_5p, g_5p);
 
   // 2. Pair-sparse 8-plane smooth RBF features [N*N, 32]
-  core::jet::JetView<double> pair_rbf_8p =
-      core::jet::make_arena_jet(arena, 6, N * N, kPairFeatDim, false);
+  core::jet::JetView<double> pair_rbf_8p = core::jet::make_arena_jet(arena, 6, N * N, kPairFeatDim, false);
   build_pair_rbf_8plane_jet(R_ne3, spins_, metric_chol_LT, cfg_.use_core_rbf(), pair_rbf_8p);
 
   // 3. Fast-1e / Slow-many-body Loop Transformer
@@ -2505,11 +2558,11 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
   core::jet::JetView<double> ha_full = core::jet::make_arena_jet(arena, D, N, d_a, false);
   bool need_attn_out_full = lay_.attn_l0.has_out_proj;
   for (const auto& da_ref : lay_.dense_attn) {
-    if (da_ref.is_dense_v || da_ref.has_out_proj) need_attn_out_full = true;
+    if (da_ref.is_dense_v || da_ref.has_out_proj)
+      need_attn_out_full = true;
   }
   core::jet::JetView<double> attn_out_full =
-      need_attn_out_full ? core::jet::make_arena_jet(arena, D, N, d_a, false)
-                         : core::jet::JetView<double>{};
+      need_attn_out_full ? core::jet::make_arena_jet(arena, D, N, d_a, false) : core::jet::JetView<double>{};
 
   std::size_t d_idx = 0;
   for (std::size_t t = 0; t < cfg_.num_layers; ++t) {
@@ -2517,8 +2570,7 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
     core::jet::JetView<double> z_5p = g_5p;
     for (const LinearRef& mr : lay_.mlp[t]) {
       core::jet::JetView<double> zn = core::jet::make_arena_jet(arena, 3, N, mr.out_dim, false);
-      core::jet::linear_jet(z_5p,
-                            core::ConstMatrixView(theta_.data() + mr.off_w, mr.in_dim, mr.out_dim),
+      core::jet::linear_jet(z_5p, core::ConstMatrixView(theta_.data() + mr.off_w, mr.in_dim, mr.out_dim),
                             theta_.data() + mr.off_b, zn);
       core::jet::tanh_jet(zn, zn);
       z_5p = zn;
@@ -2530,7 +2582,8 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
         double* dst = g_5p.data() + pl * g_5p.flat_dim();
         const double* src = g0_5p.data() + pl * g0_5p.flat_dim();
         for (std::size_t i = 0; i < N; ++i) {
-          for (std::size_t c = 0; c < d_g; ++c) dst[i * d_g + c] += gs[c] * src[i * d_g + c];
+          for (std::size_t c = 0; c < d_g; ++c)
+            dst[i * d_g + c] += gs[c] * src[i * d_g + c];
         }
       }
     }
@@ -2548,22 +2601,19 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
                             core::ConstMatrixView(theta_.data() + a0.pair_w.off_w, kPairFeatDim, cfg_.num_heads),
                             nullptr, b_8p);
       if (a0.has_out_proj) {
-        sparse_qk_bias_attention_jet(q_5p, k_5p, v_5p, b_8p,
-                                     cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim, attn_out_full, arena);
-        core::jet::linear_jet(attn_out_full,
-                              core::ConstMatrixView(theta_.data() + a0.o_w.off_w, d_a, d_a),
-                              nullptr, a_full);
+        sparse_qk_bias_attention_jet(q_5p, k_5p, v_5p, b_8p, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim, attn_out_full,
+                                     arena);
+        core::jet::linear_jet(attn_out_full, core::ConstMatrixView(theta_.data() + a0.o_w.off_w, d_a, d_a), nullptr,
+                              a_full);
       } else {
-        sparse_qk_bias_attention_jet(q_5p, k_5p, v_5p, b_8p,
-                                     cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim, a_full, arena);
+        sparse_qk_bias_attention_jet(q_5p, k_5p, v_5p, b_8p, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim, a_full,
+                                     arena);
       }
       if (cfg_.use_l0_residual) {
         core::jet::JetView<double> res_5p = g_5p;
         if (a0.has_res_proj) {
           res_5p = core::jet::make_arena_jet(arena, 3, N, d_a, false);
-          core::jet::linear_jet(g_5p,
-                                core::ConstMatrixView(theta_.data() + a0.res_w.off_w, d_g, d_a),
-                                nullptr, res_5p);
+          core::jet::linear_jet(g_5p, core::ConstMatrixView(theta_.data() + a0.res_w.off_w, d_g, d_a), nullptr, res_5p);
         }
         for (std::size_t i = 0; i < N; ++i) {
           double* av = a_full.val_matrix().row_ptr(i);
@@ -2577,7 +2627,8 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
           for (int c3 = 0; c3 < 3; ++c3) {
             double* ag = a_full.grad_matrix(i * 3 + static_cast<std::size_t>(c3)).row_ptr(i);
             const double* rg = res_5p.grad_matrix(static_cast<std::size_t>(c3)).row_ptr(i);
-            for (std::size_t c = 0; c < d_a; ++c) ag[c] += rg[c];
+            for (std::size_t c = 0; c < d_a; ++c)
+              ag[c] += rg[c];
           }
         }
       }
@@ -2593,7 +2644,8 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
                             core::ConstMatrixView(theta_.data() + da.pair_w.off_w, kPairFeatDim, cfg_.num_heads),
                             nullptr, b_8p);
       if (!da.is_dense_v) {
-        core::jet::linear_jet(a_full, core::ConstMatrixView(theta_.data() + da.q_w_a.off_w, d_a, d_qk), nullptr, q_full);
+        core::jet::linear_jet(a_full, core::ConstMatrixView(theta_.data() + da.q_w_a.off_w, d_a, d_qk), nullptr,
+                              q_full);
         // Sparse-dense add: q_full += q_5p
         for (std::size_t i = 0; i < N; ++i) {
           double* qv = q_full.val_matrix().row_ptr(i);
@@ -2607,26 +2659,27 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
           for (int c3 = 0; c3 < 3; ++c3) {
             double* qg = q_full.grad_matrix(i * 3 + static_cast<std::size_t>(c3)).row_ptr(i);
             const double* qsg = q_5p.grad_matrix(static_cast<std::size_t>(c3)).row_ptr(i);
-            for (std::size_t c = 0; c < d_qk; ++c) qg[c] += qsg[c];
+            for (std::size_t c = 0; c < d_qk; ++c)
+              qg[c] += qsg[c];
           }
         }
         core::jet::scale_jet(inv_sqrt_qk, q_full);
         if (da.has_out_proj) {
           attn_out_full.set_zero();
-          factored_dense_q_bias_attention_jet_accum(
-              q_full, k_5p, v_5p, b_8p, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim, attn_out_full, arena);
-          core::jet::linear_jet(attn_out_full,
-                                core::ConstMatrixView(theta_.data() + da.o_w.off_w, d_a, d_a),
-                                nullptr, ha_full);
+          factored_dense_q_bias_attention_jet_accum(q_full, k_5p, v_5p, b_8p, cfg_.num_heads, cfg_.qk_dim,
+                                                    cfg_.heads_dim, attn_out_full, arena);
+          core::jet::linear_jet(attn_out_full, core::ConstMatrixView(theta_.data() + da.o_w.off_w, d_a, d_a), nullptr,
+                                ha_full);
           core::jet::axpy_jet(1.0, ha_full, a_full);
         } else {
-          factored_dense_q_bias_attention_jet_accum(
-              q_full, k_5p, v_5p, b_8p, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim, a_full, arena);
+          factored_dense_q_bias_attention_jet_accum(q_full, k_5p, v_5p, b_8p, cfg_.num_heads, cfg_.qk_dim,
+                                                    cfg_.heads_dim, a_full, arena);
         }
       } else {
         core::jet::scale_jet(inv_sqrt_qk, q_5p);
         // Dense value V = a @ v_w_a + g @ v_w (reuse ha_full as v_full)
-        core::jet::linear_jet(a_full, core::ConstMatrixView(theta_.data() + da.v_w_a.off_w, d_a, d_a), nullptr, ha_full);
+        core::jet::linear_jet(a_full, core::ConstMatrixView(theta_.data() + da.v_w_a.off_w, d_a, d_a), nullptr,
+                              ha_full);
         for (std::size_t i = 0; i < N; ++i) {
           double* vv = ha_full.val_matrix().row_ptr(i);
           double* vl = ha_full.lap_matrix().row_ptr(i);
@@ -2639,15 +2692,15 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
           for (int c3 = 0; c3 < 3; ++c3) {
             double* vg = ha_full.grad_matrix(i * 3 + static_cast<std::size_t>(c3)).row_ptr(i);
             const double* vsg = v_5p.grad_matrix(static_cast<std::size_t>(c3)).row_ptr(i);
-            for (std::size_t c = 0; c < d_a; ++c) vg[c] += vsg[c];
+            for (std::size_t c = 0; c < d_a; ++c)
+              vg[c] += vsg[c];
           }
         }
-        sparse_qk_dense_v_bias_attention_jet(
-            q_5p, k_5p, ha_full, b_8p, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim, attn_out_full, arena);
+        sparse_qk_dense_v_bias_attention_jet(q_5p, k_5p, ha_full, b_8p, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim,
+                                             attn_out_full, arena);
         if (da.has_out_proj) {
-          core::jet::linear_jet(attn_out_full,
-                                core::ConstMatrixView(theta_.data() + da.o_w.off_w, d_a, d_a),
-                                nullptr, ha_full);
+          core::jet::linear_jet(attn_out_full, core::ConstMatrixView(theta_.data() + da.o_w.off_w, d_a, d_a), nullptr,
+                                ha_full);
           core::jet::axpy_jet(1.0, ha_full, a_full);
         } else {
           core::jet::axpy_jet(1.0, attn_out_full, a_full);
@@ -2658,8 +2711,7 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
       const DenseMlpRef& dm = lay_.dense_mlp[d_idx];
       core::jet::linear_jet(g_5p, core::ConstMatrixView(theta_.data() + dm.w_ga.off_w, d_g, d_a),
                             theta_.data() + dm.off_b_a, hg_5p);
-      core::jet::linear_jet(a_full, core::ConstMatrixView(theta_.data() + dm.w_aa.off_w, d_a, d_a),
-                            nullptr, ha_full);
+      core::jet::linear_jet(a_full, core::ConstMatrixView(theta_.data() + dm.w_aa.off_w, d_a, d_a), nullptr, ha_full);
       double* dt_buf = arena.alloc<double>(d_a);
       double* d2t_buf = arena.alloc<double>(d_a);
       double* g2_buf = arena.alloc<double>(d_a);
@@ -2725,8 +2777,8 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
     // Slice g_5p[s0 : s0+ns] -> 5-plane orbital_1e
     core::jet::JetView<double> g_ch = core::jet::make_arena_jet(arena, 3, ns, d_g, false);
     for (std::size_t pl = 0; pl < 5; ++pl) {
-      std::memcpy(g_ch.data() + pl * g_ch.flat_dim(),
-                  g_5p.data() + pl * g_5p.flat_dim() + s0 * d_g, ns * d_g * sizeof(double));
+      std::memcpy(g_ch.data() + pl * g_ch.flat_dim(), g_5p.data() + pl * g_5p.flat_dim() + s0 * d_g,
+                  ns * d_g * sizeof(double));
     }
     const double* env_theta = eval_theta_data();
     const LinearRef& o1 = lay_.orbital_1e[ch];
@@ -2734,16 +2786,15 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
     core::jet::linear_jet(g_ch, core::ConstMatrixView(theta_.data() + o1.off_w, d_g, m1),
                           o1.has_bias ? (theta_.data() + o1.off_b) : nullptr, o1_5p);
     for (std::size_t il = 0; il < ns; ++il) {
-      eval_envelope_5plane_and_mul(lay_.env_1e_spec, ch, env_theta, il,
-                                   ae_locs[s0 + il], rae_locs[s0 + il], o1_5p, arena);
+      eval_envelope_5plane_and_mul(lay_.env_1e_spec, ch, env_theta, il, ae_locs[s0 + il], rae_locs[s0 + il], o1_5p,
+                                   arena);
       for (std::size_t k = 0; k < k_tot; ++k) {
         const std::size_t dst_off = (k * N + (s0 + il)) * N;
         std::memcpy(a1e_val + dst_off, o1_5p.val_matrix().row_ptr(il) + k * N, N * sizeof(double));
         std::memcpy(a1e_lap + dst_off, o1_5p.lap_matrix().row_ptr(il) + k * N, N * sizeof(double));
         for (int c = 0; c < 3; ++c) {
           std::memcpy(a1e_grad + (static_cast<std::size_t>(c) * k_tot + k) * N * N + (s0 + il) * N,
-                      o1_5p.grad_matrix(static_cast<std::size_t>(c)).row_ptr(il) + k * N,
-                      N * sizeof(double));
+                      o1_5p.grad_matrix(static_cast<std::size_t>(c)).row_ptr(il) + k * N, N * sizeof(double));
         }
       }
     }
@@ -2751,23 +2802,22 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
     // Slice a_full[s0 : s0+ns] -> full (3N+2)-plane orbital_lr + sparse envelope fusion!
     core::jet::JetView<double> a_ch = core::jet::make_arena_jet(arena, D, ns, d_a, false);
     for (std::size_t pl = 0; pl < D + 2; ++pl) {
-      std::memcpy(a_ch.data() + pl * a_ch.flat_dim(),
-                  a_full.data() + pl * a_full.flat_dim() + s0 * d_a, ns * d_a * sizeof(double));
+      std::memcpy(a_ch.data() + pl * a_ch.flat_dim(), a_full.data() + pl * a_full.flat_dim() + s0 * d_a,
+                  ns * d_a * sizeof(double));
     }
     const LinearRef& olr = lay_.orbital_lr[ch];
     core::jet::JetView<double> p_ch = core::jet::make_arena_jet(arena, D, ns, mr, false);
     core::jet::linear_jet(a_ch, core::ConstMatrixView(env_theta + olr.off_w, d_a, mr), nullptr, p_ch);
     for (std::size_t il = 0; il < ns; ++il) {
-      fuse_envelope_electron_jet_sparse(
-          lay_.env_lr_spec, ch, env_theta, il, s0 + il,
-          ae_locs[s0 + il], rae_locs[s0 + il], /*complex_interleaved=*/false, p_ch, arena);
+      fuse_envelope_electron_jet_sparse(lay_.env_lr_spec, ch, env_theta, il, s0 + il, ae_locs[s0 + il],
+                                        rae_locs[s0 + il], /*complex_interleaved=*/false, p_ch, arena);
       for (std::size_t k = 0; k < k_tot; ++k) {
         const std::size_t dst_off = (k * N + (s0 + il)) * rank;
         std::memcpy(plr_val + dst_off, p_ch.val_matrix().row_ptr(il) + k * rank, rank * sizeof(double));
         std::memcpy(plr_lap + dst_off, p_ch.lap_matrix().row_ptr(il) + k * rank, rank * sizeof(double));
         for (std::size_t ec = 0; ec < D; ++ec) {
-          std::memcpy(plr_grad + ((ec * k_tot + k) * N + (s0 + il)) * rank,
-                      p_ch.grad_matrix(ec).row_ptr(il) + k * rank, rank * sizeof(double));
+          std::memcpy(plr_grad + ((ec * k_tot + k) * N + (s0 + il)) * rank, p_ch.grad_matrix(ec).row_ptr(il) + k * rank,
+                      rank * sizeof(double));
         }
       }
     }
@@ -2796,8 +2846,8 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
     const double* v_k = v_ptr + k * rank * N;
 
     std::memcpy(mat_k.data(), a0_k, N * N * sizeof(double));
-    core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
-                       N, N, rank, 1.0, p0_k, rank, v_k, N, 1.0, mat_k.data(), N);
+    core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans, N, N, rank, 1.0, p0_k,
+                       rank, v_k, N, 1.0, mat_k.data(), N);
 
     const auto sd = core::linalg::slogdet_and_inv(mat_k, minv_k, &arena);
     signs_k[k] = sd.sign;
@@ -2818,16 +2868,17 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
     // Tr(A^{-1} lap(A))
     double tr_lap = 0.0;
     for (std::size_t i = 0; i < N; ++i) {
-      for (std::size_t j = 0; j < N; ++j) tr_lap += minv_k(j, i) * l0_k[i * N + j];
-      for (std::size_t r = 0; r < rank; ++r) tr_lap += bmat_k(r, i) * lp_k[i * rank + r];
+      for (std::size_t j = 0; j < N; ++j)
+        tr_lap += minv_k(j, i) * l0_k[i * N + j];
+      for (std::size_t r = 0; r < rank; ++r)
+        tr_lap += bmat_k(r, i) * lp_k[i * rank + r];
     }
 
     // Batched BLAS-3 `H_c = G_c @ A^{-1}` (`[N, N] x [N, N]`, 3 GEMMs instead of 3N GEMVs!)
     for (int c = 0; c < 3; ++c) {
       const double* gc = a1e_grad + (static_cast<std::size_t>(c) * k_tot + k) * N * N;
-      core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
-                         N, N, N, 1.0, gc, N, minv_k.data(), N, 0.0,
-                         h_all.data() + static_cast<std::size_t>(c) * N * N, N);
+      core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans, N, N, N, 1.0, gc, N,
+                         minv_k.data(), N, 0.0, h_all.data() + static_cast<std::size_t>(c) * N * N, N);
     }
     // Single BLAS-3 `C_all = B @ dP_pack` (`[R, N] x [N, D*R]` instead of 3N tiny `[R,R]` GEMMs!)
     for (std::size_t ec = 0; ec < D; ++ec) {
@@ -2836,9 +2887,8 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
         std::memcpy(dp_pack.row_ptr(i) + ec * rank, dp_ec + i * rank, rank * sizeof(double));
       }
     }
-    core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
-                       rank, D * rank, N, 1.0, bmat_k.data(), N, dp_pack.data(), D * rank, 0.0,
-                       c_all.data(), D * rank);
+    core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans, rank, D * rank, N, 1.0,
+                       bmat_k.data(), N, dp_pack.data(), D * rank, 0.0, c_all.data(), D * rank);
 
     double q11 = 0.0, q22 = 0.0, q12 = 0.0;
     for (std::size_t e = 0; e < N; ++e) {
@@ -2864,10 +2914,12 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
         for (std::size_t i = 0; i < N; ++i) {
           const double hi = h_vec[i];
           const double* dpi = dp_ec + i * rank;
-          for (std::size_t r = 0; r < rank; ++r) hp_vec[r] += hi * dpi[r];
+          for (std::size_t r = 0; r < rank; ++r)
+            hp_vec[r] += hi * dpi[r];
         }
         double cross = 0.0;
-        for (std::size_t r = 0; r < rank; ++r) cross += hp_vec[r] * bmat_k(r, e);
+        for (std::size_t r = 0; r < rank; ++r)
+          cross += hp_vec[r] * bmat_k(r, e);
         q12 += 2.0 * cross;
       }
     }
@@ -2881,27 +2933,23 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
   std::memset(j_grad, 0, D * sizeof(double));
 
   if (lay_.jas_spec.kind == JastrowKind::kSimpleEE) {
-    const auto [jv, jl] = eval_jastrow_jet_accum(
-        lay_.jas_spec, theta_.data(), R_ne3, metric_chol_LT, j_grad, arena);
+    const auto [jv, jl] = eval_jastrow_jet_accum(lay_.jas_spec, theta_.data(), R_ne3, metric_chol_LT, j_grad, arena);
     j_val += jv;
     j_lap += jl;
   }
   if (lay_.has_en_jastrow) {
-    eval_en_jastrow_jet_accum(N, na, theta_.data() + lay_.off_en_jastrow, rae_locs.data(),
-                              metric_chol_LT != nullptr, j_grad, j_val, j_lap);
+    eval_en_jastrow_jet_accum(N, na, theta_.data() + lay_.off_en_jastrow, rae_locs.data(), metric_chol_LT != nullptr,
+                              j_grad, j_val, j_lap);
   }
 
   if (lay_.mbj.enabled) {
     const std::size_t d_h = cfg_.mb_jastrow_hidden_dim;
     core::jet::JetView<double> h_mb = core::jet::make_arena_jet(arena, D, N, d_h, false);
-    core::jet::linear_jet(a_full,
-                          core::ConstMatrixView(theta_.data() + lay_.mbj.w1.off_w, d_a, d_h),
+    core::jet::linear_jet(a_full, core::ConstMatrixView(theta_.data() + lay_.mbj.w1.off_w, d_a, d_h),
                           theta_.data() + lay_.mbj.off_b1, h_mb);
     core::jet::tanh_jet(h_mb, h_mb);
     core::jet::JetView<double> z_mb = core::jet::make_arena_jet(arena, D, N, 1, false);
-    core::jet::linear_jet(h_mb,
-                          core::ConstMatrixView(theta_.data() + lay_.mbj.w2.off_w, d_h, 1),
-                          nullptr, z_mb);
+    core::jet::linear_jet(h_mb, core::ConstMatrixView(theta_.data() + lay_.mbj.w2.off_w, d_h, 1), nullptr, z_mb);
     for (std::size_t i = 0; i < N; ++i) {
       j_val += z_mb.val_matrix()(i, 0);
       j_lap += z_mb.lap_matrix()(i, 0);
@@ -2920,8 +2968,7 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
 
     // u_5p = g_5p @ w_u (5-plane!)
     core::jet::JetView<double> u_5p = core::jet::make_arena_jet(arena, 3, N, d_u, false);
-    core::jet::linear_jet(g_5p, core::ConstMatrixView(theta_.data() + lay_.nj.w_u.off_w, d_g, d_u),
-                          nullptr, u_5p);
+    core::jet::linear_jet(g_5p, core::ConstMatrixView(theta_.data() + lay_.nj.w_u.off_w, d_g, d_u), nullptr, u_5p);
 
     // Unordered pairs `i < j` (2x fewer rows in linear/tanh/sum, exact by symmetry!)
     core::jet::JetView<double> pctx_8p = core::jet::make_arena_jet(arena, 6, n_upairs, pair_in, false);
@@ -2929,15 +2976,13 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
     for (std::size_t i = 0; i < N; ++i) {
       const double* uix = u_5p.val_matrix().row_ptr(i);
       const double* uil = u_5p.lap_matrix().row_ptr(i);
-      const double* uig[3] = {u_5p.grad_matrix(0).row_ptr(i),
-                              u_5p.grad_matrix(1).row_ptr(i),
+      const double* uig[3] = {u_5p.grad_matrix(0).row_ptr(i), u_5p.grad_matrix(1).row_ptr(i),
                               u_5p.grad_matrix(2).row_ptr(i)};
       for (std::size_t j = i + 1; j < N; ++j, ++up) {
         const std::size_t p = i * N + j;
         const double* ujx = u_5p.val_matrix().row_ptr(j);
         const double* ujl = u_5p.lap_matrix().row_ptr(j);
-        const double* ujg[3] = {u_5p.grad_matrix(0).row_ptr(j),
-                                u_5p.grad_matrix(1).row_ptr(j),
+        const double* ujg[3] = {u_5p.grad_matrix(0).row_ptr(j), u_5p.grad_matrix(1).row_ptr(j),
                                 u_5p.grad_matrix(2).row_ptr(j)};
         for (std::size_t pl = 0; pl < 8; ++pl) {
           std::memcpy(pctx_8p.data() + pl * pctx_8p.flat_dim() + up * pair_in,
@@ -2972,17 +3017,14 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
     core::jet::tanh_jet(h_8p, h_8p);
 
     core::jet::JetView<double> z_8p = core::jet::make_arena_jet(arena, 6, n_upairs, 1, false);
-    core::jet::linear_jet(h_8p, core::ConstMatrixView(theta_.data() + lay_.nj.w2.off_w, d_h, 1),
-                          nullptr, z_8p);
+    core::jet::linear_jet(h_8p, core::ConstMatrixView(theta_.data() + lay_.nj.w2.off_w, d_h, 1), nullptr, z_8p);
 
     // Damped tanh pair sum: sum_{i < j} (s / (1 + alpha u)) * tanh(z_ij)
     double Ji[3][3], Jj[3][3];
     up = 0;
     for (std::size_t i = 0; i < N; ++i) {
       for (std::size_t j = i + 1; j < N; ++j, ++up) {
-        const double v[3] = {R_ne3(j, 0) - R_ne3(i, 0),
-                             R_ne3(j, 1) - R_ne3(i, 1),
-                             R_ne3(j, 2) - R_ne3(i, 2)};
+        const double v[3] = {R_ne3(j, 0) - R_ne3(i, 0), R_ne3(j, 1) - R_ne3(i, 1), R_ne3(j, 2) - R_ne3(i, 2)};
         const double u_sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
         const auto radial = damping.eval(cfg_.pair_jastrow_scale, u_sq);
         const double gd = radial.value;
@@ -3038,28 +3080,34 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
     if (lay_.has_det_weights) {
       const double* dw = theta_.data() + lay_.off_det_log_weights + k0;
       double mean_w = 0.0;
-      for (std::size_t k = 0; k < K; ++k) mean_w += dw[k];
+      for (std::size_t k = 0; k < K; ++k)
+        mean_w += dw[k];
       mean_w /= static_cast<double>(K);
-      for (std::size_t k = 0; k < K; ++k) eff_ld[k] = logdets_k[k0 + k] + (dw[k] - mean_w);
+      for (std::size_t k = 0; k < K; ++k)
+        eff_ld[k] = logdets_k[k0 + k] + (dw[k] - mean_w);
     } else {
-      for (std::size_t k = 0; k < K; ++k) eff_ld[k] = logdets_k[k0 + k];
+      for (std::size_t k = 0; k < K; ++k)
+        eff_ld[k] = logdets_k[k0 + k];
     }
     double max_ld = -std::numeric_limits<double>::infinity();
     for (std::size_t k = 0; k < K; ++k) {
-      if (signs_k[k0 + k] == 0.0) continue;
-      if (eff_ld[k] > max_ld) max_ld = eff_ld[k];
+      if (signs_k[k0 + k] == 0.0)
+        continue;
+      if (eff_ld[k] > max_ld)
+        max_ld = eff_ld[k];
     }
     double sum_s = 0.0;
     if (std::isfinite(max_ld)) {
       for (std::size_t k = 0; k < K; ++k) {
-        if (signs_k[k0 + k] == 0.0) continue;
+        if (signs_k[k0 + k] == 0.0)
+          continue;
         sum_s += signs_k[k0 + k] * std::exp(eff_ld[k] - max_ld);
       }
     }
-    if (!std::isfinite(sum_s)) sum_s = 0.0;
+    if (!std::isfinite(sum_s))
+      sum_s = 0.0;
     double sign = (sum_s > 0.0) ? 1.0 : ((sum_s < 0.0) ? -1.0 : 0.0);
-    double log_out = (sum_s == 0.0) ? -std::numeric_limits<double>::infinity()
-                                    : (std::log(std::abs(sum_s)) + max_ld);
+    double log_out = (sum_s == 0.0) ? -std::numeric_limits<double>::infinity() : (std::log(std::abs(sum_s)) + max_ld);
     double* g_out = grad_log_abs_s_x_d.row_ptr(s);
     std::memset(g_out, 0, D * sizeof(double));
     double lap_det = 0.0;
@@ -3075,7 +3123,8 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
       }
       double sum_w_g2 = 0.0;
       for (std::size_t k = 0; k < K; ++k) {
-        if (signs_k[k0 + k] == 0.0) continue;
+        if (signs_k[k0 + k] == 0.0)
+          continue;
         const double wk = w_k[k];
         const double* dk = dlog_k + (k0 + k) * D;
         double gk2 = 0.0;
@@ -3087,13 +3136,16 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
         sum_w_g2 += wk * gk2;
       }
       double g_tot2 = 0.0;
-      for (std::size_t ec = 0; ec < D; ++ec) g_tot2 += g_out[ec] * g_out[ec];
+      for (std::size_t ec = 0; ec < D; ++ec)
+        g_tot2 += g_out[ec] * g_out[ec];
       lap_det += sum_w_g2 - g_tot2;
     }
 
     log_out += j_val;
-    if (s < cfg_.state_scale.size()) log_out += cfg_.state_scale[s];
-    for (std::size_t ec = 0; ec < D; ++ec) g_out[ec] += j_grad[ec];
+    if (s < cfg_.state_scale.size())
+      log_out += cfg_.state_scale[s];
+    for (std::size_t ec = 0; ec < D; ++ec)
+      g_out[ec] += j_grad[ec];
 
     jets_out[s].psi = PsiVal{sign, log_out, false};
     jets_out[s].lap_log_abs = lap_det + j_lap;
@@ -3118,17 +3170,16 @@ JetEvalResult NodusFormerWavefunction::eval_jet(core::ConstMatrixView R,
 // Single-Pass Reverse-Mode VJP + KFAC Statistics
 // =============================================================================
 
-void NodusFormerWavefunction::run_vjp_impl(
-    core::ConstMatrixView R,
-    bool orbitals_mode,
-    std::vector<core::Tensor<double>>* orbitals_out,
-    const std::function<void(const std::vector<core::Tensor<double>>&,
-                             std::vector<core::Tensor<double>>&)>& make_orb_cot,
-    PsiVal* states_out,
-    core::MatrixView<double> dtheta_s_x_p,
-    double* dtheta_orb_acc,
-    KfacBlockAccumulator* kfac_acc,
-    core::Arena& arena) const {
+void NodusFormerWavefunction::run_vjp_impl(core::ConstMatrixView R,
+                                           bool orbitals_mode,
+                                           std::vector<core::Tensor<double>>* orbitals_out,
+                                           const std::function<void(const std::vector<core::Tensor<double>>&,
+                                                                    std::vector<core::Tensor<double>>&)>& make_orb_cot,
+                                           PsiVal* states_out,
+                                           core::MatrixView<double> dtheta_s_x_p,
+                                           double* dtheta_orb_acc,
+                                           KfacBlockAccumulator* kfac_acc,
+                                           core::Arena& arena) const {
   core::ArenaScope scope(arena);
   const std::size_t N = sys_.num_electrons();
   const std::size_t na = sys_.num_atoms();
@@ -3157,7 +3208,8 @@ void NodusFormerWavefunction::run_vjp_impl(
   double rbf16[kNumRbfPerSpin];
   for (std::size_t i = 0; i < N; ++i) {
     for (std::size_t j = 0; j < N; ++j) {
-      if (i == j) continue;
+      if (i == j)
+        continue;
       const double* ee = &raw.ee(i, j, 0);
       const double u_sq = ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2];
       eval_rbf_16(u_sq, cfg_.use_core_rbf(), rbf16);
@@ -3182,9 +3234,8 @@ void NodusFormerWavefunction::run_vjp_impl(
   core::MatrixView<double> v0 = core::make_arena_matrix<double>(arena, N, d_a, false);
   core::MatrixView<double> b0 = core::make_arena_matrix<double>(arena, N * N, cfg_.num_heads, false);
   double* p0_probs = arena.alloc<double>(cfg_.num_heads * N * N);
-  core::MatrixView<double> a0_attn_out = lay_.attn_l0.has_out_proj
-      ? core::make_arena_matrix<double>(arena, N, d_a, false)
-      : core::MatrixView<double>{};
+  core::MatrixView<double> a0_attn_out =
+      lay_.attn_l0.has_out_proj ? core::make_arena_matrix<double>(arena, N, d_a, false) : core::MatrixView<double>{};
   core::MatrixView<double> a0_prenorm = core::make_arena_matrix<double>(arena, N, d_a, false);
   core::MatrixView<double> a_cur = core::make_arena_matrix<double>(arena, N, d_a, false);
 
@@ -3213,7 +3264,8 @@ void NodusFormerWavefunction::run_vjp_impl(
       const double* bv = theta_.data() + mr.off_b;
       for (std::size_t i = 0; i < N; ++i) {
         double* r = zn.row_ptr(i);
-        for (std::size_t c = 0; c < mr.out_dim; ++c) r[c] = std::tanh(r[c] + bv[c]);
+        for (std::size_t c = 0; c < mr.out_dim; ++c)
+          r[c] = std::tanh(r[c] + bv[c]);
       }
       mlp_y[t][p] = zn;
       z = zn;
@@ -3221,7 +3273,8 @@ void NodusFormerWavefunction::run_vjp_impl(
 
     g_prenorm[t] = core::make_arena_matrix<double>(arena, N, d_g, false);
     if (t == 0) {
-      for (std::size_t i = 0; i < N * d_g; ++i) g_prenorm[t].data()[i] = g_cur.data()[i] + z.data()[i];
+      for (std::size_t i = 0; i < N * d_g; ++i)
+        g_prenorm[t].data()[i] = g_cur.data()[i] + z.data()[i];
     } else {
       const double* gs = theta_.data() + lay_.g0_scale[t - 1].off;
       for (std::size_t i = 0; i < N; ++i) {
@@ -3244,20 +3297,20 @@ void NodusFormerWavefunction::run_vjp_impl(
       core::linalg::scal(N * d_qk, inv_sqrt_qk, q0.data());
       core::linalg::gemm(g_cur, core::ConstMatrixView(theta_.data() + a0.k_w.off_w, d_g, d_qk), k0);
       core::linalg::gemm(g_cur, core::ConstMatrixView(theta_.data() + a0.v_w.off_w, d_g, d_a), v0);
-      core::linalg::gemm(pair_f, core::ConstMatrixView(theta_.data() + a0.pair_w.off_w, kPairFeatDim, cfg_.num_heads), b0);
+      core::linalg::gemm(pair_f, core::ConstMatrixView(theta_.data() + a0.pair_w.off_w, kPairFeatDim, cfg_.num_heads),
+                         b0);
       if (a0.has_out_proj) {
-        eval_biased_attention_primal(q0, k0, v0, b0, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim,
-                                     a0_attn_out, /*accum_out=*/false, p0_probs, arena);
+        eval_biased_attention_primal(q0, k0, v0, b0, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim, a0_attn_out,
+                                     /*accum_out=*/false, p0_probs, arena);
         core::linalg::gemm(a0_attn_out, core::ConstMatrixView(theta_.data() + a0.o_w.off_w, d_a, d_a), a0_prenorm);
       } else {
-        eval_biased_attention_primal(q0, k0, v0, b0, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim,
-                                     a0_prenorm, /*accum_out=*/false, p0_probs, arena);
+        eval_biased_attention_primal(q0, k0, v0, b0, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim, a0_prenorm,
+                                     /*accum_out=*/false, p0_probs, arena);
       }
       if (cfg_.use_l0_residual) {
         if (a0.has_res_proj) {
-          core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
-                             N, d_a, d_g, 1.0, g_cur.data(), d_g,
-                             theta_.data() + a0.res_w.off_w, d_a, 1.0, a0_prenorm.data(), d_a);
+          core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans, N, d_a, d_g, 1.0,
+                             g_cur.data(), d_g, theta_.data() + a0.res_w.off_w, d_a, 1.0, a0_prenorm.data(), d_a);
         } else {
           for (std::size_t idx = 0; idx < N * d_a; ++idx) {
             a0_prenorm.data()[idx] += g_cur.data()[idx];
@@ -3282,43 +3335,43 @@ void NodusFormerWavefunction::run_vjp_impl(
 
       core::linalg::gemm(g_cur, core::ConstMatrixView(theta_.data() + da.q_w.off_w, d_g, d_qk), dq_mat[d_idx]);
       if (!da.is_dense_v) {
-        core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
-                           N, d_qk, d_a, 1.0, da_in[d_idx].data(), d_a, theta_.data() + da.q_w_a.off_w, d_qk,
-                           1.0, dq_mat[d_idx].data(), d_qk);
+        core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans, N, d_qk, d_a, 1.0,
+                           da_in[d_idx].data(), d_a, theta_.data() + da.q_w_a.off_w, d_qk, 1.0, dq_mat[d_idx].data(),
+                           d_qk);
       }
       core::linalg::scal(N * d_qk, inv_sqrt_qk, dq_mat[d_idx].data());
       core::linalg::gemm(g_cur, core::ConstMatrixView(theta_.data() + da.k_w.off_w, d_g, d_qk), dk_mat[d_idx]);
       core::linalg::gemm(g_cur, core::ConstMatrixView(theta_.data() + da.v_w.off_w, d_g, d_a), dv_mat[d_idx]);
       if (da.is_dense_v) {
-        core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
-                           N, d_a, d_a, 1.0, da_in[d_idx].data(), d_a, theta_.data() + da.v_w_a.off_w, d_a,
-                           1.0, dv_mat[d_idx].data(), d_a);
+        core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans, N, d_a, d_a, 1.0,
+                           da_in[d_idx].data(), d_a, theta_.data() + da.v_w_a.off_w, d_a, 1.0, dv_mat[d_idx].data(),
+                           d_a);
       }
-      core::linalg::gemm(pair_f, core::ConstMatrixView(theta_.data() + da.pair_w.off_w, kPairFeatDim, cfg_.num_heads), db_mat[d_idx]);
+      core::linalg::gemm(pair_f, core::ConstMatrixView(theta_.data() + da.pair_w.off_w, kPairFeatDim, cfg_.num_heads),
+                         db_mat[d_idx]);
 
       da_after_attn[d_idx] = core::make_arena_matrix<double>(arena, N, d_a, false);
       std::memcpy(da_after_attn[d_idx].data(), da_in[d_idx].data(), N * d_a * sizeof(double));
       if (da.has_out_proj) {
         da_attn_out[d_idx] = core::make_arena_matrix<double>(arena, N, d_a, false);
-        eval_biased_attention_primal(dq_mat[d_idx], dk_mat[d_idx], dv_mat[d_idx], db_mat[d_idx],
-                                     cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim,
-                                     da_attn_out[d_idx], /*accum_out=*/false, dp_probs[d_idx], arena);
-        core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
-                           N, d_a, d_a, 1.0, da_attn_out[d_idx].data(), d_a,
-                           theta_.data() + da.o_w.off_w, d_a,
-                           1.0, da_after_attn[d_idx].data(), d_a);
+        eval_biased_attention_primal(dq_mat[d_idx], dk_mat[d_idx], dv_mat[d_idx], db_mat[d_idx], cfg_.num_heads,
+                                     cfg_.qk_dim, cfg_.heads_dim, da_attn_out[d_idx], /*accum_out=*/false,
+                                     dp_probs[d_idx], arena);
+        core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans, N, d_a, d_a, 1.0,
+                           da_attn_out[d_idx].data(), d_a, theta_.data() + da.o_w.off_w, d_a, 1.0,
+                           da_after_attn[d_idx].data(), d_a);
       } else {
-        eval_biased_attention_primal(dq_mat[d_idx], dk_mat[d_idx], dv_mat[d_idx], db_mat[d_idx],
-                                     cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim,
-                                     da_after_attn[d_idx], /*accum_out=*/true, dp_probs[d_idx], arena);
+        eval_biased_attention_primal(dq_mat[d_idx], dk_mat[d_idx], dv_mat[d_idx], db_mat[d_idx], cfg_.num_heads,
+                                     cfg_.qk_dim, cfg_.heads_dim, da_after_attn[d_idx], /*accum_out=*/true,
+                                     dp_probs[d_idx], arena);
       }
 
       const DenseMlpRef& dm = lay_.dense_mlp[d_idx];
       dm_tanh[d_idx] = core::make_arena_matrix<double>(arena, N, d_a, false);
       core::linalg::gemm(g_cur, core::ConstMatrixView(theta_.data() + dm.w_ga.off_w, d_g, d_a), dm_tanh[d_idx]);
-      core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
-                         N, d_a, d_a, 1.0, da_after_attn[d_idx].data(), d_a, theta_.data() + dm.w_aa.off_w, d_a,
-                         1.0, dm_tanh[d_idx].data(), d_a);
+      core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans, N, d_a, d_a, 1.0,
+                         da_after_attn[d_idx].data(), d_a, theta_.data() + dm.w_aa.off_w, d_a, 1.0,
+                         dm_tanh[d_idx].data(), d_a);
       const double* ba = theta_.data() + dm.off_b_a;
       da_prenorm[d_idx] = core::make_arena_matrix<double>(arena, N, d_a, false);
       for (std::size_t i = 0; i < N; ++i) {
@@ -3363,7 +3416,8 @@ void NodusFormerWavefunction::run_vjp_impl(
       for (std::size_t k = 0; k < k_tot; ++k) {
         for (std::size_t j = 0; j < N; ++j) {
           const std::size_t col = k * N + j;
-          if (b1) o1_lin[ch](i, col) += b1[col];
+          if (b1)
+            o1_lin[ch](i, col) += b1[col];
           a1e(k, s0 + i, j) = o1_lin[ch](i, col) * env1_ch[ch](i, col);
         }
       }
@@ -3390,9 +3444,8 @@ void NodusFormerWavefunction::run_vjp_impl(
   core::Tensor<double> full_orb({k_tot, N, N});
   std::memcpy(full_orb.data(), a1e.data(), k_tot * N * N * sizeof(double));
   for (std::size_t k = 0; k < k_tot; ++k) {
-    core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
-                       N, N, rank, 1.0, plr.data() + k * N * rank, rank,
-                       v_ptr + k * rank * N, N, 1.0, full_orb.data() + k * N * N, N);
+    core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans, N, N, rank, 1.0,
+                       plr.data() + k * N * rank, rank, v_ptr + k * rank * N, N, 1.0, full_orb.data() + k * N * N, N);
   }
 
   // Many-body neural Jastrow forward tape (only needed in log_psi mode)
@@ -3401,8 +3454,7 @@ void NodusFormerWavefunction::run_vjp_impl(
   if (!orbitals_mode && lay_.mbj.enabled) {
     const std::size_t d_h = cfg_.mb_jastrow_hidden_dim;
     mb_h = core::make_arena_matrix<double>(arena, N, d_h, false);
-    core::linalg::gemm(a_cur, core::ConstMatrixView(theta_.data() + lay_.mbj.w1.off_w, d_a, d_h),
-                       mb_h);
+    core::linalg::gemm(a_cur, core::ConstMatrixView(theta_.data() + lay_.mbj.w1.off_w, d_a, d_h), mb_h);
     const double* b1 = theta_.data() + lay_.mbj.off_b1;
     const double* w2 = theta_.data() + lay_.mbj.w2.off_w;
     for (std::size_t i = 0; i < N; ++i) {
@@ -3427,7 +3479,8 @@ void NodusFormerWavefunction::run_vjp_impl(
     nj_pctx = core::make_arena_matrix<double>(arena, N * N, pair_in, true);
     for (std::size_t i = 0; i < N; ++i) {
       for (std::size_t j = 0; j < N; ++j) {
-        if (i == j) continue;
+        if (i == j)
+          continue;
         const std::size_t p = i * N + j;
         std::memcpy(nj_pctx.row_ptr(p), pair_f.row_ptr(p), kPairFeatDim * sizeof(double));
         for (std::size_t c = 0; c < d_u; ++c) {
@@ -3441,13 +3494,15 @@ void NodusFormerWavefunction::run_vjp_impl(
     core::linalg::gemm(nj_pctx, core::ConstMatrixView(theta_.data() + lay_.nj.w1.off_w, pair_in, d_h), nj_h);
     const double* b1 = theta_.data() + lay_.nj.off_b1;
     for (std::size_t p = 0; p < N * N; ++p) {
-      for (std::size_t c = 0; c < d_h; ++c) nj_h(p, c) = std::tanh(nj_h(p, c) + b1[c]);
+      for (std::size_t c = 0; c < d_h; ++c)
+        nj_h(p, c) = std::tanh(nj_h(p, c) + b1[c]);
     }
     nj_z = core::make_arena_matrix<double>(arena, N * N, 1, false);
     core::linalg::gemm(nj_h, core::ConstMatrixView(theta_.data() + lay_.nj.w2.off_w, d_h, 1), nj_z);
     for (std::size_t i = 0; i < N; ++i) {
       for (std::size_t j = 0; j < N; ++j) {
-        if (i == j) continue;
+        if (i == j)
+          continue;
         const double* ee = &raw.ee(i, j, 0);
         const double u_sq = ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2];
         nj_val += 0.5 * (damping.value(cfg_.pair_jastrow_scale, u_sq)) * std::tanh(nj_z(i * N + j, 0));
@@ -3456,10 +3511,7 @@ void NodusFormerWavefunction::run_vjp_impl(
   }
 
   // Helper to run backward pass given `dA_k_n_n` [k_tot, N, N] (and optional post-det Jastrow)
-  auto run_backward = [&](const double* dA_k_n_n,
-                          bool include_jastrows,
-                          double* dp,
-                          KfacBlockAccumulator* kfac_s) {
+  auto run_backward = [&](const double* dA_k_n_n, bool include_jastrows, double* dp, KfacBlockAccumulator* kfac_s) {
     core::ArenaScope bscope(arena);
     core::MatrixView<double> dg_cur = core::make_arena_matrix<double>(arena, N, d_g, true);
     core::MatrixView<double> da_cur = core::make_arena_matrix<double>(arena, N, d_a, true);
@@ -3473,23 +3525,20 @@ void NodusFormerWavefunction::run_vjp_impl(
       if (lay_.mbj.enabled) {
         const std::size_t d_h = cfg_.mb_jastrow_hidden_dim;
         core::MatrixView<double> dz_mb = core::make_arena_matrix<double>(arena, N, 1, false);
-        for (std::size_t i = 0; i < N; ++i) dz_mb(i, 0) = 1.0;
+        for (std::size_t i = 0; i < N; ++i)
+          dz_mb(i, 0) = 1.0;
         core::MatrixView<double> dh_mb = core::make_arena_matrix<double>(arena, N, d_h, false);
-        core::vjp::linear_vjp(mb_h,
-                              core::ConstMatrixView(theta_.data() + lay_.mbj.w2.off_w, d_h, 1),
-                              dz_mb, dh_mb,
-                              core::MatrixView<double>(dp + lay_.mbj.w2.off_w, d_h, 1),
-                              nullptr, /*accum_p=*/true, /*accum_dx=*/false, kfac_s, lay_.mbj.w2.blk_idx);
+        core::vjp::linear_vjp(mb_h, core::ConstMatrixView(theta_.data() + lay_.mbj.w2.off_w, d_h, 1), dz_mb, dh_mb,
+                              core::MatrixView<double>(dp + lay_.mbj.w2.off_w, d_h, 1), nullptr, /*accum_p=*/true,
+                              /*accum_dx=*/false, kfac_s, lay_.mbj.w2.blk_idx);
         core::vjp::tanh_vjp_from_output(mb_h.data(), dh_mb.data(), dh_mb.data(), N * d_h, false);
-        core::vjp::linear_vjp(a_cur,
-                              core::ConstMatrixView(theta_.data() + lay_.mbj.w1.off_w, d_a, d_h),
-                              dh_mb, da_cur,
-                              core::MatrixView<double>(dp + lay_.mbj.w1.off_w, d_a, d_h),
-                              dp + lay_.mbj.off_b1, /*accum_p=*/true, /*accum_dx=*/true, kfac_s, lay_.mbj.w1.blk_idx);
+        core::vjp::linear_vjp(a_cur, core::ConstMatrixView(theta_.data() + lay_.mbj.w1.off_w, d_a, d_h), dh_mb, da_cur,
+                              core::MatrixView<double>(dp + lay_.mbj.w1.off_w, d_a, d_h), dp + lay_.mbj.off_b1,
+                              /*accum_p=*/true, /*accum_dx=*/true, kfac_s, lay_.mbj.w1.blk_idx);
       }
       if (lay_.has_en_jastrow) {
-        eval_en_jastrow_vjp(N, na, lay_.off_en_jastrow, lay_.blk_en_jastrow,
-                            theta_.data() + lay_.off_en_jastrow, raw.r_ae, dp, kfac_s, arena);
+        eval_en_jastrow_vjp(N, na, lay_.off_en_jastrow, lay_.blk_en_jastrow, theta_.data() + lay_.off_en_jastrow,
+                            raw.r_ae, dp, kfac_s, arena);
       }
       if (lay_.nj.enabled) {
         const std::size_t d_u = cfg_.pair_jastrow_ctx_dim;
@@ -3500,7 +3549,8 @@ void NodusFormerWavefunction::run_vjp_impl(
         core::MatrixView<double> dz = core::make_arena_matrix<double>(arena, N * N, 1, true);
         for (std::size_t i = 0; i < N; ++i) {
           for (std::size_t j = 0; j < N; ++j) {
-            if (i == j) continue;
+            if (i == j)
+              continue;
             const std::size_t p = i * N + j;
             const double* ee = &raw.ee(i, j, 0);
             const double u_sq = ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2];
@@ -3510,24 +3560,21 @@ void NodusFormerWavefunction::run_vjp_impl(
           }
         }
         core::MatrixView<double> dh = core::make_arena_matrix<double>(arena, N * N, d_h, false);
-        core::vjp::linear_vjp(nj_h,
-                              core::ConstMatrixView(theta_.data() + lay_.nj.w2.off_w, d_h, 1),
-                              dz, dh,
-                              core::MatrixView<double>(dp + lay_.nj.w2.off_w, d_h, 1),
-                              nullptr, /*accum_p=*/true, /*accum_dx=*/false, kfac_s, lay_.nj.w2.blk_idx);
+        core::vjp::linear_vjp(nj_h, core::ConstMatrixView(theta_.data() + lay_.nj.w2.off_w, d_h, 1), dz, dh,
+                              core::MatrixView<double>(dp + lay_.nj.w2.off_w, d_h, 1), nullptr, /*accum_p=*/true,
+                              /*accum_dx=*/false, kfac_s, lay_.nj.w2.blk_idx);
         core::vjp::tanh_vjp_from_output(nj_h.data(), dh.data(), dh.data(), N * N * d_h, false);
 
         core::MatrixView<double> dpctx = core::make_arena_matrix<double>(arena, N * N, pair_in, false);
-        core::vjp::linear_vjp(nj_pctx,
-                              core::ConstMatrixView(theta_.data() + lay_.nj.w1.off_w, pair_in, d_h),
-                              dh, dpctx,
-                              core::MatrixView<double>(dp + lay_.nj.w1.off_w, pair_in, d_h),
-                              dp + lay_.nj.off_b1, /*accum_p=*/true, /*accum_dx=*/false, kfac_s, lay_.nj.w1.blk_idx);
+        core::vjp::linear_vjp(nj_pctx, core::ConstMatrixView(theta_.data() + lay_.nj.w1.off_w, pair_in, d_h), dh, dpctx,
+                              core::MatrixView<double>(dp + lay_.nj.w1.off_w, pair_in, d_h), dp + lay_.nj.off_b1,
+                              /*accum_p=*/true, /*accum_dx=*/false, kfac_s, lay_.nj.w1.blk_idx);
 
         core::MatrixView<double> du = core::make_arena_matrix<double>(arena, N, d_u, true);
         for (std::size_t i = 0; i < N; ++i) {
           for (std::size_t j = 0; j < N; ++j) {
-            if (i == j) continue;
+            if (i == j)
+              continue;
             const std::size_t p = i * N + j;
             for (std::size_t c = 0; c < d_u; ++c) {
               const double ds = dpctx(p, kPairFeatDim + c);
@@ -3538,11 +3585,9 @@ void NodusFormerWavefunction::run_vjp_impl(
             }
           }
         }
-        core::vjp::linear_vjp(g_cur,
-                              core::ConstMatrixView(theta_.data() + lay_.nj.w_u.off_w, d_g, d_u),
-                              du, dg_cur,
-                              core::MatrixView<double>(dp + lay_.nj.w_u.off_w, d_g, d_u),
-                              nullptr, /*accum_p=*/true, /*accum_dx=*/true, kfac_s, lay_.nj.w_u.blk_idx);
+        core::vjp::linear_vjp(g_cur, core::ConstMatrixView(theta_.data() + lay_.nj.w_u.off_w, d_g, d_u), du, dg_cur,
+                              core::MatrixView<double>(dp + lay_.nj.w_u.off_w, d_g, d_u), nullptr, /*accum_p=*/true,
+                              /*accum_dx=*/true, kfac_s, lay_.nj.w_u.blk_idx);
       }
     }
 
@@ -3552,36 +3597,32 @@ void NodusFormerWavefunction::run_vjp_impl(
     const bool use_diag_kfac_v = (kfac_s != nullptr) && !lay_.lowrank_v_kronecker;
     const bool need_dv_local = use_diag_kfac_v || use_lr_head_norm_;
     double* dV_local = need_dv_local ? arena.alloc<double>(k_tot * rank * N) : nullptr;
-    if (dV_local) std::memset(dV_local, 0, k_tot * rank * N * sizeof(double));
+    if (dV_local)
+      std::memset(dV_local, 0, k_tot * rank * N * sizeof(double));
     for (std::size_t k = 0; k < k_tot; ++k) {
       const double* dAk = dA_k_n_n + k * N * N;
       const double* Pk = plr.data() + k * N * rank;
       const double* Vk = v_ptr + k * rank * N;
       // dP_k = dA_k @ V_k^T
-      core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kTrans,
-                         N, rank, N, 1.0, dAk, N, Vk, N, 0.0, dP_k_n_r + k * N * rank, rank);
+      core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kTrans, N, rank, N, 1.0, dAk, N,
+                         Vk, N, 0.0, dP_k_n_r + k * N * rank, rank);
       // dV_k += P_k^T @ dA_k
       if (dV_local) {
-        core::linalg::gemm(core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans,
-                           rank, N, N, 1.0, Pk, rank, dAk, N, 0.0, dV_local + k * rank * N, N);
+        core::linalg::gemm(core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans, rank, N, N, 1.0, Pk,
+                           rank, dAk, N, 0.0, dV_local + k * rank * N, N);
       } else {
-        core::linalg::gemm(core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans,
-                           rank, N, N, 1.0, Pk, rank, dAk, N, 1.0,
-                           dp + lay_.off_lowrank_v + k * rank * N, N);
+        core::linalg::gemm(core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans, rank, N, N, 1.0, Pk,
+                           rank, dAk, N, 1.0, dp + lay_.off_lowrank_v + k * rank * N, N);
         if (kfac_s && lay_.lowrank_v_kronecker) {
-          kfac_s->accumulate_dense(lay_.blk_lowrank_v_kron[k],
-                                   core::ConstMatrixView(Pk, N, rank), false,
+          kfac_s->accumulate_dense(lay_.blk_lowrank_v_kron[k], core::ConstMatrixView(Pk, N, rank), false,
                                    core::ConstMatrixView(dAk, N, N));
         }
       }
     }
     if (dV_local) {
-      double* s_v_k = (use_lr_head_norm_ && kfac_s && lay_.lowrank_v_kronecker)
-                          ? arena.alloc<double>(k_tot)
-                          : nullptr;
+      double* s_v_k = (use_lr_head_norm_ && kfac_s && lay_.lowrank_v_kronecker) ? arena.alloc<double>(k_tot) : nullptr;
       if (use_lr_head_norm_) {
-        apply_lv_det_rms_norm_vjp_inplace(k_tot, rank, N, theta_.data() + lay_.off_lowrank_v,
-                                          dV_local, s_v_k);
+        apply_lv_det_rms_norm_vjp_inplace(k_tot, rank, N, theta_.data() + lay_.off_lowrank_v, dV_local, s_v_k);
       }
       if (dp) {
         for (std::size_t idx = 0; idx < k_tot * rank * N; ++idx) {
@@ -3596,26 +3637,21 @@ void NodusFormerWavefunction::run_vjp_impl(
           const double* dAk = dA_k_n_n + k * N * N;
           const double* Pk = plr.data() + k * N * rank;
           const double sk = s_v_k ? s_v_k[k] : 1.0;
-          for (std::size_t idx = 0; idx < N * N; ++idx) dAk_sc.data()[idx] = dAk[idx] * sk;
-          kfac_s->accumulate_dense(lay_.blk_lowrank_v_kron[k],
-                                   core::ConstMatrixView(Pk, N, rank), false, dAk_sc);
+          for (std::size_t idx = 0; idx < N * N; ++idx)
+            dAk_sc.data()[idx] = dAk[idx] * sk;
+          kfac_s->accumulate_dense(lay_.blk_lowrank_v_kron[k], core::ConstMatrixView(Pk, N, rank), false, dAk_sc);
         }
       }
     }
 
     // Per-channel envelope + orbital_1e / orbital_lr VJP
     const double* env_theta = eval_theta_data();
-    auto run_env_vjp = [&](const EnvelopeSpec& espec,
-                           std::size_t ch,
-                           core::ConstTensorView ae_ch,
-                           core::ConstMatrixView rae_ch,
-                           core::ConstMatrixView x_pre,
-                           core::ConstMatrixView dY,
+    auto run_env_vjp = [&](const EnvelopeSpec& espec, std::size_t ch, core::ConstTensorView ae_ch,
+                           core::ConstMatrixView rae_ch, core::ConstMatrixView x_pre, core::ConstMatrixView dY,
                            core::MatrixView<double> dX) {
       if (!use_sigma_floor_ && !use_pi_norm_) {
-        eval_envelope_channel_vjp(espec, ch, env_theta, ae_ch, rae_ch,
-                                  x_pre, dY, core::ConstMatrixView{}, /*complex=*/false,
-                                  dX, core::MatrixView<double>{}, dp, nullptr, kfac_s, arena);
+        eval_envelope_channel_vjp(espec, ch, env_theta, ae_ch, rae_ch, x_pre, dY, core::ConstMatrixView{},
+                                  /*complex=*/false, dX, core::MatrixView<double>{}, dp, nullptr, kfac_s, arena);
         return;
       }
       core::ArenaScope escope(arena);
@@ -3625,23 +3661,22 @@ void NodusFormerWavefunction::run_vjp_impl(
       const std::size_t sz_pi = use_pi_norm_ ? (espec.natoms * pi_cols) : 0;
       double* prev_sig = (dp && use_sigma_floor_) ? arena.alloc<double>(sz_sig) : nullptr;
       double* prev_pi = (dp && use_pi_norm_) ? arena.alloc<double>(sz_pi) : nullptr;
-      if (prev_sig) std::memcpy(prev_sig, dp + cm.off_sigma, sz_sig * sizeof(double));
-      if (prev_pi) std::memcpy(prev_pi, dp + cm.off_pi, sz_pi * sizeof(double));
+      if (prev_sig)
+        std::memcpy(prev_sig, dp + cm.off_sigma, sz_sig * sizeof(double));
+      if (prev_pi)
+        std::memcpy(prev_pi, dp + cm.off_pi, sz_pi * sizeof(double));
       EnvParamTransformKfacProxy proxy(
-          kfac_s, use_sigma_floor_, cm.blk_sigma,
-          use_sigma_floor_ ? (theta_.data() + cm.off_sigma) : nullptr, cfg_.envelope_sigma_min,
-          use_pi_norm_, cm.blk_pi, use_pi_norm_ ? (theta_.data() + cm.off_pi) : nullptr,
+          kfac_s, use_sigma_floor_, cm.blk_sigma, use_sigma_floor_ ? (theta_.data() + cm.off_sigma) : nullptr,
+          cfg_.envelope_sigma_min, use_pi_norm_, cm.blk_pi, use_pi_norm_ ? (theta_.data() + cm.off_pi) : nullptr,
           espec.natoms, pi_cols, arena);
-      eval_envelope_channel_vjp(espec, ch, env_theta, ae_ch, rae_ch,
-                                x_pre, dY, core::ConstMatrixView{}, /*complex=*/false,
-                                dX, core::MatrixView<double>{}, dp, nullptr,
+      eval_envelope_channel_vjp(espec, ch, env_theta, ae_ch, rae_ch, x_pre, dY, core::ConstMatrixView{},
+                                /*complex=*/false, dX, core::MatrixView<double>{}, dp, nullptr,
                                 kfac_s ? static_cast<KfacBlockAccumulator*>(&proxy) : nullptr, arena);
       if (prev_sig) {
         const double* raw_sig = theta_.data() + cm.off_sigma;
         for (std::size_t idx = 0; idx < sz_sig; ++idx) {
           const double delta = dp[cm.off_sigma + idx] - prev_sig[idx];
-          dp[cm.off_sigma + idx] =
-              prev_sig[idx] + delta * eval_sigma_eff_deriv(raw_sig[idx], cfg_.envelope_sigma_min);
+          dp[cm.off_sigma + idx] = prev_sig[idx] + delta * eval_sigma_eff_deriv(raw_sig[idx], cfg_.envelope_sigma_min);
         }
       }
       if (prev_pi) {
@@ -3650,8 +3685,7 @@ void NodusFormerWavefunction::run_vjp_impl(
         for (std::size_t idx = 0; idx < sz_pi; ++idx) {
           delta_eff[idx] = dp[cm.off_pi + idx] - prev_pi[idx];
         }
-        apply_pi_rms_norm_vjp_cols(espec.natoms, pi_cols, theta_.data() + cm.off_pi,
-                                   delta_eff, delta_raw);
+        apply_pi_rms_norm_vjp_cols(espec.natoms, pi_cols, theta_.data() + cm.off_pi, delta_eff, delta_raw);
         for (std::size_t idx = 0; idx < sz_pi; ++idx) {
           dp[cm.off_pi + idx] = prev_pi[idx] + delta_raw[idx];
         }
@@ -3676,12 +3710,10 @@ void NodusFormerWavefunction::run_vjp_impl(
       core::MatrixView<double> dX1 = core::make_arena_matrix<double>(arena, ns, m1, false);
       run_env_vjp(lay_.env_1e_spec, ch, ae_ch, rae_ch, o1_lin[ch], dY1, dX1);
       const LinearRef& o1 = lay_.orbital_1e[ch];
-      core::vjp::linear_vjp(core::ConstMatrixView(g_cur.row_ptr(s0), ns, d_g),
-                            core::ConstMatrixView(theta_.data() + o1.off_w, d_g, m1),
-                            dX1, core::MatrixView<double>(dg_cur.row_ptr(s0), ns, d_g),
-                            core::MatrixView<double>(dp + o1.off_w, d_g, m1),
-                            o1.has_bias ? (dp + o1.off_b) : nullptr,
-                            true, /*accum_dx=*/true, kfac_s, o1.blk_idx);
+      core::vjp::linear_vjp(
+          core::ConstMatrixView(g_cur.row_ptr(s0), ns, d_g), core::ConstMatrixView(theta_.data() + o1.off_w, d_g, m1),
+          dX1, core::MatrixView<double>(dg_cur.row_ptr(s0), ns, d_g), core::MatrixView<double>(dp + o1.off_w, d_g, m1),
+          o1.has_bias ? (dp + o1.off_b) : nullptr, true, /*accum_dx=*/true, kfac_s, o1.blk_idx);
 
       // lr channel
       core::MatrixView<double> dYr = core::make_arena_matrix<double>(arena, ns, mr, false);
@@ -3697,13 +3729,12 @@ void NodusFormerWavefunction::run_vjp_impl(
         core::ArenaScope olr_vjp_scope(arena);
         core::MatrixView<double> dW_eff = core::make_arena_matrix<double>(arena, d_a, mr, false);
         core::vjp::linear_vjp(core::ConstMatrixView(a_cur.row_ptr(s0), ns, d_a),
-                              core::ConstMatrixView(env_theta + olr.off_w, d_a, mr),
-                              dXr, core::MatrixView<double>(da_cur.row_ptr(s0), ns, d_a),
-                              dW_eff, nullptr, /*accumulate_params=*/false, /*accum_dx=*/true,
-                              nullptr, olr.blk_idx);
+                              core::ConstMatrixView(env_theta + olr.off_w, d_a, mr), dXr,
+                              core::MatrixView<double>(da_cur.row_ptr(s0), ns, d_a), dW_eff, nullptr,
+                              /*accumulate_params=*/false, /*accum_dx=*/true, nullptr, olr.blk_idx);
         double* s_olr_k = kfac_s ? arena.alloc<double>(k_tot) : nullptr;
-        apply_olr_det_rms_norm_vjp_accum(d_a, k_tot, rank, theta_.data() + olr.off_w,
-                                         dW_eff.data(), dp ? (dp + olr.off_w) : nullptr, s_olr_k);
+        apply_olr_det_rms_norm_vjp_accum(d_a, k_tot, rank, theta_.data() + olr.off_w, dW_eff.data(),
+                                         dp ? (dp + olr.off_w) : nullptr, s_olr_k);
         if (kfac_s) {
           core::MatrixView<double> dXr_sc = core::make_arena_matrix<double>(arena, ns, mr, false);
           for (std::size_t i = 0; i < ns; ++i) {
@@ -3711,18 +3742,18 @@ void NodusFormerWavefunction::run_vjp_impl(
             double* dst = dXr_sc.row_ptr(i);
             for (std::size_t k = 0; k < k_tot; ++k) {
               const double sk = s_olr_k[k];
-              for (std::size_t r = 0; r < rank; ++r) dst[k * rank + r] = src[k * rank + r] * sk;
+              for (std::size_t r = 0; r < rank; ++r)
+                dst[k * rank + r] = src[k * rank + r] * sk;
             }
           }
-          kfac_s->accumulate_dense(olr.blk_idx, core::ConstMatrixView(a_cur.row_ptr(s0), ns, d_a),
-                                   false, dXr_sc);
+          kfac_s->accumulate_dense(olr.blk_idx, core::ConstMatrixView(a_cur.row_ptr(s0), ns, d_a), false, dXr_sc);
         }
       } else {
         core::vjp::linear_vjp(core::ConstMatrixView(a_cur.row_ptr(s0), ns, d_a),
-                              core::ConstMatrixView(theta_.data() + olr.off_w, d_a, mr),
-                              dXr, core::MatrixView<double>(da_cur.row_ptr(s0), ns, d_a),
-                              core::MatrixView<double>(dp + olr.off_w, d_a, mr),
-                              nullptr, true, /*accum_dx=*/true, kfac_s, olr.blk_idx);
+                              core::ConstMatrixView(theta_.data() + olr.off_w, d_a, mr), dXr,
+                              core::MatrixView<double>(da_cur.row_ptr(s0), ns, d_a),
+                              core::MatrixView<double>(dp + olr.off_w, d_a, mr), nullptr, true, /*accum_dx=*/true,
+                              kfac_s, olr.blk_idx);
       }
     }
 
@@ -3741,81 +3772,72 @@ void NodusFormerWavefunction::run_vjp_impl(
         const std::size_t d = --rev_d;
         // dense_norm_a backward
         if (cfg_.use_layer_norm) {
-          apply_rmsnorm_vjp(da_prenorm[d], theta_.data() + lay_.dense_norm_a[d].off,
-                            da_cur, d_tmp_a, dp + lay_.dense_norm_a[d].off,
-                            false, kfac_s, lay_.dense_norm_a[d].blk_idx, arena);
+          apply_rmsnorm_vjp(da_prenorm[d], theta_.data() + lay_.dense_norm_a[d].off, da_cur, d_tmp_a,
+                            dp + lay_.dense_norm_a[d].off, false, kfac_s, lay_.dense_norm_a[d].blk_idx, arena);
           std::memcpy(da_cur.data(), d_tmp_a.data(), N * d_a * sizeof(double));
         }
         // Fused dense MLP backward: a = a_after_attn + tanh(g @ w_ga + b_a + a_after_attn @ w_aa)
         core::vjp::tanh_vjp_from_output(dm_tanh[d].data(), da_cur.data(), d_tmp_a.data(), N * d_a, false);
         const DenseMlpRef& dm = lay_.dense_mlp[d];
-        core::vjp::linear_vjp(g_post[ti], core::ConstMatrixView(theta_.data() + dm.w_ga.off_w, d_g, d_a),
-                              d_tmp_a, dg_cur,
-                              core::MatrixView<double>(dp + dm.w_ga.off_w, d_g, d_a),
-                              dp + dm.off_b_a, true, /*accum_dx=*/true, kfac_s, dm.w_ga.blk_idx);
-        core::vjp::linear_vjp(da_after_attn[d], core::ConstMatrixView(theta_.data() + dm.w_aa.off_w, d_a, d_a),
-                              d_tmp_a, da_cur,
-                              core::MatrixView<double>(dp + dm.w_aa.off_w, d_a, d_a),
-                              nullptr, true, /*accum_dx=*/true, kfac_s, dm.w_aa.blk_idx);
+        core::vjp::linear_vjp(g_post[ti], core::ConstMatrixView(theta_.data() + dm.w_ga.off_w, d_g, d_a), d_tmp_a,
+                              dg_cur, core::MatrixView<double>(dp + dm.w_ga.off_w, d_g, d_a), dp + dm.off_b_a, true,
+                              /*accum_dx=*/true, kfac_s, dm.w_ga.blk_idx);
+        core::vjp::linear_vjp(da_after_attn[d], core::ConstMatrixView(theta_.data() + dm.w_aa.off_w, d_a, d_a), d_tmp_a,
+                              da_cur, core::MatrixView<double>(dp + dm.w_aa.off_w, d_a, d_a), nullptr, true,
+                              /*accum_dx=*/true, kfac_s, dm.w_aa.blk_idx);
 
         // Dense attention backward
         const DenseAttnRef& da = lay_.dense_attn[d];
         core::ConstMatrixView d_attn_out = da_cur;
         if (da.has_out_proj) {
-          core::vjp::linear_vjp(da_attn_out[d],
-                                core::ConstMatrixView(theta_.data() + da.o_w.off_w, d_a, d_a),
-                                da_cur, d_tmp_a,
-                                core::MatrixView<double>(dp + da.o_w.off_w, d_a, d_a),
-                                nullptr, true, /*accum_dx=*/false, kfac_s, da.o_w.blk_idx);
+          core::vjp::linear_vjp(da_attn_out[d], core::ConstMatrixView(theta_.data() + da.o_w.off_w, d_a, d_a), da_cur,
+                                d_tmp_a, core::MatrixView<double>(dp + da.o_w.off_w, d_a, d_a), nullptr, true,
+                                /*accum_dx=*/false, kfac_s, da.o_w.blk_idx);
           d_attn_out = d_tmp_a;
         }
         std::memset(dQ.data(), 0, N * d_qk * sizeof(double));
         std::memset(dK.data(), 0, N * d_qk * sizeof(double));
         std::memset(dV.data(), 0, N * d_a * sizeof(double));
         std::memset(dB.data(), 0, N * N * cfg_.num_heads * sizeof(double));
-        eval_biased_attention_vjp(dq_mat[d], dk_mat[d], dv_mat[d], dp_probs[d], d_attn_out,
-                                  cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim,
-                                  dQ, dK, dV, dB, arena);
+        eval_biased_attention_vjp(dq_mat[d], dk_mat[d], dv_mat[d], dp_probs[d], d_attn_out, cfg_.num_heads, cfg_.qk_dim,
+                                  cfg_.heads_dim, dQ, dK, dV, dB, arena);
         core::linalg::scal(N * d_qk, inv_sqrt_qk, dQ.data());
-        core::vjp::linear_vjp(g_post[ti], core::ConstMatrixView(theta_.data() + da.q_w.off_w, d_g, d_qk),
-                              dQ, dg_cur, core::MatrixView<double>(dp + da.q_w.off_w, d_g, d_qk),
-                              nullptr, true, true, kfac_s, da.q_w.blk_idx);
+        core::vjp::linear_vjp(g_post[ti], core::ConstMatrixView(theta_.data() + da.q_w.off_w, d_g, d_qk), dQ, dg_cur,
+                              core::MatrixView<double>(dp + da.q_w.off_w, d_g, d_qk), nullptr, true, true, kfac_s,
+                              da.q_w.blk_idx);
         if (!da.is_dense_v) {
-          core::vjp::linear_vjp(da_in[d], core::ConstMatrixView(theta_.data() + da.q_w_a.off_w, d_a, d_qk),
-                                dQ, da_cur, core::MatrixView<double>(dp + da.q_w_a.off_w, d_a, d_qk),
-                                nullptr, true, true, kfac_s, da.q_w_a.blk_idx);
+          core::vjp::linear_vjp(da_in[d], core::ConstMatrixView(theta_.data() + da.q_w_a.off_w, d_a, d_qk), dQ, da_cur,
+                                core::MatrixView<double>(dp + da.q_w_a.off_w, d_a, d_qk), nullptr, true, true, kfac_s,
+                                da.q_w_a.blk_idx);
         }
-        core::vjp::linear_vjp(g_post[ti], core::ConstMatrixView(theta_.data() + da.k_w.off_w, d_g, d_qk),
-                              dK, dg_cur, core::MatrixView<double>(dp + da.k_w.off_w, d_g, d_qk),
-                              nullptr, true, true, kfac_s, da.k_w.blk_idx);
-        core::vjp::linear_vjp(g_post[ti], core::ConstMatrixView(theta_.data() + da.v_w.off_w, d_g, d_a),
-                              dV, dg_cur, core::MatrixView<double>(dp + da.v_w.off_w, d_g, d_a),
-                              nullptr, true, true, kfac_s, da.v_w.blk_idx);
+        core::vjp::linear_vjp(g_post[ti], core::ConstMatrixView(theta_.data() + da.k_w.off_w, d_g, d_qk), dK, dg_cur,
+                              core::MatrixView<double>(dp + da.k_w.off_w, d_g, d_qk), nullptr, true, true, kfac_s,
+                              da.k_w.blk_idx);
+        core::vjp::linear_vjp(g_post[ti], core::ConstMatrixView(theta_.data() + da.v_w.off_w, d_g, d_a), dV, dg_cur,
+                              core::MatrixView<double>(dp + da.v_w.off_w, d_g, d_a), nullptr, true, true, kfac_s,
+                              da.v_w.blk_idx);
         if (da.is_dense_v) {
-          core::vjp::linear_vjp(da_in[d], core::ConstMatrixView(theta_.data() + da.v_w_a.off_w, d_a, d_a),
-                                dV, da_cur, core::MatrixView<double>(dp + da.v_w_a.off_w, d_a, d_a),
-                                nullptr, true, true, kfac_s, da.v_w_a.blk_idx);
+          core::vjp::linear_vjp(da_in[d], core::ConstMatrixView(theta_.data() + da.v_w_a.off_w, d_a, d_a), dV, da_cur,
+                                core::MatrixView<double>(dp + da.v_w_a.off_w, d_a, d_a), nullptr, true, true, kfac_s,
+                                da.v_w_a.blk_idx);
         }
-        core::vjp::linear_vjp(pair_f, core::ConstMatrixView(theta_.data() + da.pair_w.off_w, kPairFeatDim, cfg_.num_heads),
-                              dB, core::MatrixView<double>{},
-                              core::MatrixView<double>(dp + da.pair_w.off_w, kPairFeatDim, cfg_.num_heads),
-                              nullptr, true, false, kfac_s, da.pair_w.blk_idx);
+        core::vjp::linear_vjp(
+            pair_f, core::ConstMatrixView(theta_.data() + da.pair_w.off_w, kPairFeatDim, cfg_.num_heads), dB,
+            core::MatrixView<double>{}, core::MatrixView<double>(dp + da.pair_w.off_w, kPairFeatDim, cfg_.num_heads),
+            nullptr, true, false, kfac_s, da.pair_w.blk_idx);
       } else if (ti == 0) {
         // norm_a0 + L0 attention backward
         if (cfg_.use_layer_norm) {
-          apply_rmsnorm_vjp(a0_prenorm, theta_.data() + lay_.norm_a0.off,
-                            da_cur, d_tmp_a, dp + lay_.norm_a0.off,
-                            false, kfac_s, lay_.norm_a0.blk_idx, arena);
+          apply_rmsnorm_vjp(a0_prenorm, theta_.data() + lay_.norm_a0.off, da_cur, d_tmp_a, dp + lay_.norm_a0.off, false,
+                            kfac_s, lay_.norm_a0.blk_idx, arena);
           std::memcpy(da_cur.data(), d_tmp_a.data(), N * d_a * sizeof(double));
         }
         const AttnL0Ref& a0 = lay_.attn_l0;
         if (cfg_.use_l0_residual) {
           if (a0.has_res_proj) {
-            core::vjp::linear_vjp(g_post[0],
-                                  core::ConstMatrixView(theta_.data() + a0.res_w.off_w, d_g, d_a),
-                                  da_cur, dg_cur,
-                                  core::MatrixView<double>(dp + a0.res_w.off_w, d_g, d_a),
-                                  nullptr, true, /*accum_dx=*/true, kfac_s, a0.res_w.blk_idx);
+            core::vjp::linear_vjp(g_post[0], core::ConstMatrixView(theta_.data() + a0.res_w.off_w, d_g, d_a), da_cur,
+                                  dg_cur, core::MatrixView<double>(dp + a0.res_w.off_w, d_g, d_a), nullptr, true,
+                                  /*accum_dx=*/true, kfac_s, a0.res_w.blk_idx);
           } else {
             for (std::size_t idx = 0; idx < N * d_a; ++idx) {
               dg_cur.data()[idx] += da_cur.data()[idx];
@@ -3824,40 +3846,36 @@ void NodusFormerWavefunction::run_vjp_impl(
         }
         core::ConstMatrixView d_a0_out = da_cur;
         if (a0.has_out_proj) {
-          core::vjp::linear_vjp(a0_attn_out,
-                                core::ConstMatrixView(theta_.data() + a0.o_w.off_w, d_a, d_a),
-                                da_cur, d_tmp_a,
-                                core::MatrixView<double>(dp + a0.o_w.off_w, d_a, d_a),
-                                nullptr, true, /*accum_dx=*/false, kfac_s, a0.o_w.blk_idx);
+          core::vjp::linear_vjp(a0_attn_out, core::ConstMatrixView(theta_.data() + a0.o_w.off_w, d_a, d_a), da_cur,
+                                d_tmp_a, core::MatrixView<double>(dp + a0.o_w.off_w, d_a, d_a), nullptr, true,
+                                /*accum_dx=*/false, kfac_s, a0.o_w.blk_idx);
           d_a0_out = d_tmp_a;
         }
         std::memset(dQ.data(), 0, N * d_qk * sizeof(double));
         std::memset(dK.data(), 0, N * d_qk * sizeof(double));
         std::memset(dV.data(), 0, N * d_a * sizeof(double));
         std::memset(dB.data(), 0, N * N * cfg_.num_heads * sizeof(double));
-        eval_biased_attention_vjp(q0, k0, v0, p0_probs, d_a0_out,
-                                  cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim,
-                                  dQ, dK, dV, dB, arena);
+        eval_biased_attention_vjp(q0, k0, v0, p0_probs, d_a0_out, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim, dQ, dK,
+                                  dV, dB, arena);
         core::linalg::scal(N * d_qk, inv_sqrt_qk, dQ.data());
-        core::vjp::linear_vjp(g_post[0], core::ConstMatrixView(theta_.data() + a0.q_w.off_w, d_g, d_qk),
-                              dQ, dg_cur, core::MatrixView<double>(dp + a0.q_w.off_w, d_g, d_qk),
-                              nullptr, true, true, kfac_s, a0.q_w.blk_idx);
-        core::vjp::linear_vjp(g_post[0], core::ConstMatrixView(theta_.data() + a0.k_w.off_w, d_g, d_qk),
-                              dK, dg_cur, core::MatrixView<double>(dp + a0.k_w.off_w, d_g, d_qk),
-                              nullptr, true, true, kfac_s, a0.k_w.blk_idx);
-        core::vjp::linear_vjp(g_post[0], core::ConstMatrixView(theta_.data() + a0.v_w.off_w, d_g, d_a),
-                              dV, dg_cur, core::MatrixView<double>(dp + a0.v_w.off_w, d_g, d_a),
-                              nullptr, true, true, kfac_s, a0.v_w.blk_idx);
-        core::vjp::linear_vjp(pair_f, core::ConstMatrixView(theta_.data() + a0.pair_w.off_w, kPairFeatDim, cfg_.num_heads),
-                              dB, core::MatrixView<double>{},
-                              core::MatrixView<double>(dp + a0.pair_w.off_w, kPairFeatDim, cfg_.num_heads),
-                              nullptr, true, false, kfac_s, a0.pair_w.blk_idx);
+        core::vjp::linear_vjp(g_post[0], core::ConstMatrixView(theta_.data() + a0.q_w.off_w, d_g, d_qk), dQ, dg_cur,
+                              core::MatrixView<double>(dp + a0.q_w.off_w, d_g, d_qk), nullptr, true, true, kfac_s,
+                              a0.q_w.blk_idx);
+        core::vjp::linear_vjp(g_post[0], core::ConstMatrixView(theta_.data() + a0.k_w.off_w, d_g, d_qk), dK, dg_cur,
+                              core::MatrixView<double>(dp + a0.k_w.off_w, d_g, d_qk), nullptr, true, true, kfac_s,
+                              a0.k_w.blk_idx);
+        core::vjp::linear_vjp(g_post[0], core::ConstMatrixView(theta_.data() + a0.v_w.off_w, d_g, d_a), dV, dg_cur,
+                              core::MatrixView<double>(dp + a0.v_w.off_w, d_g, d_a), nullptr, true, true, kfac_s,
+                              a0.v_w.blk_idx);
+        core::vjp::linear_vjp(
+            pair_f, core::ConstMatrixView(theta_.data() + a0.pair_w.off_w, kPairFeatDim, cfg_.num_heads), dB,
+            core::MatrixView<double>{}, core::MatrixView<double>(dp + a0.pair_w.off_w, kPairFeatDim, cfg_.num_heads),
+            nullptr, true, false, kfac_s, a0.pair_w.blk_idx);
       }
 
       // norm_g[ti] backward
       if (cfg_.use_layer_norm) {
-        apply_rmsnorm_vjp(g_prenorm[ti], theta_.data() + lay_.norm_g[ti].off,
-                          dg_cur, d_tmp_g, dp + lay_.norm_g[ti].off,
+        apply_rmsnorm_vjp(g_prenorm[ti], theta_.data() + lay_.norm_g[ti].off, dg_cur, d_tmp_g, dp + lay_.norm_g[ti].off,
                           false, kfac_s, lay_.norm_g[ti].blk_idx, arena);
         std::memcpy(dg_cur.data(), d_tmp_g.data(), N * d_g * sizeof(double));
       }
@@ -3867,17 +3885,20 @@ void NodusFormerWavefunction::run_vjp_impl(
         const ScaleRef& gsr = lay_.g0_scale[ti - 1];
         const double* gs = theta_.data() + gsr.off;
         double* dgs_local = kfac_s ? arena.alloc<double>(d_g) : nullptr;
-        if (dgs_local) std::memset(dgs_local, 0, d_g * sizeof(double));
+        if (dgs_local)
+          std::memset(dgs_local, 0, d_g * sizeof(double));
         for (std::size_t i = 0; i < N; ++i) {
           for (std::size_t c = 0; c < d_g; ++c) {
             const double dg_ic = dg_cur(i, c);
             const double ds = dg_ic * g0(i, c);
             dp[gsr.off + c] += ds;
-            if (dgs_local) dgs_local[c] += ds;
+            if (dgs_local)
+              dgs_local[c] += ds;
             dg0_acc(i, c) += dg_ic * gs[c];
           }
         }
-        if (kfac_s) kfac_s->accumulate_diagonal(gsr.blk_idx, dgs_local, nullptr, d_g);
+        if (kfac_s)
+          kfac_s->accumulate_diagonal(gsr.blk_idx, dgs_local, nullptr, d_g);
       }
 
       // 1e MLP[ti] backward (residual: dg_cur passes through + dz_mlp)
@@ -3886,30 +3907,28 @@ void NodusFormerWavefunction::run_vjp_impl(
       for (std::size_t pi = lay_.mlp[ti].size(); pi-- > 0;) {
         const LinearRef& mr = lay_.mlp[ti][pi];
         core::vjp::tanh_vjp_from_output(mlp_y[ti][pi].data(), dz.data(), dz.data(), N * mr.out_dim, false);
-        core::MatrixView<double> dz_prev = (pi == 0)
-            ? dg_cur
-            : core::make_arena_matrix<double>(arena, N, mr.in_dim, false);
-        core::vjp::linear_vjp(mlp_x[ti][pi],
-                              core::ConstMatrixView(theta_.data() + mr.off_w, mr.in_dim, mr.out_dim),
-                              dz, dz_prev,
-                              core::MatrixView<double>(dp + mr.off_w, mr.in_dim, mr.out_dim),
-                              dp + mr.off_b, true, /*accum_dx=*/(pi == 0), kfac_s, mr.blk_idx);
+        core::MatrixView<double> dz_prev =
+            (pi == 0) ? dg_cur : core::make_arena_matrix<double>(arena, N, mr.in_dim, false);
+        core::vjp::linear_vjp(mlp_x[ti][pi], core::ConstMatrixView(theta_.data() + mr.off_w, mr.in_dim, mr.out_dim), dz,
+                              dz_prev, core::MatrixView<double>(dp + mr.off_w, mr.in_dim, mr.out_dim), dp + mr.off_b,
+                              true, /*accum_dx=*/(pi == 0), kfac_s, mr.blk_idx);
         dz = dz_prev;
       }
     }
 
     // Add accumulated g0 gradient & backprop through embed
-    for (std::size_t i = 0; i < N * d_g; ++i) dg_cur.data()[i] += dg0_acc.data()[i];
-    core::vjp::linear_vjp(feat, core::ConstMatrixView(theta_.data() + lay_.embed.off_w, d_in, d_g),
-                          dg_cur, core::MatrixView<double>{},
-                          core::MatrixView<double>(dp + lay_.embed.off_w, d_in, d_g),
+    for (std::size_t i = 0; i < N * d_g; ++i)
+      dg_cur.data()[i] += dg0_acc.data()[i];
+    core::vjp::linear_vjp(feat, core::ConstMatrixView(theta_.data() + lay_.embed.off_w, d_in, d_g), dg_cur,
+                          core::MatrixView<double>{}, core::MatrixView<double>(dp + lay_.embed.off_w, d_in, d_g),
                           nullptr, true, false, kfac_s, lay_.embed.blk_idx);
   };
 
   if (orbitals_mode) {
     orbitals_out->clear();
     orbitals_out->push_back(std::move(full_orb));
-    if (!make_orb_cot || dtheta_orb_acc == nullptr) return;
+    if (!make_orb_cot || dtheta_orb_acc == nullptr)
+      return;
     std::vector<core::Tensor<double>> cot;
     cot.emplace_back(std::vector<std::size_t>{k_tot, N, N});
     make_orb_cot(*orbitals_out, cot);
@@ -3948,56 +3967,64 @@ void NodusFormerWavefunction::run_vjp_impl(
     if (lay_.has_det_weights) {
       const double* dw = theta_.data() + lay_.off_det_log_weights + k0;
       double mean_w = 0.0;
-      for (std::size_t k = 0; k < K; ++k) mean_w += dw[k];
+      for (std::size_t k = 0; k < K; ++k)
+        mean_w += dw[k];
       mean_w /= static_cast<double>(K);
-      for (std::size_t k = 0; k < K; ++k) eff_ld[k] = logdets_k[k0 + k] + (dw[k] - mean_w);
+      for (std::size_t k = 0; k < K; ++k)
+        eff_ld[k] = logdets_k[k0 + k] + (dw[k] - mean_w);
     } else {
-      for (std::size_t k = 0; k < K; ++k) eff_ld[k] = logdets_k[k0 + k];
+      for (std::size_t k = 0; k < K; ++k)
+        eff_ld[k] = logdets_k[k0 + k];
     }
     double max_ld = -std::numeric_limits<double>::infinity();
     for (std::size_t k = 0; k < K; ++k) {
-      if (signs_k[k0 + k] == 0.0) continue;
-      if (eff_ld[k] > max_ld) max_ld = eff_ld[k];
+      if (signs_k[k0 + k] == 0.0)
+        continue;
+      if (eff_ld[k] > max_ld)
+        max_ld = eff_ld[k];
     }
     double sum = 0.0;
     if (std::isfinite(max_ld)) {
       for (std::size_t k = 0; k < K; ++k) {
-        if (signs_k[k0 + k] == 0.0) continue;
+        if (signs_k[k0 + k] == 0.0)
+          continue;
         sum += signs_k[k0 + k] * std::exp(eff_ld[k] - max_ld);
       }
     }
-    if (!std::isfinite(sum)) sum = 0.0;
+    if (!std::isfinite(sum))
+      sum = 0.0;
     double sign = (sum > 0.0) ? 1.0 : ((sum < 0.0) ? -1.0 : 0.0);
-    double log_out = (sum == 0.0) ? -std::numeric_limits<double>::infinity()
-                                  : (std::log(std::abs(sum)) + max_ld);
+    double log_out = (sum == 0.0) ? -std::numeric_limits<double>::infinity() : (std::log(std::abs(sum)) + max_ld);
     log_out += j_total;
-    if (s < cfg_.state_scale.size()) log_out += cfg_.state_scale[s];
+    if (s < cfg_.state_scale.size())
+      log_out += cfg_.state_scale[s];
     states_out[s] = PsiVal{sign, log_out, false};
 
     double* dp_s = dtheta_s_x_p.row_ptr(s);
     std::memset(dp_s, 0, P * sizeof(double));
     std::memset(dA_buf, 0, k_tot * N * N * sizeof(double));
-    if (dw_local) std::memset(dw_local, 0, k_tot * sizeof(double));
+    if (dw_local)
+      std::memset(dw_local, 0, k_tot * sizeof(double));
 
     if (sum != 0.0 && std::isfinite(max_ld)) {
       const double inv_sum = 1.0 / sum;
       const double inv_k = 1.0 / static_cast<double>(K);
       for (std::size_t k = 0; k < K; ++k) {
         const bool is_singular = (signs_k[k0 + k] == 0.0);
-        const double wk = is_singular
-                              ? 0.0
-                              : (signs_k[k0 + k] * std::exp(eff_ld[k] - max_ld) * inv_sum);
+        const double wk = is_singular ? 0.0 : (signs_k[k0 + k] * std::exp(eff_ld[k] - max_ld) * inv_sum);
         if (dw_local) {
           const double dwk = wk - inv_k;
           dw_local[k0 + k] = dwk;
           dp_s[lay_.off_det_log_weights + k0 + k] += dwk;
         }
-        if (is_singular) continue;
+        if (is_singular)
+          continue;
         const double* inv_mat = ainv_k + (k0 + k) * N * N;
         double* dA_k = dA_buf + (k0 + k) * N * N;
         // d(log|det A|) / dA = A^{-T}
         for (std::size_t i = 0; i < N; ++i) {
-          for (std::size_t j = 0; j < N; ++j) dA_k[i * N + j] = wk * inv_mat[j * N + i];
+          for (std::size_t j = 0; j < N; ++j)
+            dA_k[i * N + j] = wk * inv_mat[j * N + i];
         }
       }
     }
@@ -4011,12 +4038,12 @@ void NodusFormerWavefunction::run_vjp_impl(
 void NodusFormerWavefunction::eval_orbitals_vjp(
     core::ConstMatrixView R,
     std::vector<core::Tensor<double>>& orbitals_out,
-    const std::function<void(const std::vector<core::Tensor<double>>&,
-                             std::vector<core::Tensor<double>>&)>& make_cotangent,
+    const std::function<void(const std::vector<core::Tensor<double>>&, std::vector<core::Tensor<double>>&)>&
+        make_cotangent,
     double* dtheta_acc,
     core::Arena& arena) const {
-  run_vjp_impl(R, /*orbitals_mode=*/true, &orbitals_out, make_cotangent,
-               nullptr, core::MatrixView<double>{}, dtheta_acc, nullptr, arena);
+  run_vjp_impl(R, /*orbitals_mode=*/true, &orbitals_out, make_cotangent, nullptr, core::MatrixView<double>{},
+               dtheta_acc, nullptr, arena);
 }
 
 void NodusFormerWavefunction::eval_states_param_grad(core::ConstMatrixView R,
@@ -4026,8 +4053,7 @@ void NodusFormerWavefunction::eval_states_param_grad(core::ConstMatrixView R,
                                                      core::Arena& arena,
                                                      KfacBlockAccumulator* kfac_acc) const {
   (void)dtheta_phase_s_x_p;
-  run_vjp_impl(R, /*orbitals_mode=*/false, nullptr, {},
-               states_out, dtheta_log_abs_s_x_p, nullptr, kfac_acc, arena);
+  run_vjp_impl(R, /*orbitals_mode=*/false, nullptr, {}, states_out, dtheta_log_abs_s_x_p, nullptr, kfac_acc, arena);
 }
 
 PsiVal NodusFormerWavefunction::eval_param_grad(core::ConstMatrixView R,
@@ -4051,31 +4077,32 @@ NodusFormerWavefunction::DetMitosisPlan NodusFormerWavefunction::plan_det_mitosi
     std::uint64_t rng_seed) {
   DetMitosisPlan plan;
   const std::size_t K = det_mean_probs.size();
-  if (K < 2 || max_per_event < 1 || !(min_prob > 0.0 && min_prob < 1.0)) return plan;
+  if (K < 2 || max_per_event < 1 || !(min_prob > 0.0 && min_prob < 1.0))
+    return plan;
 
   std::vector<std::size_t> dead;
   std::vector<std::size_t> healthy;
   const double parent_thresh = std::max(2.5 * min_prob, 1.0 / (2.0 * static_cast<double>(K)));
   for (std::size_t k = 0; k < K; ++k) {
     const double pk = det_mean_probs[k];
-    if (!std::isfinite(pk)) continue;
+    if (!std::isfinite(pk))
+      continue;
     if (pk < min_prob) {
       dead.push_back(k);
     } else if (pk >= parent_thresh) {
       healthy.push_back(k);
     }
   }
-  if (dead.empty() || healthy.empty()) return plan;
+  if (dead.empty() || healthy.empty())
+    return plan;
 
-  std::stable_sort(dead.begin(), dead.end(), [&](std::size_t a, std::size_t b) {
-    return det_mean_probs[a] < det_mean_probs[b];
-  });
-  std::stable_sort(healthy.begin(), healthy.end(), [&](std::size_t a, std::size_t b) {
-    return det_mean_probs[a] > det_mean_probs[b];
-  });
+  std::stable_sort(dead.begin(), dead.end(),
+                   [&](std::size_t a, std::size_t b) { return det_mean_probs[a] < det_mean_probs[b]; });
+  std::stable_sort(healthy.begin(), healthy.end(),
+                   [&](std::size_t a, std::size_t b) { return det_mean_probs[a] > det_mean_probs[b]; });
 
-  const std::size_t n_pairs = std::min<std::size_t>(
-      {dead.size(), healthy.size(), static_cast<std::size_t>(max_per_event)});
+  const std::size_t n_pairs =
+      std::min<std::size_t>({dead.size(), healthy.size(), static_cast<std::size_t>(max_per_event)});
   plan.parents.assign(healthy.begin(), healthy.begin() + static_cast<std::ptrdiff_t>(n_pairs));
   plan.children.assign(dead.begin(), dead.begin() + static_cast<std::ptrdiff_t>(n_pairs));
   plan.noise_scale = std::max(noise_scale, 0.0);
@@ -4094,14 +4121,16 @@ void copy_det_cols(BufT* buf,
                    std::size_t M,
                    std::size_t kp,
                    std::size_t kd) {
-  if (buf == nullptr || rows == 0 || M == 0 || K == 0) return;
+  if (buf == nullptr || rows == 0 || M == 0 || K == 0)
+    return;
   const std::size_t stride = K * M;
   for (std::size_t r = 0; r < rows; ++r) {
     BufT* row = buf + off + r * stride;
     // Copy `kd <- kp` across primary params (mode 0), EMA/anchor (mode 1), symmetric velocity
     // (`v_d <- v_p`, mode 2, preserving CoM momentum with zero relative kick), and diagonal
     // curvature/2nd-moment EMA (mode 3/4, without shrinking parent `kp`).
-    for (std::size_t m = 0; m < M; ++m) row[kd * M + m] = row[kp * M + m];
+    for (std::size_t m = 0; m < M; ++m)
+      row[kd * M + m] = row[kp * M + m];
   }
 }
 
@@ -4114,20 +4143,25 @@ void apply_env_mitosis(const EnvelopeSpec& spec,
                        std::size_t kp,
                        std::size_t kd,
                        bool diagonal_blocks_only) {
-  if (spec.stage != EnvelopeApplyStage::kPreDeterminant || K == 0 || M == 0) return;
+  if (spec.stage != EnvelopeApplyStage::kPreDeterminant || K == 0 || M == 0)
+    return;
   const std::size_t D_out = K * M;
   const auto kind = spec.cfg.kind;
-  if (kind == EnvelopeKind::kNull) return;
+  if (kind == EnvelopeKind::kNull)
+    return;
   for (const auto& cm : spec.channels) {
-    if (cm.out_dim != D_out) continue;
+    if (cm.out_dim != D_out)
+      continue;
     auto handle_blk = [&](std::size_t blk_idx, std::size_t off) {
-      if (blk_idx >= blocks.size()) return;
+      if (blk_idx >= blocks.size())
+        return;
       if (diagonal_blocks_only && blocks[blk_idx].kfac_type != ParamBlockType::Diagonal &&
           blocks[blk_idx].kfac_type != ParamBlockType::ScaleShiftDiagonal) {
         return;
       }
       const std::size_t sz = blocks[blk_idx].size;
-      if (sz == 0 || (sz % D_out) != 0) return;
+      if (sz == 0 || (sz % D_out) != 0)
+        return;
       copy_det_cols(buf, off, sz / D_out, K, M, kp, kd);
     };
     if (kind == EnvelopeKind::kBottleneck) {
@@ -4153,10 +4187,10 @@ void apply_antithetic_ortho_noise_det_cols(BufT* buf,
                                            double noise_scale,
                                            bool preserve_col_norm,
                                            core::PCG64& rng) {
-  if (buf == nullptr || rows < 2 || M == 0 || K == 0 || !(noise_scale > 0.0)) return;
+  if (buf == nullptr || rows < 2 || M == 0 || K == 0 || !(noise_scale > 0.0))
+    return;
   const std::size_t stride = K * M;
-  const double inv_hypot =
-      preserve_col_norm ? (1.0 / std::sqrt(1.0 + noise_scale * noise_scale)) : 1.0;
+  const double inv_hypot = preserve_col_norm ? (1.0 / std::sqrt(1.0 + noise_scale * noise_scale)) : 1.0;
   std::vector<double> wm(rows);
   std::vector<double> zm(rows);
   // Orthogonalize and RMS-scale `zm` against `wm` independently for each orbital/rank column `m`
@@ -4170,16 +4204,19 @@ void apply_antithetic_ortho_noise_det_cols(BufT* buf,
       norm_w2 += v * v;
     }
     rng.fill_normal(zm.data(), rows, 0.0, 1.0);
-    if (!(norm_w2 > 1.0e-30)) continue;
+    if (!(norm_w2 > 1.0e-30))
+      continue;
     double dot = 0.0;
-    for (std::size_t r = 0; r < rows; ++r) dot += zm[r] * wm[r];
+    for (std::size_t r = 0; r < rows; ++r)
+      dot += zm[r] * wm[r];
     const double proj = dot / norm_w2;
     double norm_z2 = 0.0;
     for (std::size_t r = 0; r < rows; ++r) {
       zm[r] -= proj * wm[r];
       norm_z2 += zm[r] * zm[r];
     }
-    if (!(norm_z2 > 1.0e-30)) continue;
+    if (!(norm_z2 > 1.0e-30))
+      continue;
     const double scale = noise_scale * std::sqrt(norm_w2 / norm_z2);
     for (std::size_t r = 0; r < rows; ++r) {
       const double dz = scale * zm[r];
@@ -4198,27 +4235,29 @@ void apply_det_mitosis_impl(const SystemSpec& sys,
                             BufT* buf,
                             const NodusFormerWavefunction::DetMitosisPlan& plan,
                             int mode) {
-  if (!plan.applied || buf == nullptr || lay.num_states != 1 || !lay.has_det_weights) return;
+  if (!plan.applied || buf == nullptr || lay.num_states != 1 || !lay.has_det_weights)
+    return;
   const std::size_t K = cfg.determinants;
   const std::size_t ne = sys.num_electrons();
   const std::size_t rank = cfg.lowrank_rank;
   const std::size_t d_g = cfg.embed_dim;
   const std::size_t d_a = lay.many_body_dim;
-  if (K < 2 || ne == 0 || plan.parents.size() != plan.children.size()) return;
+  if (K < 2 || ne == 0 || plan.parents.size() != plan.children.size())
+    return;
 
   const bool is_vel = (mode == 2);
   const bool is_ekfac_curv = (mode == 3);
   const bool is_param_curv = (mode == 4);
   const bool is_any_curv = is_ekfac_curv || is_param_curv;
   const bool add_noise = (mode == 0 && plan.noise_scale > 0.0);
-  const bool norm_lr_heads =
-      cfg.normalize_lowrank_heads && (rank > 0) && (d_a > 0) && (ne > 0);
+  const bool norm_lr_heads = cfg.normalize_lowrank_heads && (rank > 0) && (d_a > 0) && (ne > 0);
   core::PCG64 rng(plan.rng_seed ^ 0xA17174E71CULL);
 
   for (std::size_t pi = 0; pi < plan.parents.size(); ++pi) {
     const std::size_t kp = plan.parents[pi];
     const std::size_t kd = plan.children[pi];
-    if (kp >= K || kd >= K || kp == kd) continue;
+    if (kp >= K || kd >= K || kp == kd)
+      continue;
 
     apply_env_mitosis(lay.env_1e_spec, blocks, buf, K, ne, kp, kd, is_ekfac_curv);
     if (rank > 0) {
@@ -4236,8 +4275,8 @@ void apply_det_mitosis_impl(const SystemSpec& sys,
           copy_det_cols(buf, o1.off_b, 1, K, ne, kp, kd);
         }
         if (add_noise && rank == 0) {
-          apply_antithetic_ortho_noise_det_cols(buf, o1.off_w, d_g, K, ne, kp, kd,
-                                                plan.noise_scale, /*preserve_col_norm=*/false, rng);
+          apply_antithetic_ortho_noise_det_cols(buf, o1.off_w, d_g, K, ne, kp, kd, plan.noise_scale,
+                                                /*preserve_col_norm=*/false, rng);
         }
       }
     }
@@ -4248,15 +4287,16 @@ void apply_det_mitosis_impl(const SystemSpec& sys,
           const auto& olr = lay.orbital_lr[ch];
           copy_det_cols(buf, olr.off_w, d_a, K, rank, kp, kd);
           if (add_noise) {
-            apply_antithetic_ortho_noise_det_cols(buf, olr.off_w, d_a, K, rank, kp, kd,
-                                                  plan.noise_scale, norm_lr_heads, rng);
+            apply_antithetic_ortho_noise_det_cols(buf, olr.off_w, d_a, K, rank, kp, kd, plan.noise_scale, norm_lr_heads,
+                                                  rng);
           }
         }
       }
       if (!is_ekfac_curv || !cfg.lowrank_v_kfac_kronecker) {
         const std::size_t sz_v = rank * ne;
         BufT* v_base = buf + lay.off_lowrank_v;
-        for (std::size_t j = 0; j < sz_v; ++j) v_base[kd * sz_v + j] = v_base[kp * sz_v + j];
+        for (std::size_t j = 0; j < sz_v; ++j)
+          v_base[kd * sz_v + j] = v_base[kp * sz_v + j];
       }
     }
 
@@ -4278,7 +4318,8 @@ void apply_det_mitosis_impl(const SystemSpec& sys,
     // Zero-mean center `det_log_weights` (gauge-invariant, keeps `det_weights_wd` balanced):
     BufT* alpha = buf + lay.off_det_log_weights;
     double mean_a = 0.0;
-    for (std::size_t k = 0; k < K; ++k) mean_a += static_cast<double>(alpha[k]);
+    for (std::size_t k = 0; k < K; ++k)
+      mean_a += static_cast<double>(alpha[k]);
     mean_a /= static_cast<double>(K);
     if (std::isfinite(mean_a)) {
       for (std::size_t k = 0; k < K; ++k) {
@@ -4311,7 +4352,8 @@ void NodusFormerWavefunction::apply_det_mitosis_f32(const SystemSpec& sys,
 }
 
 void NodusFormerWavefunction::apply_det_mitosis(const DetMitosisPlan& plan) {
-  if (!plan.applied) return;
+  if (!plan.applied)
+    return;
   apply_det_mitosis_impl<double>(sys_, cfg_, lay_, blocks_, theta_.data(), plan, /*mode=*/0);
   refresh_theta_eval();
   ++param_version_;

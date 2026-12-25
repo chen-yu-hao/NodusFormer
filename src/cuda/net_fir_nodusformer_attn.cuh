@@ -155,10 +155,10 @@ __global__ void add_bias_rows_kernel(std::size_t rows,
                                      std::size_t cols,
                                      const T* __restrict__ bias,
                                      T* __restrict__ mat) {
-  const std::size_t row =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const std::size_t row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  if (row >= rows) return;
+  if (row >= rows)
+    return;
   T* dst = mat + row * cols;
   for (std::size_t c = static_cast<std::size_t>(lane); c < cols; c += 32) {
     dst[c] += detail::ldg_t(bias + c);
@@ -180,7 +180,8 @@ inline void launch_sparse_linear_jet(CudaContext& ctx,
   const std::size_t bn = x.B_c * x.ne;
   const std::size_t c_in = x.C;
   const std::size_t c_out = out.C;
-  if (bn == 0 || c_in == 0 || c_out == 0) return;
+  if (bn == 0 || c_in == 0 || c_out == 0)
+    return;
 
   const bool x_contig = (x.lap == x.val + bn * c_in) && (x.jac == x.lap + bn * c_in);
   const bool out_contig = (out.lap == out.val + bn * c_out) && (out.jac == out.lap + bn * c_out);
@@ -189,10 +190,10 @@ inline void launch_sparse_linear_jet(CudaContext& ctx,
     blas::gemm<T>(ctx, ConstDeviceMatrixView<T>(x.val, total_rows, c_in), W,
                   DeviceMatrixView<T>(out.val, total_rows, c_out), alpha, beta);
   } else {
-    blas::gemm<T>(ctx, ConstDeviceMatrixView<T>(x.val, bn, c_in), W,
-                  DeviceMatrixView<T>(out.val, bn, c_out), alpha, beta);
-    blas::gemm<T>(ctx, ConstDeviceMatrixView<T>(x.lap, bn, c_in), W,
-                  DeviceMatrixView<T>(out.lap, bn, c_out), alpha, beta);
+    blas::gemm<T>(ctx, ConstDeviceMatrixView<T>(x.val, bn, c_in), W, DeviceMatrixView<T>(out.val, bn, c_out), alpha,
+                  beta);
+    blas::gemm<T>(ctx, ConstDeviceMatrixView<T>(x.lap, bn, c_in), W, DeviceMatrixView<T>(out.lap, bn, c_out), alpha,
+                  beta);
     if (x.S_tot > 0) {
       blas::gemm<T>(ctx, ConstDeviceMatrixView<T>(x.jac, 3 * x.S_tot, c_in), W,
                     DeviceMatrixView<T>(out.jac, 3 * out.S_tot, c_out), alpha, beta);
@@ -214,10 +215,10 @@ __global__ void add_5p_to_sparse_jet_warp_kernel(std::size_t B_c,
                                                  T* __restrict__ y_val,
                                                  T* __restrict__ y_lap,
                                                  T* __restrict__ y_jac) {
-  const std::size_t bi =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const std::size_t bi = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  if (bi >= B_c * ne) return;
+  if (bi >= B_c * ne)
+    return;
   const std::size_t b = bi / ne;
   const std::size_t i = bi % ne;
   const std::size_t ic0 = i * C;
@@ -250,10 +251,11 @@ inline void launch_add_5p_to_sparse_jet(CudaContext& ctx,
                                         const FirSparseJetView<T>& y_sparse,
                                         T scale = T(1)) {
   const std::size_t bn = y_sparse.B_c * y_sparse.ne;
-  if (bn == 0 || y_sparse.C == 0) return;
+  if (bn == 0 || y_sparse.C == 0)
+    return;
   const unsigned int grid = static_cast<unsigned int>((bn * 32 + 127) / 128);
-  add_5p_to_sparse_jet_warp_kernel<T><<<grid, 128, 0, ctx.stream()>>>(
-      y_sparse.B_c, y_sparse.ne, y_sparse.C, scale, x_5p, y_sparse.val, y_sparse.lap, y_sparse.jac);
+  add_5p_to_sparse_jet_warp_kernel<T><<<grid, 128, 0, ctx.stream()>>>(y_sparse.B_c, y_sparse.ne, y_sparse.C, scale,
+                                                                      x_5p, y_sparse.val, y_sparse.lap, y_sparse.jac);
   FERMINET_CUDA_LAUNCH_CHECK();
 }
 
@@ -267,37 +269,38 @@ namespace norm_detail {
 // specialized for exact `C == 256` (water benchmarks: H=4, hd=64) and `C == 64` (default: H=4, hd=16).
 // Safe in-place on `a_sparse`! Native `T` throughout, 128-bit coalesced `float4`/`double2` loads/stores!
 template <typename T, int kC, bool UseNorm>
-__global__ __launch_bounds__(128, (std::is_same_v<T, float> || kC == 64 || !UseNorm) ? 4 : 2)
-void fused_sparse_tanh_res_rmsnorm_jet_vec_kernel(
-    std::size_t B_c,
-    std::size_t ne,
-    T eps,
-    const std::size_t* __restrict__ ee_row_ptr,
-    ConstDeviceJetView<T> hg_5p,
-    const T* __restrict__ ha_val,
-    const T* __restrict__ ha_lap,
-    const T* __restrict__ ha_jac,
-    const T* __restrict__ b_a,
-    const T* __restrict__ gamma,
-    T* __restrict__ a_val,
-    T* __restrict__ a_lap,
-    T* __restrict__ a_jac,
-    T* __restrict__ prenorm_val_out,
-    T* __restrict__ tanh_val_out,
-    T* __restrict__ attended_val_out) {
+__global__ __launch_bounds__(
+    128,
+    (std::is_same_v<T, float> || kC == 64 || !UseNorm)
+        ? 4
+        : 2) void fused_sparse_tanh_res_rmsnorm_jet_vec_kernel(std::size_t B_c,
+                                                               std::size_t ne,
+                                                               T eps,
+                                                               const std::size_t* __restrict__ ee_row_ptr,
+                                                               ConstDeviceJetView<T> hg_5p,
+                                                               const T* __restrict__ ha_val,
+                                                               const T* __restrict__ ha_lap,
+                                                               const T* __restrict__ ha_jac,
+                                                               const T* __restrict__ b_a,
+                                                               const T* __restrict__ gamma,
+                                                               T* __restrict__ a_val,
+                                                               T* __restrict__ a_lap,
+                                                               T* __restrict__ a_jac,
+                                                               T* __restrict__ prenorm_val_out,
+                                                               T* __restrict__ tanh_val_out,
+                                                               T* __restrict__ attended_val_out) {
   static_assert(kC == 64 || kC == 256);
   constexpr int kPerLane = kC / 32;  // 2 for C=64, 8 for C=256
-  using Vec = std::conditional_t<std::is_same_v<T, float>,
-                                 std::conditional_t<kC == 256, float4, float2>, double2>;
+  using Vec = std::conditional_t<std::is_same_v<T, float>, std::conditional_t<kC == 256, float4, float2>, double2>;
   constexpr int kVecW = sizeof(Vec) / sizeof(T);
   constexpr int kNumVec = kPerLane / kVecW;
   constexpr T kInvC = T(1) / static_cast<T>(kC);
 
-  const std::size_t bi =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const std::size_t bi = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t bn = B_c * ne;
-  if (bi >= bn) return;
+  if (bi >= bn)
+    return;
 
   const std::size_t b = bi / ne;
   const std::size_t i = bi % ne;
@@ -355,14 +358,16 @@ void fused_sparse_tanh_res_rmsnorm_jet_vec_kernel(
       load_scalar_cols(gamma, sc_r);
     } else {
 #pragma unroll
-      for (int k = 0; k < kPerLane; ++k) sc_r[k] = T(1);
+      for (int k = 0; k < kPerLane; ++k)
+        sc_r[k] = T(1);
     }
   }
   if (b_a != nullptr) {
     load_scalar_cols(b_a, b_r);
   } else {
 #pragma unroll
-    for (int k = 0; k < kPerLane; ++k) b_r[k] = T(0);
+    for (int k = 0; k < kPerLane; ++k)
+      b_r[k] = T(0);
   }
 
   T ha_v[kPerLane], hg_v[kPerLane], a_v[kPerLane];
@@ -523,8 +528,7 @@ void fused_sparse_tanh_res_rmsnorm_jet_vec_kernel(
     for (int k = 0; k < kPerLane; ++k) {
       // `sc_r[k]` already holds `gamma * s`: factor out `s` identically!
       const T lhat_div_s =
-          fir_math::fma_t(-beta_lap, xhat_r[k], al[k]) +
-          fir_math::fma_t(s_quad, xhat_r[k], neg_2s * scross_r[k]);
+          fir_math::fma_t(-beta_lap, xhat_r[k], al[k]) + fir_math::fma_t(s_quad, xhat_r[k], neg_2s * scross_r[k]);
       al[k] = sc_r[k] * lhat_div_s;
     }
     store_vec(a_lap + bi * static_cast<std::size_t>(kC), al);
@@ -536,29 +540,28 @@ void fused_sparse_tanh_res_rmsnorm_jet_vec_kernel(
 
 // Register-resident arbitrary `C <= 32 * kMaxPerLane` fused `tanh_res (+ optional rmsnorm)` kernel!
 template <typename T, int kMaxPerLane, bool UseNorm>
-__global__ void fused_sparse_tanh_res_rmsnorm_jet_small_kernel(
-    std::size_t B_c,
-    std::size_t ne,
-    std::size_t C,
-    T eps,
-    const std::size_t* __restrict__ ee_row_ptr,
-    ConstDeviceJetView<T> hg_5p,
-    const T* __restrict__ ha_val,
-    const T* __restrict__ ha_lap,
-    const T* __restrict__ ha_jac,
-    const T* __restrict__ b_a,
-    const T* __restrict__ gamma,
-    T* __restrict__ a_val,
-    T* __restrict__ a_lap,
-    T* __restrict__ a_jac,
-    T* __restrict__ prenorm_val_out,
-    T* __restrict__ tanh_val_out,
-    T* __restrict__ attended_val_out) {
-  const std::size_t bi =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+__global__ void fused_sparse_tanh_res_rmsnorm_jet_small_kernel(std::size_t B_c,
+                                                               std::size_t ne,
+                                                               std::size_t C,
+                                                               T eps,
+                                                               const std::size_t* __restrict__ ee_row_ptr,
+                                                               ConstDeviceJetView<T> hg_5p,
+                                                               const T* __restrict__ ha_val,
+                                                               const T* __restrict__ ha_lap,
+                                                               const T* __restrict__ ha_jac,
+                                                               const T* __restrict__ b_a,
+                                                               const T* __restrict__ gamma,
+                                                               T* __restrict__ a_val,
+                                                               T* __restrict__ a_lap,
+                                                               T* __restrict__ a_jac,
+                                                               T* __restrict__ prenorm_val_out,
+                                                               T* __restrict__ tanh_val_out,
+                                                               T* __restrict__ attended_val_out) {
+  const std::size_t bi = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t bn = B_c * ne;
-  if (bi >= bn) return;
+  if (bi >= bn)
+    return;
 
   const std::size_t b = bi / ne;
   const std::size_t i = bi % ne;
@@ -583,14 +586,17 @@ __global__ void fused_sparse_tanh_res_rmsnorm_jet_small_kernel(
       const T bc = (b_a != nullptr) ? detail::ldg_t(b_a + c) : T(0);
       const T zv = detail::ldg_t(hg_5p.val_ptr(b) + ic0 + c) + ha_val[bi * C + c] + bc;
       const T tv = fir_math::tanh_t(zv);
-      if (tanh_val_out != nullptr) tanh_val_out[bi * C + c] = tv;
+      if (tanh_val_out != nullptr)
+        tanh_val_out[bi * C + c] = tv;
       const T dt = T(1) - tv * tv;
       dt_r[k] = dt;
       d2t_r[k] = T(-2) * tv * dt;
       const T av = a_val[bi * C + c];
-      if (attended_val_out != nullptr) attended_val_out[bi * C + c] = av;
+      if (attended_val_out != nullptr)
+        attended_val_out[bi * C + c] = av;
       const T pre = av + tv;
-      if (prenorm_val_out != nullptr) prenorm_val_out[bi * C + c] = pre;
+      if (prenorm_val_out != nullptr)
+        prenorm_val_out[bi * C + c] = pre;
       xhat_r[k] = pre;
       if constexpr (UseNorm) {
         m_loc = fir_math::fma_t(pre, pre, m_loc);
@@ -614,7 +620,8 @@ __global__ void fused_sparse_tanh_res_rmsnorm_jet_small_kernel(
     for (int k = 0; k < kMaxPerLane; ++k) {
       const std::size_t c = static_cast<std::size_t>(k) * 32 + static_cast<std::size_t>(lane);
       xhat_r[k] *= s;
-      if (c < C) a_val[bi * C + c] = sc_r[k] * xhat_r[k];
+      if (c < C)
+        a_val[bi * C + c] = sc_r[k] * xhat_r[k];
     }
   }
 
@@ -635,7 +642,8 @@ __global__ void fused_sparse_tanh_res_rmsnorm_jet_small_kernel(
         const std::size_t c = static_cast<std::size_t>(k) * 32 + static_cast<std::size_t>(lane);
         if (c < C) {
           T dz = ha_jac[row_off + c];
-          if (hgg != nullptr) dz += detail::ldg_t(hgg + c);
+          if (hgg != nullptr)
+            dz += detail::ldg_t(hgg + c);
           gn2_tanh[k] = fir_math::fma_t(dz, dz, gn2_tanh[k]);
           const T g = fir_math::fma_t(dt_r[k], dz, a_jac[row_off + c]);
           ag[k] = g;
@@ -691,9 +699,8 @@ __global__ void fused_sparse_tanh_res_rmsnorm_jet_small_kernel(
     for (int k = 0; k < kMaxPerLane; ++k) {
       const std::size_t c = static_cast<std::size_t>(k) * 32 + static_cast<std::size_t>(lane);
       if (c < C) {
-        const T lhat =
-            s * fir_math::fma_t(-beta_lap, xhat_r[k], al_r[k]) +
-            fir_math::fma_t(coeff_xhat, xhat_r[k], neg_2s2 * scross_r[k]);
+        const T lhat = s * fir_math::fma_t(-beta_lap, xhat_r[k], al_r[k]) +
+                       fir_math::fma_t(coeff_xhat, xhat_r[k], neg_2s2 * scross_r[k]);
         a_lap[bi * C + c] = sc_r[k] * lhat;
       }
     }
@@ -721,11 +728,11 @@ __global__ void fused_sparse_tanh_res_rmsnorm_jet_general_kernel(
     T* __restrict__ prenorm_val_out,
     T* __restrict__ tanh_val_out,
     T* __restrict__ attended_val_out) {
-  const std::size_t bi =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const std::size_t bi = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t bn = B_c * ne;
-  if (bi >= bn) return;
+  if (bi >= bn)
+    return;
 
   const std::size_t b = bi / ne;
   const std::size_t i = bi % ne;
@@ -742,14 +749,18 @@ __global__ void fused_sparse_tanh_res_rmsnorm_jet_general_kernel(
     const T bc = (b_a != nullptr) ? detail::ldg_t(b_a + c) : T(0);
     const T zv = detail::ldg_t(hg_5p.val_ptr(b) + ic0 + c) + ha_val[bi * C + c] + bc;
     const T tv = fir_math::tanh_t(zv);
-    if (tanh_val_out != nullptr) tanh_val_out[bi * C + c] = tv;
+    if (tanh_val_out != nullptr)
+      tanh_val_out[bi * C + c] = tv;
     dt_buf[c] = tv;  // temporarily store `tv` to recover `dt` & `d2t`
     gn2_buf[c] = T(0);
-    if constexpr (UseNorm) sc_buf[c] = T(0);
+    if constexpr (UseNorm)
+      sc_buf[c] = T(0);
     const T av = a_val[bi * C + c];
-    if (attended_val_out != nullptr) attended_val_out[bi * C + c] = av;
+    if (attended_val_out != nullptr)
+      attended_val_out[bi * C + c] = av;
     const T pre = av + tv;
-    if (prenorm_val_out != nullptr) prenorm_val_out[bi * C + c] = pre;
+    if (prenorm_val_out != nullptr)
+      prenorm_val_out[bi * C + c] = pre;
     if constexpr (UseNorm) {
       xh_buf[c] = pre;
       m_loc = fir_math::fma_t(pre, pre, m_loc);
@@ -786,7 +797,8 @@ __global__ void fused_sparse_tanh_res_rmsnorm_jet_general_kernel(
           const T tv = dt_buf[c];
           const T dt = T(1) - tv * tv;
           T dz = ha_jac[row_off + c];
-          if (hgg != nullptr) dz += detail::ldg_t(hgg + c);
+          if (hgg != nullptr)
+            dz += detail::ldg_t(hgg + c);
           gn2_buf[c] = fir_math::fma_t(dz, dz, gn2_buf[c]);
           const T g = fir_math::fma_t(dt, dz, a_jac[row_off + c]);
           a_jac[row_off + c] = g;
@@ -807,7 +819,8 @@ __global__ void fused_sparse_tanh_res_rmsnorm_jet_general_kernel(
           const T tv = dt_buf[c];
           const T dt = T(1) - tv * tv;
           T dz = ha_jac[row_off + c];
-          if (hgg != nullptr) dz += detail::ldg_t(hgg + c);
+          if (hgg != nullptr)
+            dz += detail::ldg_t(hgg + c);
           gn2_buf[c] = fir_math::fma_t(dz, dz, gn2_buf[c]);
           a_jac[row_off + c] = fir_math::fma_t(dt, dz, a_jac[row_off + c]);
         }
@@ -835,8 +848,7 @@ __global__ void fused_sparse_tanh_res_rmsnorm_jet_general_kernel(
       const T gc = (gamma != nullptr) ? detail::ldg_t(gamma + c) : T(1);
       const T xh = xh_buf[c];
       const T lhat =
-          s * fir_math::fma_t(-beta_lap, xh, a_lap[bi * C + c]) +
-          fir_math::fma_t(coeff_xhat, xh, neg_2s2 * sc_buf[c]);
+          s * fir_math::fma_t(-beta_lap, xh, a_lap[bi * C + c]) + fir_math::fma_t(coeff_xhat, xh, neg_2s2 * sc_buf[c]);
       a_lap[bi * C + c] = gc * lhat;
     }
   }
@@ -845,8 +857,7 @@ __global__ void fused_sparse_tanh_res_rmsnorm_jet_general_kernel(
 // Vectorized 128-bit standalone sparse RMSNorm Forward-Laplacian for exact `C == 64` or `C == 256`!
 // Safe in-place `y == x`!
 template <typename T, int kC>
-__global__ __launch_bounds__(128, (std::is_same_v<T, float> || kC == 64) ? 4 : 2)
-void sparse_rmsnorm_jet_vec_kernel(
+__global__ __launch_bounds__(128, (std::is_same_v<T, float> || kC == 64) ? 4 : 2) void sparse_rmsnorm_jet_vec_kernel(
     std::size_t B_c,
     std::size_t ne,
     T eps,
@@ -861,17 +872,16 @@ void sparse_rmsnorm_jet_vec_kernel(
     T* __restrict__ prenorm_val_out) {
   static_assert(kC == 64 || kC == 256);
   constexpr int kPerLane = kC / 32;
-  using Vec = std::conditional_t<std::is_same_v<T, float>,
-                                 std::conditional_t<kC == 256, float4, float2>, double2>;
+  using Vec = std::conditional_t<std::is_same_v<T, float>, std::conditional_t<kC == 256, float4, float2>, double2>;
   constexpr int kVecW = sizeof(Vec) / sizeof(T);
   constexpr int kNumVec = kPerLane / kVecW;
   constexpr T kInvC = T(1) / static_cast<T>(kC);
 
-  const std::size_t bi =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const std::size_t bi = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t bn = B_c * ne;
-  if (bi >= bn) return;
+  if (bi >= bn)
+    return;
 
   auto load_vec = [&](const T* row_ptr, T dst[kPerLane]) {
     const Vec* vp = reinterpret_cast<const Vec*>(row_ptr);
@@ -919,7 +929,8 @@ void sparse_rmsnorm_jet_vec_kernel(
     }
   } else {
 #pragma unroll
-    for (int k = 0; k < kPerLane; ++k) sc_r[k] = T(1);
+    for (int k = 0; k < kPerLane; ++k)
+      sc_r[k] = T(1);
   }
 
   T xhat_r[kPerLane], xlap_r[kPerLane], scross_r[kPerLane];
@@ -984,8 +995,8 @@ void sparse_rmsnorm_jet_vec_kernel(
   const T neg_2s = T(-2) * s;
 #pragma unroll
   for (int k = 0; k < kPerLane; ++k) {
-    const T lhat_div_s = fir_math::fma_t(-beta_lap, xhat_r[k], xlap_r[k]) +
-                         fir_math::fma_t(s_quad, xhat_r[k], neg_2s * scross_r[k]);
+    const T lhat_div_s =
+        fir_math::fma_t(-beta_lap, xhat_r[k], xlap_r[k]) + fir_math::fma_t(s_quad, xhat_r[k], neg_2s * scross_r[k]);
     xlap_r[k] = sc_r[k] * lhat_div_s;
   }
   store_vec(y_lap + bi * static_cast<std::size_t>(kC), xlap_r);
@@ -1013,16 +1024,14 @@ inline void launch_fused_sparse_tanh_res_rmsnorm_jet(CudaContext& ctx,
                                                      T* attended_val_out = nullptr) {
   const std::size_t bn = a_sparse_inout.B_c * a_sparse_inout.ne;
   const std::size_t C = a_sparse_inout.C;
-  if (bn == 0 || C == 0) return;
+  if (bn == 0 || C == 0)
+    return;
 
   const unsigned int grid = static_cast<unsigned int>((bn * 32 + 127) / 128);
   const T eps_t = static_cast<T>(eps);
-  const bool vec_align = detail::is_aligned16(ha_sparse.val) &&
-                         detail::is_aligned16(ha_sparse.lap) &&
-                         detail::is_aligned16(ha_sparse.jac) &&
-                         detail::is_aligned16(a_sparse_inout.val) &&
-                         detail::is_aligned16(a_sparse_inout.lap) &&
-                         detail::is_aligned16(a_sparse_inout.jac) &&
+  const bool vec_align = detail::is_aligned16(ha_sparse.val) && detail::is_aligned16(ha_sparse.lap) &&
+                         detail::is_aligned16(ha_sparse.jac) && detail::is_aligned16(a_sparse_inout.val) &&
+                         detail::is_aligned16(a_sparse_inout.lap) && detail::is_aligned16(a_sparse_inout.jac) &&
                          (prenorm_val_out == nullptr || detail::is_aligned16(prenorm_val_out)) &&
                          (tanh_val_out == nullptr || detail::is_aligned16(tanh_val_out)) &&
                          (attended_val_out == nullptr || detail::is_aligned16(attended_val_out));
@@ -1030,42 +1039,36 @@ inline void launch_fused_sparse_tanh_res_rmsnorm_jet(CudaContext& ctx,
   auto dispatch = [&](auto use_norm_tag) {
     constexpr bool kNorm = decltype(use_norm_tag)::value;
     if (C == 256 && vec_align) {
-      norm_detail::fused_sparse_tanh_res_rmsnorm_jet_vec_kernel<T, 256, kNorm>
-          <<<grid, 128, 0, ctx.stream()>>>(
-              a_sparse_inout.B_c, a_sparse_inout.ne, eps_t, g.ee_row_ptr, hg_5p, ha_sparse.val,
-              ha_sparse.lap, ha_sparse.jac, b_a, gamma, a_sparse_inout.val, a_sparse_inout.lap,
-              a_sparse_inout.jac, prenorm_val_out, tanh_val_out, attended_val_out);
+      norm_detail::fused_sparse_tanh_res_rmsnorm_jet_vec_kernel<T, 256, kNorm><<<grid, 128, 0, ctx.stream()>>>(
+          a_sparse_inout.B_c, a_sparse_inout.ne, eps_t, g.ee_row_ptr, hg_5p, ha_sparse.val, ha_sparse.lap,
+          ha_sparse.jac, b_a, gamma, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac, prenorm_val_out,
+          tanh_val_out, attended_val_out);
       FERMINET_CUDA_LAUNCH_CHECK();
     } else if (C == 64 && vec_align) {
-      norm_detail::fused_sparse_tanh_res_rmsnorm_jet_vec_kernel<T, 64, kNorm>
-          <<<grid, 128, 0, ctx.stream()>>>(
-              a_sparse_inout.B_c, a_sparse_inout.ne, eps_t, g.ee_row_ptr, hg_5p, ha_sparse.val,
-              ha_sparse.lap, ha_sparse.jac, b_a, gamma, a_sparse_inout.val, a_sparse_inout.lap,
-              a_sparse_inout.jac, prenorm_val_out, tanh_val_out, attended_val_out);
+      norm_detail::fused_sparse_tanh_res_rmsnorm_jet_vec_kernel<T, 64, kNorm><<<grid, 128, 0, ctx.stream()>>>(
+          a_sparse_inout.B_c, a_sparse_inout.ne, eps_t, g.ee_row_ptr, hg_5p, ha_sparse.val, ha_sparse.lap,
+          ha_sparse.jac, b_a, gamma, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac, prenorm_val_out,
+          tanh_val_out, attended_val_out);
       FERMINET_CUDA_LAUNCH_CHECK();
     } else if (C <= 128) {
-      norm_detail::fused_sparse_tanh_res_rmsnorm_jet_small_kernel<T, 4, kNorm>
-          <<<grid, 128, 0, ctx.stream()>>>(
-              a_sparse_inout.B_c, a_sparse_inout.ne, C, eps_t, g.ee_row_ptr, hg_5p, ha_sparse.val,
-              ha_sparse.lap, ha_sparse.jac, b_a, gamma, a_sparse_inout.val, a_sparse_inout.lap,
-              a_sparse_inout.jac, prenorm_val_out, tanh_val_out, attended_val_out);
+      norm_detail::fused_sparse_tanh_res_rmsnorm_jet_small_kernel<T, 4, kNorm><<<grid, 128, 0, ctx.stream()>>>(
+          a_sparse_inout.B_c, a_sparse_inout.ne, C, eps_t, g.ee_row_ptr, hg_5p, ha_sparse.val, ha_sparse.lap,
+          ha_sparse.jac, b_a, gamma, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac, prenorm_val_out,
+          tanh_val_out, attended_val_out);
       FERMINET_CUDA_LAUNCH_CHECK();
     } else if (C <= 256) {
-      norm_detail::fused_sparse_tanh_res_rmsnorm_jet_small_kernel<T, 8, kNorm>
-          <<<grid, 128, 0, ctx.stream()>>>(
-              a_sparse_inout.B_c, a_sparse_inout.ne, C, eps_t, g.ee_row_ptr, hg_5p, ha_sparse.val,
-              ha_sparse.lap, ha_sparse.jac, b_a, gamma, a_sparse_inout.val, a_sparse_inout.lap,
-              a_sparse_inout.jac, prenorm_val_out, tanh_val_out, attended_val_out);
+      norm_detail::fused_sparse_tanh_res_rmsnorm_jet_small_kernel<T, 8, kNorm><<<grid, 128, 0, ctx.stream()>>>(
+          a_sparse_inout.B_c, a_sparse_inout.ne, C, eps_t, g.ee_row_ptr, hg_5p, ha_sparse.val, ha_sparse.lap,
+          ha_sparse.jac, b_a, gamma, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac, prenorm_val_out,
+          tanh_val_out, attended_val_out);
       FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       DeviceArenaScope scope(arena);
       T* scratch = arena.alloc<T>((kNorm ? 4 : 3) * bn * C);
-      norm_detail::fused_sparse_tanh_res_rmsnorm_jet_general_kernel<T, kNorm>
-          <<<grid, 128, 0, ctx.stream()>>>(
-              a_sparse_inout.B_c, a_sparse_inout.ne, C, eps_t, g.ee_row_ptr, hg_5p, ha_sparse.val,
-              ha_sparse.lap, ha_sparse.jac, b_a, gamma, scratch, a_sparse_inout.val,
-              a_sparse_inout.lap, a_sparse_inout.jac, prenorm_val_out, tanh_val_out,
-              attended_val_out);
+      norm_detail::fused_sparse_tanh_res_rmsnorm_jet_general_kernel<T, kNorm><<<grid, 128, 0, ctx.stream()>>>(
+          a_sparse_inout.B_c, a_sparse_inout.ne, C, eps_t, g.ee_row_ptr, hg_5p, ha_sparse.val, ha_sparse.lap,
+          ha_sparse.jac, b_a, gamma, scratch, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac,
+          prenorm_val_out, tanh_val_out, attended_val_out);
       FERMINET_CUDA_LAUNCH_CHECK();
     }
   };
@@ -1091,11 +1094,11 @@ __global__ void sparse_tanh_res_jet_kernel(std::size_t B_c,
                                            T* __restrict__ a_val,
                                            T* __restrict__ a_lap,
                                            T* __restrict__ a_jac) {
-  const std::size_t bi =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const std::size_t bi = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t bn = B_c * ne;
-  if (bi >= bn) return;
+  if (bi >= bn)
+    return;
 
   const std::size_t b = bi / ne;
   const std::size_t i = bi % ne;
@@ -1114,8 +1117,7 @@ __global__ void sparse_tanh_res_jet_kernel(std::size_t B_c,
 #pragma unroll
     for (int d = 0; d < 3; ++d) {
       const std::size_t joff = (bi * 3 + static_cast<std::size_t>(d)) * C + c;
-      const T dz = detail::ldg_t(hg_5p.grad_ptr(b, static_cast<std::size_t>(d)) + ic0 + c) +
-                   ha_jac[joff];
+      const T dz = detail::ldg_t(hg_5p.grad_ptr(b, static_cast<std::size_t>(d)) + ic0 + c) + ha_jac[joff];
       gn2 = fir_math::fma_t(dz, dz, gn2);
       a_jac[joff] = fir_math::fma_t(s2, dz, a_jac[joff]);
     }
@@ -1144,33 +1146,26 @@ inline void launch_sparse_tanh_res_jet(CudaContext& ctx,
                                        const FirSparseJetView<T>& a_sparse_inout) {
   const std::size_t bn = a_sparse_inout.B_c * a_sparse_inout.ne;
   const std::size_t C = a_sparse_inout.C;
-  if (bn == 0 || C == 0) return;
+  if (bn == 0 || C == 0)
+    return;
   const unsigned int grid = static_cast<unsigned int>((bn * 32 + 127) / 128);
-  const bool vec_align = detail::is_aligned16(ha_sparse.val) &&
-                         detail::is_aligned16(ha_sparse.lap) &&
-                         detail::is_aligned16(ha_sparse.jac) &&
-                         detail::is_aligned16(a_sparse_inout.val) &&
-                         detail::is_aligned16(a_sparse_inout.lap) &&
-                         detail::is_aligned16(a_sparse_inout.jac);
+  const bool vec_align = detail::is_aligned16(ha_sparse.val) && detail::is_aligned16(ha_sparse.lap) &&
+                         detail::is_aligned16(ha_sparse.jac) && detail::is_aligned16(a_sparse_inout.val) &&
+                         detail::is_aligned16(a_sparse_inout.lap) && detail::is_aligned16(a_sparse_inout.jac);
   if (C == 256 && vec_align) {
-    norm_detail::fused_sparse_tanh_res_rmsnorm_jet_vec_kernel<T, 256, false>
-        <<<grid, 128, 0, ctx.stream()>>>(
-            a_sparse_inout.B_c, a_sparse_inout.ne, T(0), g.ee_row_ptr, hg_5p, ha_sparse.val,
-            ha_sparse.lap, ha_sparse.jac, b_a, nullptr, a_sparse_inout.val, a_sparse_inout.lap,
-            a_sparse_inout.jac, nullptr, nullptr, nullptr);
+    norm_detail::fused_sparse_tanh_res_rmsnorm_jet_vec_kernel<T, 256, false><<<grid, 128, 0, ctx.stream()>>>(
+        a_sparse_inout.B_c, a_sparse_inout.ne, T(0), g.ee_row_ptr, hg_5p, ha_sparse.val, ha_sparse.lap, ha_sparse.jac,
+        b_a, nullptr, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac, nullptr, nullptr, nullptr);
     FERMINET_CUDA_LAUNCH_CHECK();
   } else if (C == 64 && vec_align) {
-    norm_detail::fused_sparse_tanh_res_rmsnorm_jet_vec_kernel<T, 64, false>
-        <<<grid, 128, 0, ctx.stream()>>>(
-            a_sparse_inout.B_c, a_sparse_inout.ne, T(0), g.ee_row_ptr, hg_5p, ha_sparse.val,
-            ha_sparse.lap, ha_sparse.jac, b_a, nullptr, a_sparse_inout.val, a_sparse_inout.lap,
-            a_sparse_inout.jac, nullptr, nullptr, nullptr);
+    norm_detail::fused_sparse_tanh_res_rmsnorm_jet_vec_kernel<T, 64, false><<<grid, 128, 0, ctx.stream()>>>(
+        a_sparse_inout.B_c, a_sparse_inout.ne, T(0), g.ee_row_ptr, hg_5p, ha_sparse.val, ha_sparse.lap, ha_sparse.jac,
+        b_a, nullptr, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac, nullptr, nullptr, nullptr);
     FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     sparse_tanh_res_jet_kernel<T><<<grid, 128, 0, ctx.stream()>>>(
-        a_sparse_inout.B_c, a_sparse_inout.ne, C, g.ee_row_ptr, hg_5p, ha_sparse.val,
-        ha_sparse.lap, ha_sparse.jac, b_a, a_sparse_inout.val, a_sparse_inout.lap,
-        a_sparse_inout.jac);
+        a_sparse_inout.B_c, a_sparse_inout.ne, C, g.ee_row_ptr, hg_5p, ha_sparse.val, ha_sparse.lap, ha_sparse.jac, b_a,
+        a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
@@ -1191,11 +1186,11 @@ __global__ void sparse_rmsnorm_jet_warp_small_kernel(std::size_t B_c,
                                                      T* __restrict__ y_lap,
                                                      T* __restrict__ y_jac,
                                                      T* __restrict__ prenorm_val_out) {
-  const std::size_t bi =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const std::size_t bi = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t bn = B_c * ne;
-  if (bi >= bn) return;
+  if (bi >= bn)
+    return;
 
   const T inv_c = T(1) / static_cast<T>(C);
   T sc_reg[kMaxPerLane];
@@ -1211,7 +1206,8 @@ __global__ void sparse_rmsnorm_jet_warp_small_kernel(std::size_t B_c,
     if (c < C) {
       sc_reg[k] = (gamma != nullptr) ? detail::ldg_t(gamma + c) : T(1);
       const T xv = x_val[bi * C + c];
-      if (prenorm_val_out != nullptr) prenorm_val_out[bi * C + c] = xv;
+      if (prenorm_val_out != nullptr)
+        prenorm_val_out[bi * C + c] = xv;
       x_reg[k] = xv;
       xlap_reg[k] = x_lap[bi * C + c];
       m_loc = fir_math::fma_t(xv, xv, m_loc);
@@ -1303,11 +1299,11 @@ __global__ void sparse_rmsnorm_jet_warp_general_kernel(std::size_t B_c,
                                                        T* __restrict__ y_lap,
                                                        T* __restrict__ y_jac,
                                                        T* __restrict__ prenorm_val_out) {
-  const std::size_t bi =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const std::size_t bi = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t bn = B_c * ne;
-  if (bi >= bn) return;
+  if (bi >= bn)
+    return;
 
   const T inv_c = T(1) / static_cast<T>(C);
   T* sc = scross_buf + bi * C;
@@ -1315,7 +1311,8 @@ __global__ void sparse_rmsnorm_jet_warp_general_kernel(std::size_t B_c,
   T m_loc = T(0);
   for (std::size_t c = static_cast<std::size_t>(lane); c < C; c += 32) {
     const T xv = x_val[bi * C + c];
-    if (prenorm_val_out != nullptr) prenorm_val_out[bi * C + c] = xv;
+    if (prenorm_val_out != nullptr)
+      prenorm_val_out[bi * C + c] = xv;
     m_loc = fir_math::fma_t(xv, xv, m_loc);
     sc[c] = T(0);
   }
@@ -1364,8 +1361,7 @@ __global__ void sparse_rmsnorm_jet_warp_general_kernel(std::size_t B_c,
     const T gc = (gamma != nullptr) ? detail::ldg_t(gamma + c) : T(1);
     const T xhat = s * x_val[bi * C + c];
     const T xlap = x_lap[bi * C + c];
-    const T lhat = s * fir_math::fma_t(-beta_lap, xhat, xlap) +
-                   fir_math::fma_t(coeff_xhat, xhat, neg_2s2 * sc[c]);
+    const T lhat = s * fir_math::fma_t(-beta_lap, xhat, xlap) + fir_math::fma_t(coeff_xhat, xhat, neg_2s2 * sc[c]);
     y_val[bi * C + c] = gc * xhat;
     y_lap[bi * C + c] = gc * lhat;
   }
@@ -1382,7 +1378,8 @@ inline void launch_sparse_rmsnorm_jet(CudaContext& ctx,
                                       T* prenorm_val_out = nullptr) {
   const std::size_t bn = x_sparse.B_c * x_sparse.ne;
   const std::size_t C = x_sparse.C;
-  if (bn == 0 || C == 0) return;
+  if (bn == 0 || C == 0)
+    return;
   const unsigned int grid = static_cast<unsigned int>((bn * 32 + 127) / 128);
   const T eps_t = static_cast<T>(eps);
   const bool vec_align = detail::is_aligned16(x_sparse.val) && detail::is_aligned16(x_sparse.lap) &&
@@ -1391,30 +1388,30 @@ inline void launch_sparse_rmsnorm_jet(CudaContext& ctx,
                          (prenorm_val_out == nullptr || detail::is_aligned16(prenorm_val_out));
   if (C == 256 && vec_align) {
     norm_detail::sparse_rmsnorm_jet_vec_kernel<T, 256><<<grid, 128, 0, ctx.stream()>>>(
-        x_sparse.B_c, x_sparse.ne, eps_t, g.ee_row_ptr, gamma, x_sparse.val, x_sparse.lap,
-        x_sparse.jac, y_sparse.val, y_sparse.lap, y_sparse.jac, prenorm_val_out);
+        x_sparse.B_c, x_sparse.ne, eps_t, g.ee_row_ptr, gamma, x_sparse.val, x_sparse.lap, x_sparse.jac, y_sparse.val,
+        y_sparse.lap, y_sparse.jac, prenorm_val_out);
     FERMINET_CUDA_LAUNCH_CHECK();
   } else if (C == 64 && vec_align) {
     norm_detail::sparse_rmsnorm_jet_vec_kernel<T, 64><<<grid, 128, 0, ctx.stream()>>>(
-        x_sparse.B_c, x_sparse.ne, eps_t, g.ee_row_ptr, gamma, x_sparse.val, x_sparse.lap,
-        x_sparse.jac, y_sparse.val, y_sparse.lap, y_sparse.jac, prenorm_val_out);
+        x_sparse.B_c, x_sparse.ne, eps_t, g.ee_row_ptr, gamma, x_sparse.val, x_sparse.lap, x_sparse.jac, y_sparse.val,
+        y_sparse.lap, y_sparse.jac, prenorm_val_out);
     FERMINET_CUDA_LAUNCH_CHECK();
   } else if (C <= 128) {
     sparse_rmsnorm_jet_warp_small_kernel<T, 4><<<grid, 128, 0, ctx.stream()>>>(
-        x_sparse.B_c, x_sparse.ne, C, eps_t, g.ee_row_ptr, gamma, x_sparse.val, x_sparse.lap,
-        x_sparse.jac, y_sparse.val, y_sparse.lap, y_sparse.jac, prenorm_val_out);
+        x_sparse.B_c, x_sparse.ne, C, eps_t, g.ee_row_ptr, gamma, x_sparse.val, x_sparse.lap, x_sparse.jac,
+        y_sparse.val, y_sparse.lap, y_sparse.jac, prenorm_val_out);
     FERMINET_CUDA_LAUNCH_CHECK();
   } else if (C <= 256) {
     sparse_rmsnorm_jet_warp_small_kernel<T, 8><<<grid, 128, 0, ctx.stream()>>>(
-        x_sparse.B_c, x_sparse.ne, C, eps_t, g.ee_row_ptr, gamma, x_sparse.val, x_sparse.lap,
-        x_sparse.jac, y_sparse.val, y_sparse.lap, y_sparse.jac, prenorm_val_out);
+        x_sparse.B_c, x_sparse.ne, C, eps_t, g.ee_row_ptr, gamma, x_sparse.val, x_sparse.lap, x_sparse.jac,
+        y_sparse.val, y_sparse.lap, y_sparse.jac, prenorm_val_out);
     FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     DeviceArenaScope scope(arena);
     T* sc_buf = arena.alloc<T>(bn * C);
     sparse_rmsnorm_jet_warp_general_kernel<T><<<grid, 128, 0, ctx.stream()>>>(
-        x_sparse.B_c, x_sparse.ne, C, eps_t, g.ee_row_ptr, gamma, x_sparse.val, x_sparse.lap,
-        x_sparse.jac, sc_buf, y_sparse.val, y_sparse.lap, y_sparse.jac, prenorm_val_out);
+        x_sparse.B_c, x_sparse.ne, C, eps_t, g.ee_row_ptr, gamma, x_sparse.val, x_sparse.lap, x_sparse.jac, sc_buf,
+        y_sparse.val, y_sparse.lap, y_sparse.jac, prenorm_val_out);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
@@ -1423,43 +1420,42 @@ inline void launch_sparse_rmsnorm_jet(CudaContext& ctx,
 // Spin-Channel Sparse `orbital_lr` Projection + 1e `env_lr_5p` Fusion
 // -----------------------------------------------------------------------------
 
-static __global__ void count_spin_ch_edges_per_walker_kernel(
-    std::size_t B_c,
-    std::size_t ne,
-    std::size_t row_off,
-    std::size_t n_el,
-    const std::size_t* __restrict__ ee_row_ptr,
-    std::size_t* __restrict__ ch_edge_cnt_out) {
+static __global__ void count_spin_ch_edges_per_walker_kernel(std::size_t B_c,
+                                                             std::size_t ne,
+                                                             std::size_t row_off,
+                                                             std::size_t n_el,
+                                                             const std::size_t* __restrict__ ee_row_ptr,
+                                                             std::size_t* __restrict__ ch_edge_cnt_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= B_c) return;
+  if (b >= B_c)
+    return;
   const std::size_t r0 = ee_row_ptr[b * ne + row_off];
   const std::size_t r1 = ee_row_ptr[b * ne + row_off + n_el];
   ch_edge_cnt_out[b] = r1 - r0;
 }
 
 template <typename T>
-__global__ void gather_spin_ch_sparse_val_lap_jac_kernel(
-    std::size_t B_c,
-    std::size_t ne,
-    std::size_t row_off,
-    std::size_t n_el,
-    std::size_t C,
-    const std::size_t* __restrict__ ee_row_ptr,
-    const std::size_t* __restrict__ ch_edge_off,
-    const T* __restrict__ src_val,
-    const T* __restrict__ src_lap,
-    const T* __restrict__ src_jac,
-    T* __restrict__ dst_val,
-    T* __restrict__ dst_lap,
-    T* __restrict__ dst_jac,
-    std::size_t ch_bn) {
+__global__ void gather_spin_ch_sparse_val_lap_jac_kernel(std::size_t B_c,
+                                                         std::size_t ne,
+                                                         std::size_t row_off,
+                                                         std::size_t n_el,
+                                                         std::size_t C,
+                                                         const std::size_t* __restrict__ ee_row_ptr,
+                                                         const std::size_t* __restrict__ ch_edge_off,
+                                                         const T* __restrict__ src_val,
+                                                         const T* __restrict__ src_lap,
+                                                         const T* __restrict__ src_jac,
+                                                         T* __restrict__ dst_val,
+                                                         T* __restrict__ dst_lap,
+                                                         T* __restrict__ dst_jac,
+                                                         std::size_t ch_bn) {
   (void)B_c;
   (void)ee_row_ptr;
   (void)ch_edge_off;
-  const std::size_t row =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const std::size_t row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  if (row >= ch_bn) return;
+  if (row >= ch_bn)
+    return;
 
   const std::size_t b = row / n_el;
   const std::size_t i_loc = row % n_el;
@@ -1479,11 +1475,10 @@ __global__ void gather_spin_ch_sparse_val_lap_jac_kernel(
 
   using Vec = typename detail::Vec128Trait<T>::Vec;
   constexpr std::size_t kW = detail::Vec128Trait<T>::kWidth;
-  if ((C & (kW - 1)) == 0 &&
-      ((reinterpret_cast<std::uintptr_t>(sv) | reinterpret_cast<std::uintptr_t>(dv) |
-        reinterpret_cast<std::uintptr_t>(sl) | reinterpret_cast<std::uintptr_t>(dl) |
-        reinterpret_cast<std::uintptr_t>(sj0) | reinterpret_cast<std::uintptr_t>(dj0)) &
-       15u) == 0u) {
+  if ((C & (kW - 1)) == 0 && ((reinterpret_cast<std::uintptr_t>(sv) | reinterpret_cast<std::uintptr_t>(dv) |
+                               reinterpret_cast<std::uintptr_t>(sl) | reinterpret_cast<std::uintptr_t>(dl) |
+                               reinterpret_cast<std::uintptr_t>(sj0) | reinterpret_cast<std::uintptr_t>(dj0)) &
+                              15u) == 0u) {
     const std::size_t nv = C / kW;
     for (std::size_t v = static_cast<std::size_t>(lane); v < nv; v += 32) {
       reinterpret_cast<Vec*>(dv)[v] = reinterpret_cast<const Vec*>(sv)[v];
@@ -1525,15 +1520,15 @@ __global__ void gather_spin_ch_sparse_nb_jac_kernel(std::size_t B_c,
     const std::size_t p_start = ee_row_ptr[b * ne + row_off];
     const std::size_t p_end = ee_row_ptr[b * ne + row_off + n_el];
     const std::size_t cnt = p_end - p_start;
-    if (cnt == 0) continue;
+    if (cnt == 0)
+      continue;
 
     const std::size_t tot = cnt * 3 * C;
     const T* src_ptr = src_jac + (bn_all + p_start) * (3 * C);
     T* dst_ptr = dst_jac + (ch_bn + ch_edge_off[b]) * (3 * C);
 
     if ((tot & (kW - 1)) == 0 &&
-        ((reinterpret_cast<std::uintptr_t>(src_ptr) | reinterpret_cast<std::uintptr_t>(dst_ptr)) &
-         15u) == 0u) {
+        ((reinterpret_cast<std::uintptr_t>(src_ptr) | reinterpret_cast<std::uintptr_t>(dst_ptr)) & 15u) == 0u) {
       const std::size_t n_vec = tot / kW;
       const Vec* sv = reinterpret_cast<const Vec*>(src_ptr);
       Vec* dv = reinterpret_cast<Vec*>(dst_ptr);
@@ -1561,10 +1556,10 @@ __global__ void scatter_fuse_env_lr_self_kernel(std::size_t B_c,
                                                 T* __restrict__ plr_val,
                                                 T* __restrict__ plr_lap,
                                                 T* __restrict__ plr_jac) {
-  const std::size_t row =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const std::size_t row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  if (row >= B_c * n_el) return;
+  if (row >= B_c * n_el)
+    return;
 
   const std::size_t b = row / n_el;
   const std::size_t i_loc = row % n_el;
@@ -1592,15 +1587,13 @@ __global__ void scatter_fuse_env_lr_self_kernel(std::size_t B_c,
     const T pv = pv_p[m], pl = pl_p[m];
     const T pg0 = pg0_p[m], pg1 = pg1_p[m], pg2 = pg2_p[m];
     const T ev = detail::ldg_t(ev_p + m), el = detail::ldg_t(el_p + m);
-    const T eg0 = detail::ldg_t(eg0_p + m), eg1 = detail::ldg_t(eg1_p + m),
-            eg2 = detail::ldg_t(eg2_p + m);
+    const T eg0 = detail::ldg_t(eg0_p + m), eg1 = detail::ldg_t(eg1_p + m), eg2 = detail::ldg_t(eg2_p + m);
 
     out_v[m] = pv * ev;
     out_j0[m] = fir_math::fma_t(pg0, ev, pv * eg0);
     out_j1[m] = fir_math::fma_t(pg1, ev, pv * eg1);
     out_j2[m] = fir_math::fma_t(pg2, ev, pv * eg2);
-    out_l[m] = fir_math::fma_t(pl, ev,
-                               fir_math::fma_t(pv, el, T(2) * (pg0 * eg0 + pg1 * eg1 + pg2 * eg2)));
+    out_l[m] = fir_math::fma_t(pl, ev, fir_math::fma_t(pv, el, T(2) * (pg0 * eg0 + pg1 * eg1 + pg2 * eg2)));
   }
 }
 
@@ -1619,8 +1612,7 @@ __global__ void scatter_fuse_env_lr_nb_kernel(std::size_t B_c,
                                               const T* __restrict__ olr_jac,
                                               ConstDeviceJetView<T> env_lr_5p,
                                               T* __restrict__ plr_jac) {
-  const std::size_t warp_in_w =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const std::size_t warp_in_w = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const std::size_t warps_per_w = (static_cast<std::size_t>(gridDim.x) * blockDim.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
 
@@ -1631,7 +1623,8 @@ __global__ void scatter_fuse_env_lr_nb_kernel(std::size_t B_c,
     const std::size_t p_start = ee_row_ptr[b * ne + row_off];
     const std::size_t p_end = ee_row_ptr[b * ne + row_off + n_el];
     const std::size_t cnt = p_end - p_start;
-    if (cnt == 0) continue;
+    if (cnt == 0)
+      continue;
     const std::size_t src_base = ch_bn + ch_edge_off[b];
 
     for (std::size_t k = warp_in_w; k < cnt; k += warps_per_w) {
@@ -1649,10 +1642,9 @@ __global__ void scatter_fuse_env_lr_nb_kernel(std::size_t B_c,
       T* d1 = plr_jac + (s_dst * 3 + 1) * D_out;
       T* d2 = plr_jac + (s_dst * 3 + 2) * D_out;
 
-      if ((D_out & (kW - 1)) == 0 &&
-          ((reinterpret_cast<std::uintptr_t>(ev_p) | reinterpret_cast<std::uintptr_t>(s0) |
-            reinterpret_cast<std::uintptr_t>(d0)) &
-           15u) == 0u) {
+      if ((D_out & (kW - 1)) == 0 && ((reinterpret_cast<std::uintptr_t>(ev_p) | reinterpret_cast<std::uintptr_t>(s0) |
+                                       reinterpret_cast<std::uintptr_t>(d0)) &
+                                      15u) == 0u) {
         const std::size_t nv = D_out / kW;
         for (std::size_t v = static_cast<std::size_t>(lane); v < nv; v += 32) {
           const Vec ev = detail::ldg_t(reinterpret_cast<const Vec*>(ev_p) + v);
@@ -1692,10 +1684,10 @@ __global__ void fuse_env_lr_self_inplace_kernel(std::size_t bn_all,
                                                 T* __restrict__ plr_val,
                                                 T* __restrict__ plr_lap,
                                                 T* __restrict__ plr_jac) {
-  const std::size_t bi =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const std::size_t bi = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  if (bi >= bn_all) return;
+  if (bi >= bn_all)
+    return;
 
   T* pv_p = plr_val + bi * D_out;
   T* pl_p = plr_lap + bi * D_out;
@@ -1713,15 +1705,13 @@ __global__ void fuse_env_lr_self_inplace_kernel(std::size_t bn_all,
     const T pv = pv_p[m], pl = pl_p[m];
     const T pg0 = pg0_p[m], pg1 = pg1_p[m], pg2 = pg2_p[m];
     const T ev = detail::ldg_t(ev_p + m), el = detail::ldg_t(el_p + m);
-    const T eg0 = detail::ldg_t(eg0_p + m), eg1 = detail::ldg_t(eg1_p + m),
-            eg2 = detail::ldg_t(eg2_p + m);
+    const T eg0 = detail::ldg_t(eg0_p + m), eg1 = detail::ldg_t(eg1_p + m), eg2 = detail::ldg_t(eg2_p + m);
 
     pv_p[m] = pv * ev;
     pg0_p[m] = fir_math::fma_t(pg0, ev, pv * eg0);
     pg1_p[m] = fir_math::fma_t(pg1, ev, pv * eg1);
     pg2_p[m] = fir_math::fma_t(pg2, ev, pv * eg2);
-    pl_p[m] = fir_math::fma_t(pl, ev,
-                              fir_math::fma_t(pv, el, T(2) * (pg0 * eg0 + pg1 * eg1 + pg2 * eg2)));
+    pl_p[m] = fir_math::fma_t(pl, ev, fir_math::fma_t(pv, el, T(2) * (pg0 * eg0 + pg1 * eg1 + pg2 * eg2)));
   }
 }
 
@@ -1734,13 +1724,12 @@ __global__ void fuse_env_lr_inplace_nb_kernel(std::size_t E_dir_total,
                                               const int* __restrict__ ee_edge_src,
                                               ConstDeviceJetView<T> env_lr_5p,
                                               T* __restrict__ plr_jac) {
-  const std::size_t p =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const std::size_t p = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  if (p >= E_dir_total) return;
+  if (p >= E_dir_total)
+    return;
 
-  const std::size_t bi = static_cast<std::size_t>(ee_edge_w[p]) * ne +
-                         static_cast<std::size_t>(ee_edge_src[p]);
+  const std::size_t bi = static_cast<std::size_t>(ee_edge_w[p]) * ne + static_cast<std::size_t>(ee_edge_src[p]);
   const T* ev_p = env_lr_5p.val_ptr(bi);
   const std::size_t s = bn_all + p;
   T* j0 = plr_jac + (s * 3 + 0) * D_out;
@@ -1750,8 +1739,7 @@ __global__ void fuse_env_lr_inplace_nb_kernel(std::size_t E_dir_total,
   using Vec = typename detail::Vec128Trait<T>::Vec;
   constexpr std::size_t kW = detail::Vec128Trait<T>::kWidth;
   if ((D_out & (kW - 1)) == 0 &&
-      ((reinterpret_cast<std::uintptr_t>(ev_p) | reinterpret_cast<std::uintptr_t>(j0)) & 15u) ==
-          0u) {
+      ((reinterpret_cast<std::uintptr_t>(ev_p) | reinterpret_cast<std::uintptr_t>(j0)) & 15u) == 0u) {
     const std::size_t nv = D_out / kW;
     for (std::size_t v = static_cast<std::size_t>(lane); v < nv; v += 32) {
       const Vec ev = detail::ldg_t(reinterpret_cast<const Vec*>(ev_p) + v);
@@ -1801,21 +1789,20 @@ inline void launch_project_and_fuse_orbital_lr_sparse(CudaContext& ctx,
   const std::size_t d_a = a_sparse.C;
   const std::size_t D_out = plr_sparse.C;
   const std::size_t bn_all = B_c * ne;
-  if (B_c == 0 || n_el == 0 || D_out == 0) return;
+  if (B_c == 0 || n_el == 0 || D_out == 0)
+    return;
 
   ScopedHighPrecisionMatmul high_prec(ctx);
 
   if (single_channel) {
     launch_sparse_linear_jet<T>(ctx, a_sparse, W_lr, nullptr, plr_sparse);
-    fuse_env_lr_self_inplace_kernel<T>
-        <<<static_cast<unsigned int>((bn_all * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
-            bn_all, D_out, env_lr_5p, plr_sparse.val, plr_sparse.lap, plr_sparse.jac);
+    fuse_env_lr_self_inplace_kernel<T><<<static_cast<unsigned int>((bn_all * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
+        bn_all, D_out, env_lr_5p, plr_sparse.val, plr_sparse.lap, plr_sparse.jac);
     FERMINET_CUDA_LAUNCH_CHECK();
     if (g.E_dir_total > 0) {
       fuse_env_lr_inplace_nb_kernel<T>
           <<<static_cast<unsigned int>((g.E_dir_total * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
-              g.E_dir_total, ne, D_out, bn_all, g.ee_edge_w, g.ee_edge_src, env_lr_5p,
-              plr_sparse.jac);
+              g.E_dir_total, ne, D_out, bn_all, g.ee_edge_w, g.ee_edge_src, env_lr_5p, plr_sparse.jac);
       FERMINET_CUDA_LAUNCH_CHECK();
     }
     return;
@@ -1826,9 +1813,8 @@ inline void launch_project_and_fuse_orbital_lr_sparse(CudaContext& ctx,
   const std::size_t ch_bn = B_c * n_el;
   std::size_t* ch_cnt = arena.alloc<std::size_t>(B_c);
   std::size_t* ch_off = arena.alloc<std::size_t>(B_c + 1);
-  count_spin_ch_edges_per_walker_kernel<<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0,
-                                          ctx.stream()>>>(B_c, ne, row_off, n_el, g.ee_row_ptr,
-                                                          ch_cnt);
+  count_spin_ch_edges_per_walker_kernel<<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
+      B_c, ne, row_off, n_el, g.ee_row_ptr, ch_cnt);
   FERMINET_CUDA_LAUNCH_CHECK();
   fir_nbr::exclusive_scan_size_t(ctx, arena, ch_cnt, ch_off, B_c);
 
@@ -1841,8 +1827,8 @@ inline void launch_project_and_fuse_orbital_lr_sparse(CudaContext& ctx,
       E_ch = 0;
     } else {
       std::size_t* h_tot = ctx.staging_ptr<std::size_t>(1);
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_tot, ch_off + B_c, sizeof(std::size_t),
-                                          cudaMemcpyDeviceToHost, ctx.stream()));
+      FERMINET_CUDA_CHECK(
+          cudaMemcpyAsync(h_tot, ch_off + B_c, sizeof(std::size_t), cudaMemcpyDeviceToHost, ctx.stream()));
       ctx.synchronize();
       E_ch = *h_tot;
     }
@@ -1861,16 +1847,15 @@ inline void launch_project_and_fuse_orbital_lr_sparse(CudaContext& ctx,
 
   gather_spin_ch_sparse_val_lap_jac_kernel<T>
       <<<static_cast<unsigned int>((ch_bn * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
-          B_c, ne, row_off, n_el, d_a, g.ee_row_ptr, ch_off, a_sparse.val, a_sparse.lap,
-          a_sparse.jac, a_ch_val, a_ch_lap, a_ch_jac, ch_bn);
+          B_c, ne, row_off, n_el, d_a, g.ee_row_ptr, ch_off, a_sparse.val, a_sparse.lap, a_sparse.jac, a_ch_val,
+          a_ch_lap, a_ch_jac, ch_bn);
   FERMINET_CUDA_LAUNCH_CHECK();
   if (E_ch > 0) {
     const std::size_t avg_e = E_ch / std::max<std::size_t>(1, B_c) + 1;
     const unsigned int gy = static_cast<unsigned int>(std::min<std::size_t>(B_c, 65535));
     const std::size_t max_gx = (B_c >= 64) ? 16 : 64;
     const unsigned int gx = static_cast<unsigned int>(std::min<std::size_t>(
-        max_gx,
-        std::max<std::size_t>(1, (avg_e * 3 * d_a / detail::Vec128Trait<T>::kWidth + 255) / 256)));
+        max_gx, std::max<std::size_t>(1, (avg_e * 3 * d_a / detail::Vec128Trait<T>::kWidth + 255) / 256)));
     gather_spin_ch_sparse_nb_jac_kernel<T><<<dim3(gx, gy), 256, 0, ctx.stream()>>>(
         B_c, ne, row_off, n_el, d_a, bn_all, ch_bn, g.ee_row_ptr, ch_off, a_sparse.jac, a_ch_jac);
     FERMINET_CUDA_LAUNCH_CHECK();
@@ -1884,19 +1869,18 @@ inline void launch_project_and_fuse_orbital_lr_sparse(CudaContext& ctx,
   blas::gemm<T>(ctx, ConstDeviceMatrixView<T>(a_ch_base, 2 * ch_bn + 3 * S_ch, d_a), W_lr,
                 DeviceMatrixView<T>(olr_base, 2 * ch_bn + 3 * S_ch, D_out));
 
-  scatter_fuse_env_lr_self_kernel<T>
-      <<<static_cast<unsigned int>((ch_bn * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
-          B_c, ne, row_off, n_el, D_out, olr_val, olr_lap, olr_jac, env_lr_5p, plr_sparse.val,
-          plr_sparse.lap, plr_sparse.jac);
+  scatter_fuse_env_lr_self_kernel<T><<<static_cast<unsigned int>((ch_bn * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
+      B_c, ne, row_off, n_el, D_out, olr_val, olr_lap, olr_jac, env_lr_5p, plr_sparse.val, plr_sparse.lap,
+      plr_sparse.jac);
   FERMINET_CUDA_LAUNCH_CHECK();
   if (E_ch > 0) {
     const std::size_t avg_e = E_ch / std::max<std::size_t>(1, B_c) + 1;
     const unsigned int gy = static_cast<unsigned int>(std::min<std::size_t>(B_c, 65535));
-    const unsigned int gx = static_cast<unsigned int>(
-        std::min<std::size_t>(64, std::max<std::size_t>(1, (avg_e + 3) / 4)));
-    scatter_fuse_env_lr_nb_kernel<T><<<dim3(gx, gy), 128, 0, ctx.stream()>>>(
-        B_c, ne, row_off, n_el, D_out, bn_all, ch_bn, g.ee_row_ptr, g.ee_edge_src, ch_off, olr_jac,
-        env_lr_5p, plr_sparse.jac);
+    const unsigned int gx =
+        static_cast<unsigned int>(std::min<std::size_t>(64, std::max<std::size_t>(1, (avg_e + 3) / 4)));
+    scatter_fuse_env_lr_nb_kernel<T><<<dim3(gx, gy), 128, 0, ctx.stream()>>>(B_c, ne, row_off, n_el, D_out, bn_all,
+                                                                             ch_bn, g.ee_row_ptr, g.ee_edge_src, ch_off,
+                                                                             olr_jac, env_lr_5p, plr_sparse.jac);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
@@ -1912,7 +1896,8 @@ __global__ void pack_pair_w_cat_kernel(std::size_t H,
                                        const T* __restrict__ W_src,
                                        T* __restrict__ W_cat_dst) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= fir_math::kPairFeatDim * H) return;
+  if (idx >= fir_math::kPairFeatDim * H)
+    return;
   const std::size_t h = idx % H;
   const std::size_t m = idx / H;
   W_cat_dst[m * (num_layers_attn * H) + layer_idx * H + h] = W_src[idx];
@@ -1928,12 +1913,11 @@ inline T* build_pair_w_cat(CudaContext& ctx,
   const std::size_t stride = n_attn * H;
   T* W_cat = arena.alloc<T>(fir_math::kPairFeatDim * stride);
   const unsigned int blks = static_cast<unsigned int>((fir_math::kPairFeatDim * H + 255) / 256);
-  pack_pair_w_cat_kernel<T><<<blks, 256, 0, ctx.stream()>>>(
-      H, n_attn, 0, P + lay.attn_l0.pair_w.off_w, W_cat);
+  pack_pair_w_cat_kernel<T><<<blks, 256, 0, ctx.stream()>>>(H, n_attn, 0, P + lay.attn_l0.pair_w.off_w, W_cat);
   FERMINET_CUDA_LAUNCH_CHECK();
   for (std::size_t d = 0; d < lay.dense_attn.size(); ++d) {
-    pack_pair_w_cat_kernel<T><<<blks, 256, 0, ctx.stream()>>>(
-        H, n_attn, 1 + d, P + lay.dense_attn[d].pair_w.off_w, W_cat);
+    pack_pair_w_cat_kernel<T>
+        <<<blks, 256, 0, ctx.stream()>>>(H, n_attn, 1 + d, P + lay.dense_attn[d].pair_w.off_w, W_cat);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
   return W_cat;
@@ -1951,40 +1935,40 @@ namespace attn_pv_detail {
 // - `fast_exp_t<T>` (`__expf` MUFU.EX2 in FP32, exact `exp` in FP64)
 // - 4-neighbor unrolled `Vec2` (`float2`/`double2`) register `o_r` for exact `d_v == 64`!
 template <typename T, bool IsCsr, int kVChunks, bool ExactQk8, bool ExactV64Vec = false>
-__global__ __launch_bounds__(128, std::is_same_v<T, float> ? 4 : 2)
-void fir_attn_primal_fast_kernel(std::size_t B_c,
-                                 std::size_t ne,
-                                 std::size_t H,
-                                 std::size_t runtime_d_qk,
-                                 std::size_t d_v,
-                                 std::size_t ee_nbr_cap,
-                                 std::size_t ee_upair_cap,
-                                 std::size_t B_stride,
-                                 std::size_t B_col0,
-                                 std::size_t cap_deg,
-                                 bool accum_out,
-                                 const int* __restrict__ ee_nbr_cnt,
-                                 const int* __restrict__ ee_nbr_idx,
-                                 const int* __restrict__ ee_nbr_to_upair,
-                                 const std::size_t* __restrict__ ee_row_ptr,
-                                 const int* __restrict__ ee_col_idx,
-                                 const std::size_t* __restrict__ ee_edge_to_upair,
-                                 const T* __restrict__ Q,
-                                 const T* __restrict__ K,
-                                 const T* __restrict__ V,
-                                 const T* __restrict__ B_u,
-                                 const T* __restrict__ c_val_u,
-                                 T* __restrict__ O_out,
-                                 T* __restrict__ alpha_self_out,
-                                 T* __restrict__ alpha_edge_out,
-                                 T* __restrict__ edivz_edge_out) {
+__global__ __launch_bounds__(128, std::is_same_v<T, float> ? 4 : 2) void fir_attn_primal_fast_kernel(
+    std::size_t B_c,
+    std::size_t ne,
+    std::size_t H,
+    std::size_t runtime_d_qk,
+    std::size_t d_v,
+    std::size_t ee_nbr_cap,
+    std::size_t ee_upair_cap,
+    std::size_t B_stride,
+    std::size_t B_col0,
+    std::size_t cap_deg,
+    bool accum_out,
+    const int* __restrict__ ee_nbr_cnt,
+    const int* __restrict__ ee_nbr_idx,
+    const int* __restrict__ ee_nbr_to_upair,
+    const std::size_t* __restrict__ ee_row_ptr,
+    const int* __restrict__ ee_col_idx,
+    const std::size_t* __restrict__ ee_edge_to_upair,
+    const T* __restrict__ Q,
+    const T* __restrict__ K,
+    const T* __restrict__ V,
+    const T* __restrict__ B_u,
+    const T* __restrict__ c_val_u,
+    T* __restrict__ O_out,
+    T* __restrict__ alpha_self_out,
+    T* __restrict__ alpha_edge_out,
+    T* __restrict__ edivz_edge_out) {
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int sg = lane >> 3;  // 0..3
   const int sr = lane & 7;   // 0..7
-  const std::size_t warp_id =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
-  if (warp_id >= B_c * ne * H) return;
+  const std::size_t warp_id = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  if (warp_id >= B_c * ne * H)
+    return;
 
   // `(b, h)`-grouped warp mapping: adjacent warps in a CTA share `K[b,:,h,:]` & `V[b,:,h,:]` in L1!
   const int d_qk = ExactQk8 ? 8 : static_cast<int>(runtime_d_qk);
@@ -2000,8 +1984,7 @@ void fir_attn_primal_fast_kernel(std::size_t B_c,
   const std::size_t h_dv = h * d_v;
 
   extern __shared__ unsigned char smem_raw[];
-  const std::size_t per_warp_bytes =
-      ((8 + 2 * cap_deg) * sizeof(T) + cap_deg * sizeof(int) + 7) & ~std::size_t(7);
+  const std::size_t per_warp_bytes = ((8 + 2 * cap_deg) * sizeof(T) + cap_deg * sizeof(int) + 7) & ~std::size_t(7);
   unsigned char* w_raw = smem_raw + static_cast<std::size_t>(wid) * per_warp_bytes;
   T* s_qi = reinterpret_cast<T*>(w_raw);
   T* s_a = s_qi + 8;
@@ -2060,7 +2043,8 @@ void fir_attn_primal_fast_kernel(std::size_t B_c,
         j_t = nbr_i[s];
         const int u_loc = u_map[s];
         valid_u = (u_loc >= 0 && u_loc < static_cast<int>(ee_upair_cap));
-        if (valid_u) ug = u_base + static_cast<std::size_t>(u_loc);
+        if (valid_u)
+          ug = u_base + static_cast<std::size_t>(u_loc);
       }
       if (valid_u) {
         b_t = detail::ldg_t(B_u + ug * B_stride + B_col0 + h);
@@ -2088,9 +2072,11 @@ void fir_attn_primal_fast_kernel(std::size_t B_c,
       dot = detail::subwarp8_sum<T>(dot);
       if (sr == 0 && valid_t) {
         const T ell = dot + bc;
-        if (cc > T(0) && ell > max_loc) max_loc = ell;
+        if (cc > T(0) && ell > max_loc)
+          max_loc = ell;
         const int s_cur = s0 + t_sg;
-        if (s_cur < n_cached) s_a[s_cur] = ell;
+        if (s_cur < n_cached)
+          s_a[s_cur] = ell;
       }
     }
   }
@@ -2107,7 +2093,8 @@ void fir_attn_primal_fast_kernel(std::size_t B_c,
     const T e_s = (c_s > T(0)) ? detail::fast_exp_t<T>(s_a[s] - m_i) : T(0);
     const T w_s = c_s * e_s;
     s_a[s] = w_s;
-    if (save_edivz) s_c[s] = e_s;
+    if (save_edivz)
+      s_c[s] = e_s;
     z_loc += w_s;
   }
   if (deg > n_cached) {
@@ -2128,7 +2115,8 @@ void fir_attn_primal_fast_kernel(std::size_t B_c,
           j = nbr_i[s];
           const int u_loc = u_map[s];
           valid_u = (u_loc >= 0 && u_loc < static_cast<int>(ee_upair_cap));
-          if (valid_u) ug = u_base + static_cast<std::size_t>(u_loc);
+          if (valid_u)
+            ug = u_base + static_cast<std::size_t>(u_loc);
         }
         if (ExactQk8 || sr < d_qk) {
           const T* kj = K + (b_ne + static_cast<std::size_t>(j)) * d_qk_all + h_dqk;
@@ -2139,7 +2127,8 @@ void fir_attn_primal_fast_kernel(std::size_t B_c,
       if (sr == 0 && valid_s) {
         const T bij = valid_u ? detail::ldg_t(B_u + ug * B_stride + B_col0 + h) : T(0);
         const T cij = valid_u ? detail::ldg_t(c_val_u + ug) : T(0);
-        if (cij > T(0)) z_loc += cij * detail::fast_exp_t<T>((dot + bij) - m_i);
+        if (cij > T(0))
+          z_loc += cij * detail::fast_exp_t<T>((dot + bij) - m_i);
       }
     }
   }
@@ -2152,11 +2141,12 @@ void fir_attn_primal_fast_kernel(std::size_t B_c,
     const T a_s = s_a[s] * inv_Z;
     s_a[s] = a_s;
     if (alpha_edge_out != nullptr || save_edivz) {
-      const std::size_t e_off =
-          IsCsr ? ((p0 + static_cast<std::size_t>(s)) * H + h)
-                : ((bi * ee_nbr_cap + static_cast<std::size_t>(s)) * H + h);
-      if (alpha_edge_out != nullptr) alpha_edge_out[e_off] = a_s;
-      if (save_edivz) edivz_edge_out[e_off] = s_c[s] * inv_Z;
+      const std::size_t e_off = IsCsr ? ((p0 + static_cast<std::size_t>(s)) * H + h)
+                                      : ((bi * ee_nbr_cap + static_cast<std::size_t>(s)) * H + h);
+      if (alpha_edge_out != nullptr)
+        alpha_edge_out[e_off] = a_s;
+      if (save_edivz)
+        edivz_edge_out[e_off] = s_c[s] * inv_Z;
     }
   }
   __syncwarp();
@@ -2188,10 +2178,10 @@ void fir_attn_primal_fast_kernel(std::size_t B_c,
       const auto v1 = detail::ldg_v2<T>(vj1, lane);
       const auto v2 = detail::ldg_v2<T>(vj2, lane);
       const auto v3 = detail::ldg_v2<T>(vj3, lane);
-      o_r[0] = fir_math::fma_t(
-          a3, v3.x, fir_math::fma_t(a2, v2.x, fir_math::fma_t(a1, v1.x, fir_math::fma_t(a0, v0.x, o_r[0]))));
-      o_r[1] = fir_math::fma_t(
-          a3, v3.y, fir_math::fma_t(a2, v2.y, fir_math::fma_t(a1, v1.y, fir_math::fma_t(a0, v0.y, o_r[1]))));
+      o_r[0] = fir_math::fma_t(a3, v3.x,
+                               fir_math::fma_t(a2, v2.x, fir_math::fma_t(a1, v1.x, fir_math::fma_t(a0, v0.x, o_r[0]))));
+      o_r[1] = fir_math::fma_t(a3, v3.y,
+                               fir_math::fma_t(a2, v2.y, fir_math::fma_t(a1, v1.y, fir_math::fma_t(a0, v0.y, o_r[1]))));
     } else {
 #pragma unroll
       for (int k = 0; k < kVChunks; ++k) {
@@ -2199,9 +2189,9 @@ void fir_attn_primal_fast_kernel(std::size_t B_c,
         if (c < d_v) {
           o_r[k] = fir_math::fma_t(
               a3, detail::ldg_t(vj3 + c),
-              fir_math::fma_t(a2, detail::ldg_t(vj2 + c),
-                              fir_math::fma_t(a1, detail::ldg_t(vj1 + c),
-                                              fir_math::fma_t(a0, detail::ldg_t(vj0 + c), o_r[k]))));
+              fir_math::fma_t(
+                  a2, detail::ldg_t(vj2 + c),
+                  fir_math::fma_t(a1, detail::ldg_t(vj1 + c), fir_math::fma_t(a0, detail::ldg_t(vj0 + c), o_r[k]))));
         }
       }
     }
@@ -2217,7 +2207,8 @@ void fir_attn_primal_fast_kernel(std::size_t B_c,
 #pragma unroll
       for (int k = 0; k < kVChunks; ++k) {
         const std::size_t c = static_cast<std::size_t>(lane + k * 32);
-        if (c < d_v) o_r[k] = fir_math::fma_t(a0, detail::ldg_t(vj0 + c), o_r[k]);
+        if (c < d_v)
+          o_r[k] = fir_math::fma_t(a0, detail::ldg_t(vj0 + c), o_r[k]);
       }
     }
   }
@@ -2239,7 +2230,8 @@ void fir_attn_primal_fast_kernel(std::size_t B_c,
       const int u_loc = u_map[s_ov];
       e_off = (bi * ee_nbr_cap + static_cast<std::size_t>(s_ov)) * H + h;
       valid_u = (u_loc >= 0 && u_loc < static_cast<int>(ee_upair_cap));
-      if (valid_u) ug = u_base + static_cast<std::size_t>(u_loc);
+      if (valid_u)
+        ug = u_base + static_cast<std::size_t>(u_loc);
     }
     const T* kj = K + (b_ne + static_cast<std::size_t>(j)) * d_qk_all + h_dqk;
     T dot = (lane < 8 && (ExactQk8 || lane < d_qk)) ? (s_qi[lane] * detail::ldg_t(kj + lane)) : T(0);
@@ -2249,8 +2241,10 @@ void fir_attn_primal_fast_kernel(std::size_t B_c,
     const T edivz = detail::fast_exp_t<T>((dot + bij) - m_i) * inv_Z;
     const T a_ov = cij * edivz;
     if (lane == 0) {
-      if (alpha_edge_out != nullptr) alpha_edge_out[e_off] = a_ov;
-      if (save_edivz) edivz_edge_out[e_off] = edivz;
+      if (alpha_edge_out != nullptr)
+        alpha_edge_out[e_off] = a_ov;
+      if (save_edivz)
+        edivz_edge_out[e_off] = edivz;
     }
     const T* vj = V_bh + static_cast<std::size_t>(j) * d_a;
     if constexpr (ExactV64Vec) {
@@ -2261,7 +2255,8 @@ void fir_attn_primal_fast_kernel(std::size_t B_c,
 #pragma unroll
       for (int k = 0; k < kVChunks; ++k) {
         const std::size_t c = static_cast<std::size_t>(lane + k * 32);
-        if (c < d_v) o_r[k] = fir_math::fma_t(a_ov, detail::ldg_t(vj + c), o_r[k]);
+        if (c < d_v)
+          o_r[k] = fir_math::fma_t(a_ov, detail::ldg_t(vj + c), o_r[k]);
       }
     }
   }
@@ -2315,9 +2310,9 @@ __global__ void fir_attn_primal_general_kernel(std::size_t B_c,
                                                T* __restrict__ edivz_edge_out) {
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  const std::size_t warp_id =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
-  if (warp_id >= B_c * ne * H) return;
+  const std::size_t warp_id = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  if (warp_id >= B_c * ne * H)
+    return;
 
   const std::size_t h = warp_id % H;
   const std::size_t bi = warp_id / H;
@@ -2368,7 +2363,8 @@ __global__ void fir_attn_primal_general_kernel(std::size_t B_c,
       j = nbr_i[s];
       const int u_loc = u_map[s];
       valid_u = (u_loc >= 0 && u_loc < static_cast<int>(ee_upair_cap));
-      if (valid_u) ug = u_base + static_cast<std::size_t>(u_loc);
+      if (valid_u)
+        ug = u_base + static_cast<std::size_t>(u_loc);
     }
     const T* kj = K + (b * ne + static_cast<std::size_t>(j)) * d_qk_all + h * d_qk;
     T dot = T(0);
@@ -2380,7 +2376,8 @@ __global__ void fir_attn_primal_general_kernel(std::size_t B_c,
       const T bij = valid_u ? detail::ldg_t(B_u + ug * B_stride + B_col0 + h) : T(0);
       const T cij = valid_u ? detail::ldg_t(c_val_u + ug) : T(0);
       const T ell = dot + bij;
-      if (cij > T(0) && ell > max_loc) max_loc = ell;
+      if (cij > T(0) && ell > max_loc)
+        max_loc = ell;
       if (s < n_cached) {
         s_a[s] = ell;
         s_c[s] = cij;
@@ -2398,7 +2395,8 @@ __global__ void fir_attn_primal_general_kernel(std::size_t B_c,
     const T e_s = (c_s > T(0)) ? fir_math::exp_t(s_a[s] - m_i) : T(0);
     const T w_s = c_s * e_s;
     s_a[s] = w_s;
-    if (save_edivz) s_c[s] = e_s;
+    if (save_edivz)
+      s_c[s] = e_s;
     z_loc += w_s;
   }
   for (int s = n_cached; s < deg; ++s) {
@@ -2414,7 +2412,8 @@ __global__ void fir_attn_primal_general_kernel(std::size_t B_c,
       j = nbr_i[s];
       const int u_loc = u_map[s];
       valid_u = (u_loc >= 0 && u_loc < static_cast<int>(ee_upair_cap));
-      if (valid_u) ug = u_base + static_cast<std::size_t>(u_loc);
+      if (valid_u)
+        ug = u_base + static_cast<std::size_t>(u_loc);
     }
     const T* kj = K + (b * ne + static_cast<std::size_t>(j)) * d_qk_all + h * d_qk;
     T dot = T(0);
@@ -2425,7 +2424,8 @@ __global__ void fir_attn_primal_general_kernel(std::size_t B_c,
     if (lane == 0) {
       const T bij = valid_u ? detail::ldg_t(B_u + ug * B_stride + B_col0 + h) : T(0);
       const T cij = valid_u ? detail::ldg_t(c_val_u + ug) : T(0);
-      if (cij > T(0)) z_loc += cij * fir_math::exp_t((dot + bij) - m_i);
+      if (cij > T(0))
+        z_loc += cij * fir_math::exp_t((dot + bij) - m_i);
     }
   }
   const T inv_Z = T(1) / fir_math::warp_sum<T>(z_loc);
@@ -2436,11 +2436,12 @@ __global__ void fir_attn_primal_general_kernel(std::size_t B_c,
   for (int s = lane; s < n_cached; s += 32) {
     const T a_s = s_a[s] * inv_Z;
     s_a[s] = a_s;
-    const std::size_t e_off =
-        IsCsr ? ((p0 + static_cast<std::size_t>(s)) * H + h)
-              : ((bi * ee_nbr_cap + static_cast<std::size_t>(s)) * H + h);
-    if (alpha_edge_out != nullptr) alpha_edge_out[e_off] = a_s;
-    if (save_edivz) edivz_edge_out[e_off] = s_c[s] * inv_Z;
+    const std::size_t e_off = IsCsr ? ((p0 + static_cast<std::size_t>(s)) * H + h)
+                                    : ((bi * ee_nbr_cap + static_cast<std::size_t>(s)) * H + h);
+    if (alpha_edge_out != nullptr)
+      alpha_edge_out[e_off] = a_s;
+    if (save_edivz)
+      edivz_edge_out[e_off] = s_c[s] * inv_Z;
   }
   __syncwarp();
 
@@ -2469,7 +2470,8 @@ __global__ void fir_attn_primal_general_kernel(std::size_t B_c,
         } else {
           const int u_loc = u_map[s];
           valid_u = (u_loc >= 0 && u_loc < static_cast<int>(ee_upair_cap));
-          if (valid_u) ug = u_base + static_cast<std::size_t>(u_loc);
+          if (valid_u)
+            ug = u_base + static_cast<std::size_t>(u_loc);
         }
         const T* kj = K + (b * ne + static_cast<std::size_t>(j)) * d_qk_all + h * d_qk;
         T dot = T(0);
@@ -2482,19 +2484,24 @@ __global__ void fir_attn_primal_general_kernel(std::size_t B_c,
         const T edivz = fir_math::exp_t((dot + bij) - m_i) * inv_Z;
         a_s = cij * edivz;
         if (c0 == 0 && lane == 0) {
-          const std::size_t e_off =
-              IsCsr ? ((p0 + static_cast<std::size_t>(s)) * H + h)
-                    : ((bi * ee_nbr_cap + static_cast<std::size_t>(s)) * H + h);
-          if (alpha_edge_out != nullptr) alpha_edge_out[e_off] = a_s;
-          if (save_edivz) edivz_edge_out[e_off] = edivz;
+          const std::size_t e_off = IsCsr ? ((p0 + static_cast<std::size_t>(s)) * H + h)
+                                          : ((bi * ee_nbr_cap + static_cast<std::size_t>(s)) * H + h);
+          if (alpha_edge_out != nullptr)
+            alpha_edge_out[e_off] = a_s;
+          if (save_edivz)
+            edivz_edge_out[e_off] = edivz;
         }
       }
       const T* vj = V + (b * ne + static_cast<std::size_t>(j)) * d_a + h * d_v;
-      if (c_a < d_v) o0 = fir_math::fma_t(a_s, detail::ldg_t(vj + c_a), o0);
-      if (c_b < d_v) o1 = fir_math::fma_t(a_s, detail::ldg_t(vj + c_b), o1);
+      if (c_a < d_v)
+        o0 = fir_math::fma_t(a_s, detail::ldg_t(vj + c_a), o0);
+      if (c_b < d_v)
+        o1 = fir_math::fma_t(a_s, detail::ldg_t(vj + c_b), o1);
     }
-    if (c_a < d_v) o_dst[c_a] = accum_out ? (o_dst[c_a] + o0) : o0;
-    if (c_b < d_v) o_dst[c_b] = accum_out ? (o_dst[c_b] + o1) : o1;
+    if (c_a < d_v)
+      o_dst[c_a] = accum_out ? (o_dst[c_a] + o0) : o0;
+    if (c_b < d_v)
+      o_dst[c_b] = accum_out ? (o_dst[c_b] + o1) : o1;
   }
 }
 
@@ -2504,43 +2511,43 @@ __global__ void fir_attn_primal_general_kernel(std::size_t B_c,
 // - Caches `s_da`, `s_a`, `s_j` in SMEM (eliminates 2nd pass over `V`/`nbr_i`/`alpha_edge` for `deg <= 256`!)
 // - 8-lane subwarp 4-neighbor parallel `dQ` in registers + `edivz_edge == nullptr` recovery via `c_val_u`
 template <typename T, bool IsCsr, int kVChunks, bool ExactQk8, bool ExactV64Vec = false>
-__global__ __launch_bounds__(128, std::is_same_v<T, float> ? 4 : 2)
-void fir_attn_vjp_q_fast_kernel(std::size_t B_c,
-                                std::size_t ne,
-                                std::size_t H,
-                                std::size_t runtime_d_qk,
-                                std::size_t d_v,
-                                std::size_t ee_nbr_cap,
-                                std::size_t ee_upair_cap,
-                                std::size_t B_stride,
-                                std::size_t B_col0,
-                                std::size_t cap_deg,
-                                T inv_sqrt_qk,
-                                const int* __restrict__ ee_nbr_cnt,
-                                const int* __restrict__ ee_nbr_idx,
-                                const int* __restrict__ ee_nbr_to_upair,
-                                const std::size_t* __restrict__ ee_row_ptr,
-                                const int* __restrict__ ee_col_idx,
-                                const std::size_t* __restrict__ ee_edge_to_upair,
-                                const T* __restrict__ K,
-                                const T* __restrict__ V,
-                                const T* __restrict__ dO,
-                                const T* __restrict__ alpha_self,
-                                const T* __restrict__ alpha_edge,
-                                const T* __restrict__ edivz_edge,
-                                const T* __restrict__ c_val_u,
-                                T* __restrict__ dQ_out,
-                                T* __restrict__ dl_self_out,
-                                T* __restrict__ dl_edge_out,
-                                T* __restrict__ dB_u_acc,
-                                T* __restrict__ dc_u_acc) {
+__global__ __launch_bounds__(128, std::is_same_v<T, float> ? 4 : 2) void fir_attn_vjp_q_fast_kernel(
+    std::size_t B_c,
+    std::size_t ne,
+    std::size_t H,
+    std::size_t runtime_d_qk,
+    std::size_t d_v,
+    std::size_t ee_nbr_cap,
+    std::size_t ee_upair_cap,
+    std::size_t B_stride,
+    std::size_t B_col0,
+    std::size_t cap_deg,
+    T inv_sqrt_qk,
+    const int* __restrict__ ee_nbr_cnt,
+    const int* __restrict__ ee_nbr_idx,
+    const int* __restrict__ ee_nbr_to_upair,
+    const std::size_t* __restrict__ ee_row_ptr,
+    const int* __restrict__ ee_col_idx,
+    const std::size_t* __restrict__ ee_edge_to_upair,
+    const T* __restrict__ K,
+    const T* __restrict__ V,
+    const T* __restrict__ dO,
+    const T* __restrict__ alpha_self,
+    const T* __restrict__ alpha_edge,
+    const T* __restrict__ edivz_edge,
+    const T* __restrict__ c_val_u,
+    T* __restrict__ dQ_out,
+    T* __restrict__ dl_self_out,
+    T* __restrict__ dl_edge_out,
+    T* __restrict__ dB_u_acc,
+    T* __restrict__ dc_u_acc) {
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int sg = lane >> 3;
   const int sr = lane & 7;
-  const std::size_t warp_id =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
-  if (warp_id >= B_c * ne * H) return;
+  const std::size_t warp_id = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  if (warp_id >= B_c * ne * H)
+    return;
 
   const int d_qk = ExactQk8 ? 8 : static_cast<int>(runtime_d_qk);
   const std::size_t bh = warp_id / ne;
@@ -2555,8 +2562,7 @@ void fir_attn_vjp_q_fast_kernel(std::size_t B_c,
   const std::size_t h_dv = h * d_v;
 
   extern __shared__ unsigned char smem_raw[];
-  const std::size_t per_warp_bytes =
-      ((2 * cap_deg) * sizeof(T) + cap_deg * sizeof(int) + 7) & ~std::size_t(7);
+  const std::size_t per_warp_bytes = ((2 * cap_deg) * sizeof(T) + cap_deg * sizeof(int) + 7) & ~std::size_t(7);
   unsigned char* w_raw = smem_raw + static_cast<std::size_t>(wid) * per_warp_bytes;
   T* s_da = reinterpret_cast<T*>(w_raw);
   T* s_a = s_da + cap_deg;
@@ -2682,9 +2688,12 @@ void fir_attn_vjp_q_fast_kernel(std::size_t B_c,
           s_da[s0 + t + 2] = da2;
           s_da[s0 + t + 3] = da3;
         } else {
-          if (s0 + t + 0 < n_cached) s_da[s0 + t + 0] = da0;
-          if (s0 + t + 1 < n_cached) s_da[s0 + t + 1] = da1;
-          if (s0 + t + 2 < n_cached) s_da[s0 + t + 2] = da2;
+          if (s0 + t + 0 < n_cached)
+            s_da[s0 + t + 0] = da0;
+          if (s0 + t + 1 < n_cached)
+            s_da[s0 + t + 1] = da1;
+          if (s0 + t + 2 < n_cached)
+            s_da[s0 + t + 2] = da2;
         }
       }
     }
@@ -2700,13 +2709,15 @@ void fir_attn_vjp_q_fast_kernel(std::size_t B_c,
 #pragma unroll
         for (int k = 0; k < kVChunks; ++k) {
           const std::size_t c = static_cast<std::size_t>(lane + k * 32);
-          if (c < d_v) da0 = fir_math::fma_t(dO_r[k], detail::ldg_t(vj0 + c), da0);
+          if (c < d_v)
+            da0 = fir_math::fma_t(dO_r[k], detail::ldg_t(vj0 + c), da0);
         }
       }
       da0 = fir_math::warp_sum<T>(da0);
       if (lane == 0) {
         mu_acc = fir_math::fma_t(ac0, da0, mu_acc);
-        if (s0 + t < n_cached) s_da[s0 + t] = da0;
+        if (s0 + t < n_cached)
+          s_da[s0 + t] = da0;
       }
     }
   }
@@ -2740,19 +2751,22 @@ void fir_attn_vjp_q_fast_kernel(std::size_t B_c,
       }
       if constexpr (IsCsr) {
         const std::size_t p = p0 + static_cast<std::size_t>(s);
-        if (s >= n_cached) j_t = ee_col_idx[p];
+        if (s >= n_cached)
+          j_t = ee_col_idx[p];
         e_off = p * H + h;
         if (dB_u_acc != nullptr || need_dc) {
           ug = ee_edge_to_upair[p];
           valid_u = true;
         }
       } else {
-        if (s >= n_cached) j_t = nbr_i[s];
+        if (s >= n_cached)
+          j_t = nbr_i[s];
         e_off = (bi * ee_nbr_cap + static_cast<std::size_t>(s)) * H + h;
         if (dB_u_acc != nullptr || need_dc) {
           const int u_loc = u_map[s];
           valid_u = (u_loc >= 0 && u_loc < static_cast<int>(ee_upair_cap));
-          if (valid_u) ug = u_base + static_cast<std::size_t>(u_loc);
+          if (valid_u)
+            ug = u_base + static_cast<std::size_t>(u_loc);
         }
       }
       if (s >= n_cached) {
@@ -2772,11 +2786,13 @@ void fir_attn_vjp_q_fast_kernel(std::size_t B_c,
 #pragma unroll
           for (int k = 0; k < kVChunks; ++k) {
             const std::size_t c = static_cast<std::size_t>(lane + k * 32);
-            if (c < d_v) da_loc = fir_math::fma_t(dO_r[k], detail::ldg_t(vj + c), da_loc);
+            if (c < d_v)
+              da_loc = fir_math::fma_t(dO_r[k], detail::ldg_t(vj + c), da_loc);
           }
         }
         const T da_val = fir_math::warp_sum<T>(da_loc);
-        if (lane == t) da_t = da_val;
+        if (lane == t)
+          da_t = da_val;
       }
     }
 
@@ -2856,9 +2872,9 @@ __global__ void fir_attn_vjp_q_general_kernel(std::size_t B_c,
                                               T* __restrict__ dc_u_acc) {
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  const std::size_t warp_id =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
-  if (warp_id >= B_c * ne * H) return;
+  const std::size_t warp_id = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  if (warp_id >= B_c * ne * H)
+    return;
 
   const std::size_t h = warp_id % H;
   const std::size_t bi = warp_id / H;
@@ -2926,7 +2942,8 @@ __global__ void fir_attn_vjp_q_general_kernel(std::size_t B_c,
   }
   const T mu_i = __shfl_sync(fir_math::kFullMask, mu_acc, 0);
   const T dl_self = a_self * (da_self - mu_i);
-  if (lane == 0) dl_self_out[bi * H + h] = dl_self;
+  if (lane == 0)
+    dl_self_out[bi * H + h] = dl_self;
   __syncwarp();
 
   T* dq_dst = dQ_out + bi * d_qk_all + h * d_qk;
@@ -2962,7 +2979,8 @@ __global__ void fir_attn_vjp_q_general_kernel(std::size_t B_c,
         if (dB_u_acc != nullptr || need_dc) {
           const int u_loc = u_map[s];
           valid_u = (u_loc >= 0 && u_loc < static_cast<int>(ee_upair_cap));
-          if (valid_u) ug = u_base + static_cast<std::size_t>(u_loc);
+          if (valid_u)
+            ug = u_base + static_cast<std::size_t>(u_loc);
         }
       }
       if (s < n_cached) {
@@ -2981,7 +2999,8 @@ __global__ void fir_attn_vjp_q_general_kernel(std::size_t B_c,
           da_loc = fir_math::fma_t(detail::ldg_t(dOi + c), detail::ldg_t(vj + c), da_loc);
         }
         const T da_val = fir_math::warp_sum<T>(da_loc);
-        if (lane == t) da_t = da_val;
+        if (lane == t)
+          da_t = da_val;
       }
     }
 
@@ -3011,8 +3030,8 @@ __global__ void fir_attn_vjp_q_general_kernel(std::size_t B_c,
       s_dc_cta[wid * 32 + lane] = (s < deg && valid_u) ? dc_val : T(0);
       __syncthreads();
       if (wid == 0 && s < deg && valid_u) {
-        const T sum4 = s_dc_cta[0 * 32 + lane] + s_dc_cta[1 * 32 + lane] +
-                       s_dc_cta[2 * 32 + lane] + s_dc_cta[3 * 32 + lane];
+        const T sum4 =
+            s_dc_cta[0 * 32 + lane] + s_dc_cta[1 * 32 + lane] + s_dc_cta[2 * 32 + lane] + s_dc_cta[3 * 32 + lane];
         fir_math::atomic_add_t<T>(&dc_u_acc[ug], sum4);
       }
       __syncthreads();
@@ -3038,33 +3057,33 @@ __global__ void fir_attn_vjp_q_general_kernel(std::size_t B_c,
 // - `(b, h)`-grouped warp order (4x L1 cache reuse on `Q` & `dO`!)
 // - 4-neighbor unrolled `Vec2` (`float2`/`double2`) register `dv_r` + 4-nbr 8-lane subwarp `dk_sub`!
 template <typename T, bool IsCsr, int kVChunks, bool ExactQk8, bool ExactV64Vec = false>
-__global__ __launch_bounds__(128, std::is_same_v<T, float> ? 4 : 2)
-void fir_attn_vjp_kv_fast_kernel(std::size_t B_c,
-                                 std::size_t ne,
-                                 std::size_t H,
-                                 std::size_t runtime_d_qk,
-                                 std::size_t d_v,
-                                 std::size_t ee_nbr_cap,
-                                 const int* __restrict__ ee_nbr_cnt,
-                                 const int* __restrict__ ee_nbr_idx,
-                                 const int* __restrict__ ee_nbr_rev_slot,
-                                 const std::size_t* __restrict__ ee_row_ptr,
-                                 const int* __restrict__ ee_col_idx,
-                                 const std::size_t* __restrict__ ee_rev_edge,
-                                 const T* __restrict__ Q,
-                                 const T* __restrict__ dO,
-                                 const T* __restrict__ alpha_self,
-                                 const T* __restrict__ alpha_edge,
-                                 const T* __restrict__ dl_self,
-                                 const T* __restrict__ dl_edge,
-                                 T* __restrict__ dK_out,
-                                 T* __restrict__ dV_out) {
+__global__ __launch_bounds__(128, std::is_same_v<T, float> ? 4 : 2) void fir_attn_vjp_kv_fast_kernel(
+    std::size_t B_c,
+    std::size_t ne,
+    std::size_t H,
+    std::size_t runtime_d_qk,
+    std::size_t d_v,
+    std::size_t ee_nbr_cap,
+    const int* __restrict__ ee_nbr_cnt,
+    const int* __restrict__ ee_nbr_idx,
+    const int* __restrict__ ee_nbr_rev_slot,
+    const std::size_t* __restrict__ ee_row_ptr,
+    const int* __restrict__ ee_col_idx,
+    const std::size_t* __restrict__ ee_rev_edge,
+    const T* __restrict__ Q,
+    const T* __restrict__ dO,
+    const T* __restrict__ alpha_self,
+    const T* __restrict__ alpha_edge,
+    const T* __restrict__ dl_self,
+    const T* __restrict__ dl_edge,
+    T* __restrict__ dK_out,
+    T* __restrict__ dV_out) {
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int sg = lane >> 3;
   const int sr = lane & 7;
-  const std::size_t warp_id =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
-  if (warp_id >= B_c * ne * H) return;
+  const std::size_t warp_id = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  if (warp_id >= B_c * ne * H)
+    return;
 
   const int d_qk = ExactQk8 ? 8 : static_cast<int>(runtime_d_qk);
   const std::size_t bh = warp_id / ne;
@@ -3130,10 +3149,7 @@ void fir_attn_vjp_kv_fast_kernel(std::size_t B_c,
         if (s_rev >= 0 && s_rev < static_cast<int>(ee_nbr_cap)) {
           i_t = i;
           const std::size_t e_rev =
-              ((b_ne + static_cast<std::size_t>(i)) * ee_nbr_cap +
-               static_cast<std::size_t>(s_rev)) *
-                  H +
-              h;
+              ((b_ne + static_cast<std::size_t>(i)) * ee_nbr_cap + static_cast<std::size_t>(s_rev)) * H + h;
           dl_t = detail::ldg_t(dl_edge + e_rev);
           al_t = detail::ldg_t(alpha_edge + e_rev);
         }
@@ -3170,9 +3186,11 @@ void fir_attn_vjp_kv_fast_kernel(std::size_t B_c,
           const auto d2 = detail::ldg_v2<T>(dO_bh + static_cast<std::size_t>(ic2) * d_a, lane);
           const auto d3 = detail::ldg_v2<T>(dO_bh + static_cast<std::size_t>(ic3) * d_a, lane);
           dv_r[0] = fir_math::fma_t(
-              alc3, d3.x, fir_math::fma_t(alc2, d2.x, fir_math::fma_t(alc1, d1.x, fir_math::fma_t(alc0, d0.x, dv_r[0]))));
+              alc3, d3.x,
+              fir_math::fma_t(alc2, d2.x, fir_math::fma_t(alc1, d1.x, fir_math::fma_t(alc0, d0.x, dv_r[0]))));
           dv_r[1] = fir_math::fma_t(
-              alc3, d3.y, fir_math::fma_t(alc2, d2.y, fir_math::fma_t(alc1, d1.y, fir_math::fma_t(alc0, d0.y, dv_r[1]))));
+              alc3, d3.y,
+              fir_math::fma_t(alc2, d2.y, fir_math::fma_t(alc1, d1.y, fir_math::fma_t(alc0, d0.y, dv_r[1]))));
         } else {
           if (ic0 >= 0) {
             const auto d0 = detail::ldg_v2<T>(dO_bh + static_cast<std::size_t>(ic0) * d_a, lane);
@@ -3204,10 +3222,14 @@ void fir_attn_vjp_kv_fast_kernel(std::size_t B_c,
         for (int k = 0; k < kVChunks; ++k) {
           const std::size_t c = static_cast<std::size_t>(lane + k * 32);
           if (c < d_v) {
-            if (dOi0 != nullptr) dv_r[k] = fir_math::fma_t(alc0, detail::ldg_t(dOi0 + c), dv_r[k]);
-            if (dOi1 != nullptr) dv_r[k] = fir_math::fma_t(alc1, detail::ldg_t(dOi1 + c), dv_r[k]);
-            if (dOi2 != nullptr) dv_r[k] = fir_math::fma_t(alc2, detail::ldg_t(dOi2 + c), dv_r[k]);
-            if (dOi3 != nullptr) dv_r[k] = fir_math::fma_t(alc3, detail::ldg_t(dOi3 + c), dv_r[k]);
+            if (dOi0 != nullptr)
+              dv_r[k] = fir_math::fma_t(alc0, detail::ldg_t(dOi0 + c), dv_r[k]);
+            if (dOi1 != nullptr)
+              dv_r[k] = fir_math::fma_t(alc1, detail::ldg_t(dOi1 + c), dv_r[k]);
+            if (dOi2 != nullptr)
+              dv_r[k] = fir_math::fma_t(alc2, detail::ldg_t(dOi2 + c), dv_r[k]);
+            if (dOi3 != nullptr)
+              dv_r[k] = fir_math::fma_t(alc3, detail::ldg_t(dOi3 + c), dv_r[k]);
           }
         }
       }
@@ -3225,7 +3247,8 @@ void fir_attn_vjp_kv_fast_kernel(std::size_t B_c,
 #pragma unroll
           for (int k = 0; k < kVChunks; ++k) {
             const std::size_t c = static_cast<std::size_t>(lane + k * 32);
-            if (c < d_v) dv_r[k] = fir_math::fma_t(alc0, detail::ldg_t(dOi0 + c), dv_r[k]);
+            if (c < d_v)
+              dv_r[k] = fir_math::fma_t(alc0, detail::ldg_t(dOi0 + c), dv_r[k]);
           }
         }
       }
@@ -3244,7 +3267,8 @@ void fir_attn_vjp_kv_fast_kernel(std::size_t B_c,
 #pragma unroll
     for (int k = 0; k < kVChunks; ++k) {
       const std::size_t c = static_cast<std::size_t>(lane + k * 32);
-      if (c < d_v) dv_dst[c] = dv_r[k];
+      if (c < d_v)
+        dv_dst[c] = dv_r[k];
     }
   }
 }
@@ -3272,9 +3296,9 @@ __global__ void fir_attn_vjp_kv_general_kernel(std::size_t B_c,
                                                T* __restrict__ dK_out,
                                                T* __restrict__ dV_out) {
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  const std::size_t warp_id =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
-  if (warp_id >= B_c * ne * H) return;
+  const std::size_t warp_id = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  if (warp_id >= B_c * ne * H)
+    return;
 
   const std::size_t h = warp_id % H;
   const std::size_t bj = warp_id / H;
@@ -3319,10 +3343,9 @@ __global__ void fir_attn_vjp_kv_general_kernel(std::size_t B_c,
           const int s_rev = rev_j[s];
           if (s_rev >= 0 && s_rev < static_cast<int>(ee_nbr_cap)) {
             i_t = i;
-            dl_t = detail::ldg_t(dl_edge + ((b * ne + static_cast<std::size_t>(i)) * ee_nbr_cap +
-                                            static_cast<std::size_t>(s_rev)) *
-                                               H +
-                                 h);
+            dl_t = detail::ldg_t(
+                dl_edge + ((b * ne + static_cast<std::size_t>(i)) * ee_nbr_cap + static_cast<std::size_t>(s_rev)) * H +
+                h);
           }
         }
       }
@@ -3336,7 +3359,8 @@ __global__ void fir_attn_vjp_kv_general_kernel(std::size_t B_c,
         }
       }
     }
-    if (r < d_qk) dk_dst[r] = acc;
+    if (r < d_qk)
+      dk_dst[r] = acc;
   }
 
   for (std::size_t c0 = 0; c0 < d_v; c0 += 64) {
@@ -3358,10 +3382,9 @@ __global__ void fir_attn_vjp_kv_general_kernel(std::size_t B_c,
           const int s_rev = rev_j[s];
           if (s_rev >= 0 && s_rev < static_cast<int>(ee_nbr_cap)) {
             i_t = i;
-            al_t = detail::ldg_t(alpha_edge + ((b * ne + static_cast<std::size_t>(i)) * ee_nbr_cap +
-                                               static_cast<std::size_t>(s_rev)) *
-                                                  H +
-                                 h);
+            al_t = detail::ldg_t(
+                alpha_edge +
+                ((b * ne + static_cast<std::size_t>(i)) * ee_nbr_cap + static_cast<std::size_t>(s_rev)) * H + h);
           }
         }
       }
@@ -3371,13 +3394,17 @@ __global__ void fir_attn_vjp_kv_general_kernel(std::size_t B_c,
         const T alc = __shfl_sync(fir_math::kFullMask, al_t, t);
         if (ic >= 0) {
           const T* dOi = dO + (b * ne + static_cast<std::size_t>(ic)) * d_a + h * d_v;
-          if (ca < d_v) a0 = fir_math::fma_t(alc, detail::ldg_t(dOi + ca), a0);
-          if (cb < d_v) a1 = fir_math::fma_t(alc, detail::ldg_t(dOi + cb), a1);
+          if (ca < d_v)
+            a0 = fir_math::fma_t(alc, detail::ldg_t(dOi + ca), a0);
+          if (cb < d_v)
+            a1 = fir_math::fma_t(alc, detail::ldg_t(dOi + cb), a1);
         }
       }
     }
-    if (ca < d_v) dv_dst[ca] = a0;
-    if (cb < d_v) dv_dst[cb] = a1;
+    if (ca < d_v)
+      dv_dst[ca] = a0;
+    if (cb < d_v)
+      dv_dst[cb] = a1;
   }
 }
 
@@ -3409,65 +3436,65 @@ inline void dispatch_primal(CudaContext& ctx,
                             T* alpha_edge_out,
                             T* edivz_edge_out) {
   const std::size_t warps = B_c * ne * H;
-  if (warps == 0) return;
+  if (warps == 0)
+    return;
   const unsigned int grid = static_cast<unsigned int>((warps + 3) / 4);
   const std::size_t max_deg = IsCsr ? (ne > 0 ? ne - 1 : 0) : ee_nbr_cap;
   const std::size_t cap_deg = std::min<std::size_t>(max_deg, detail::kMaxCacheDeg);
 
   if (d_qk <= 8 && d_v <= 64) {
-    const std::size_t per_warp_bytes =
-        ((8 + 2 * cap_deg) * sizeof(T) + cap_deg * sizeof(int) + 7) & ~std::size_t(7);
+    const std::size_t per_warp_bytes = ((8 + 2 * cap_deg) * sizeof(T) + cap_deg * sizeof(int) + 7) & ~std::size_t(7);
     const std::size_t smem_bytes = 4 * per_warp_bytes;
     const bool vec64 = (d_v == 64) && detail::is_aligned16(V) && detail::is_aligned16(O_out);
     if (vec64) {
       if (d_qk == 8) {
         fir_attn_primal_fast_kernel<T, IsCsr, 2, true, true><<<grid, 128, smem_bytes, ctx.stream()>>>(
-            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, accum_out,
-            ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, Q, K,
-            V, B_u, c_val_u, O_out, alpha_self_out, alpha_edge_out, edivz_edge_out);
+            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, accum_out, ee_nbr_cnt,
+            ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, Q, K, V, B_u, c_val_u, O_out,
+            alpha_self_out, alpha_edge_out, edivz_edge_out);
         FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         fir_attn_primal_fast_kernel<T, IsCsr, 2, false, true><<<grid, 128, smem_bytes, ctx.stream()>>>(
-            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, accum_out,
-            ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, Q, K,
-            V, B_u, c_val_u, O_out, alpha_self_out, alpha_edge_out, edivz_edge_out);
+            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, accum_out, ee_nbr_cnt,
+            ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, Q, K, V, B_u, c_val_u, O_out,
+            alpha_self_out, alpha_edge_out, edivz_edge_out);
         FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else if (d_v <= 32) {
       if (d_qk == 8) {
         fir_attn_primal_fast_kernel<T, IsCsr, 1, true, false><<<grid, 128, smem_bytes, ctx.stream()>>>(
-            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, accum_out,
-            ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, Q, K,
-            V, B_u, c_val_u, O_out, alpha_self_out, alpha_edge_out, edivz_edge_out);
+            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, accum_out, ee_nbr_cnt,
+            ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, Q, K, V, B_u, c_val_u, O_out,
+            alpha_self_out, alpha_edge_out, edivz_edge_out);
         FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         fir_attn_primal_fast_kernel<T, IsCsr, 1, false, false><<<grid, 128, smem_bytes, ctx.stream()>>>(
-            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, accum_out,
-            ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, Q, K,
-            V, B_u, c_val_u, O_out, alpha_self_out, alpha_edge_out, edivz_edge_out);
+            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, accum_out, ee_nbr_cnt,
+            ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, Q, K, V, B_u, c_val_u, O_out,
+            alpha_self_out, alpha_edge_out, edivz_edge_out);
         FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else {
       if (d_qk == 8) {
         fir_attn_primal_fast_kernel<T, IsCsr, 2, true, false><<<grid, 128, smem_bytes, ctx.stream()>>>(
-            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, accum_out,
-            ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, Q, K,
-            V, B_u, c_val_u, O_out, alpha_self_out, alpha_edge_out, edivz_edge_out);
+            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, accum_out, ee_nbr_cnt,
+            ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, Q, K, V, B_u, c_val_u, O_out,
+            alpha_self_out, alpha_edge_out, edivz_edge_out);
         FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         fir_attn_primal_fast_kernel<T, IsCsr, 2, false, false><<<grid, 128, smem_bytes, ctx.stream()>>>(
-            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, accum_out,
-            ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, Q, K,
-            V, B_u, c_val_u, O_out, alpha_self_out, alpha_edge_out, edivz_edge_out);
+            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, accum_out, ee_nbr_cnt,
+            ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, Q, K, V, B_u, c_val_u, O_out,
+            alpha_self_out, alpha_edge_out, edivz_edge_out);
         FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
   } else {
     const std::size_t smem_bytes = 4 * (2 * cap_deg) * sizeof(T);
     fir_attn_primal_general_kernel<T, IsCsr><<<grid, 128, smem_bytes, ctx.stream()>>>(
-        B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, accum_out,
-        ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, Q, K, V,
-        B_u, c_val_u, O_out, alpha_self_out, alpha_edge_out, edivz_edge_out);
+        B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, accum_out, ee_nbr_cnt, ee_nbr_idx,
+        ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, Q, K, V, B_u, c_val_u, O_out, alpha_self_out,
+        alpha_edge_out, edivz_edge_out);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
@@ -3507,7 +3534,8 @@ inline void dispatch_vjp(CudaContext& ctx,
                          T* dB_u_acc,
                          T* dc_u_acc) {
   const std::size_t warps = B_c * ne * H;
-  if (warps == 0) return;
+  if (warps == 0)
+    return;
   const unsigned int grid = static_cast<unsigned int>((warps + 3) / 4);
   const T inv_sqrt_qk = static_cast<T>(1.0 / std::sqrt(static_cast<double>(d_qk)));
   const std::size_t max_deg = IsCsr ? (ne > 0 ? ne - 1 : 0) : ee_nbr_cap;
@@ -3515,100 +3543,87 @@ inline void dispatch_vjp(CudaContext& ctx,
   const std::size_t smem_q = (128 + 4 * 2 * cap_deg) * sizeof(T);
 
   if (d_qk <= 8 && d_v <= 64) {
-    const std::size_t per_warp_q =
-        ((2 * cap_deg) * sizeof(T) + cap_deg * sizeof(int) + 7) & ~std::size_t(7);
+    const std::size_t per_warp_q = ((2 * cap_deg) * sizeof(T) + cap_deg * sizeof(int) + 7) & ~std::size_t(7);
     const std::size_t smem_q_fast = 4 * per_warp_q;
     const bool vec64_q = (d_v == 64) && detail::is_aligned16(V) && detail::is_aligned16(dO);
     const bool vec64_kv = (d_v == 64) && detail::is_aligned16(dO) && detail::is_aligned16(dV_out);
     if (vec64_q && vec64_kv) {
       if (d_qk == 8) {
         fir_attn_vjp_q_fast_kernel<T, IsCsr, 2, true, true><<<grid, 128, smem_q_fast, ctx.stream()>>>(
-            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, inv_sqrt_qk,
-            ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, K, V,
-            dO, alpha_self, alpha_edge, edivz_edge, c_val_u, dQ_out, dl_self, dl_edge, dB_u_acc,
-            dc_u_acc);
+            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, inv_sqrt_qk, ee_nbr_cnt,
+            ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, K, V, dO, alpha_self, alpha_edge,
+            edivz_edge, c_val_u, dQ_out, dl_self, dl_edge, dB_u_acc, dc_u_acc);
         FERMINET_CUDA_LAUNCH_CHECK();
         fir_attn_vjp_kv_fast_kernel<T, IsCsr, 2, true, true><<<grid, 128, 0, ctx.stream()>>>(
-            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_nbr_cnt, ee_nbr_idx, ee_nbr_rev_slot, ee_row_ptr,
-            ee_col_idx, ee_rev_edge, Q, dO, alpha_self, alpha_edge, dl_self, dl_edge, dK_out,
-            dV_out);
-FERMINET_CUDA_LAUNCH_CHECK();
+            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_nbr_cnt, ee_nbr_idx, ee_nbr_rev_slot, ee_row_ptr, ee_col_idx,
+            ee_rev_edge, Q, dO, alpha_self, alpha_edge, dl_self, dl_edge, dK_out, dV_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         fir_attn_vjp_q_fast_kernel<T, IsCsr, 2, false, true><<<grid, 128, smem_q_fast, ctx.stream()>>>(
-            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, inv_sqrt_qk,
-            ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, K, V,
-            dO, alpha_self, alpha_edge, edivz_edge, c_val_u, dQ_out, dl_self, dl_edge, dB_u_acc,
-            dc_u_acc);
+            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, inv_sqrt_qk, ee_nbr_cnt,
+            ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, K, V, dO, alpha_self, alpha_edge,
+            edivz_edge, c_val_u, dQ_out, dl_self, dl_edge, dB_u_acc, dc_u_acc);
         FERMINET_CUDA_LAUNCH_CHECK();
         fir_attn_vjp_kv_fast_kernel<T, IsCsr, 2, false, true><<<grid, 128, 0, ctx.stream()>>>(
-            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_nbr_cnt, ee_nbr_idx, ee_nbr_rev_slot, ee_row_ptr,
-            ee_col_idx, ee_rev_edge, Q, dO, alpha_self, alpha_edge, dl_self, dl_edge, dK_out,
-            dV_out);
-FERMINET_CUDA_LAUNCH_CHECK();
+            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_nbr_cnt, ee_nbr_idx, ee_nbr_rev_slot, ee_row_ptr, ee_col_idx,
+            ee_rev_edge, Q, dO, alpha_self, alpha_edge, dl_self, dl_edge, dK_out, dV_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else if (d_v <= 32) {
       if (d_qk == 8) {
         fir_attn_vjp_q_fast_kernel<T, IsCsr, 1, true, false><<<grid, 128, smem_q_fast, ctx.stream()>>>(
-            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, inv_sqrt_qk,
-            ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, K, V,
-            dO, alpha_self, alpha_edge, edivz_edge, c_val_u, dQ_out, dl_self, dl_edge, dB_u_acc,
-            dc_u_acc);
+            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, inv_sqrt_qk, ee_nbr_cnt,
+            ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, K, V, dO, alpha_self, alpha_edge,
+            edivz_edge, c_val_u, dQ_out, dl_self, dl_edge, dB_u_acc, dc_u_acc);
         FERMINET_CUDA_LAUNCH_CHECK();
         fir_attn_vjp_kv_fast_kernel<T, IsCsr, 1, true, false><<<grid, 128, 0, ctx.stream()>>>(
-            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_nbr_cnt, ee_nbr_idx, ee_nbr_rev_slot, ee_row_ptr,
-            ee_col_idx, ee_rev_edge, Q, dO, alpha_self, alpha_edge, dl_self, dl_edge, dK_out,
-            dV_out);
-FERMINET_CUDA_LAUNCH_CHECK();
+            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_nbr_cnt, ee_nbr_idx, ee_nbr_rev_slot, ee_row_ptr, ee_col_idx,
+            ee_rev_edge, Q, dO, alpha_self, alpha_edge, dl_self, dl_edge, dK_out, dV_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         fir_attn_vjp_q_fast_kernel<T, IsCsr, 1, false, false><<<grid, 128, smem_q_fast, ctx.stream()>>>(
-            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, inv_sqrt_qk,
-            ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, K, V,
-            dO, alpha_self, alpha_edge, edivz_edge, c_val_u, dQ_out, dl_self, dl_edge, dB_u_acc,
-            dc_u_acc);
+            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, inv_sqrt_qk, ee_nbr_cnt,
+            ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, K, V, dO, alpha_self, alpha_edge,
+            edivz_edge, c_val_u, dQ_out, dl_self, dl_edge, dB_u_acc, dc_u_acc);
         FERMINET_CUDA_LAUNCH_CHECK();
         fir_attn_vjp_kv_fast_kernel<T, IsCsr, 1, false, false><<<grid, 128, 0, ctx.stream()>>>(
-            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_nbr_cnt, ee_nbr_idx, ee_nbr_rev_slot, ee_row_ptr,
-            ee_col_idx, ee_rev_edge, Q, dO, alpha_self, alpha_edge, dl_self, dl_edge, dK_out,
-            dV_out);
-FERMINET_CUDA_LAUNCH_CHECK();
+            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_nbr_cnt, ee_nbr_idx, ee_nbr_rev_slot, ee_row_ptr, ee_col_idx,
+            ee_rev_edge, Q, dO, alpha_self, alpha_edge, dl_self, dl_edge, dK_out, dV_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else {
       if (d_qk == 8) {
         fir_attn_vjp_q_fast_kernel<T, IsCsr, 2, true, false><<<grid, 128, smem_q_fast, ctx.stream()>>>(
-            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, inv_sqrt_qk,
-            ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, K, V,
-            dO, alpha_self, alpha_edge, edivz_edge, c_val_u, dQ_out, dl_self, dl_edge, dB_u_acc,
-            dc_u_acc);
+            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, inv_sqrt_qk, ee_nbr_cnt,
+            ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, K, V, dO, alpha_self, alpha_edge,
+            edivz_edge, c_val_u, dQ_out, dl_self, dl_edge, dB_u_acc, dc_u_acc);
         FERMINET_CUDA_LAUNCH_CHECK();
         fir_attn_vjp_kv_fast_kernel<T, IsCsr, 2, true, false><<<grid, 128, 0, ctx.stream()>>>(
-            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_nbr_cnt, ee_nbr_idx, ee_nbr_rev_slot, ee_row_ptr,
-            ee_col_idx, ee_rev_edge, Q, dO, alpha_self, alpha_edge, dl_self, dl_edge, dK_out,
-            dV_out);
-FERMINET_CUDA_LAUNCH_CHECK();
+            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_nbr_cnt, ee_nbr_idx, ee_nbr_rev_slot, ee_row_ptr, ee_col_idx,
+            ee_rev_edge, Q, dO, alpha_self, alpha_edge, dl_self, dl_edge, dK_out, dV_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         fir_attn_vjp_q_fast_kernel<T, IsCsr, 2, false, false><<<grid, 128, smem_q_fast, ctx.stream()>>>(
-            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, inv_sqrt_qk,
-            ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, K, V,
-            dO, alpha_self, alpha_edge, edivz_edge, c_val_u, dQ_out, dl_self, dl_edge, dB_u_acc,
-            dc_u_acc);
+            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, inv_sqrt_qk, ee_nbr_cnt,
+            ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, K, V, dO, alpha_self, alpha_edge,
+            edivz_edge, c_val_u, dQ_out, dl_self, dl_edge, dB_u_acc, dc_u_acc);
         FERMINET_CUDA_LAUNCH_CHECK();
         fir_attn_vjp_kv_fast_kernel<T, IsCsr, 2, false, false><<<grid, 128, 0, ctx.stream()>>>(
-            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_nbr_cnt, ee_nbr_idx, ee_nbr_rev_slot, ee_row_ptr,
-            ee_col_idx, ee_rev_edge, Q, dO, alpha_self, alpha_edge, dl_self, dl_edge, dK_out,
-            dV_out);
-FERMINET_CUDA_LAUNCH_CHECK();
+            B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_nbr_cnt, ee_nbr_idx, ee_nbr_rev_slot, ee_row_ptr, ee_col_idx,
+            ee_rev_edge, Q, dO, alpha_self, alpha_edge, dl_self, dl_edge, dK_out, dV_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
   } else {
     fir_attn_vjp_q_general_kernel<T, IsCsr><<<grid, 128, smem_q, ctx.stream()>>>(
-        B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, inv_sqrt_qk,
-        ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, K, V, dO,
-        alpha_self, alpha_edge, edivz_edge, c_val_u, dQ_out, dl_self, dl_edge, dB_u_acc, dc_u_acc);
+        B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, inv_sqrt_qk, ee_nbr_cnt, ee_nbr_idx,
+        ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, K, V, dO, alpha_self, alpha_edge, edivz_edge,
+        c_val_u, dQ_out, dl_self, dl_edge, dB_u_acc, dc_u_acc);
     FERMINET_CUDA_LAUNCH_CHECK();
     fir_attn_vjp_kv_general_kernel<T, IsCsr><<<grid, 128, 0, ctx.stream()>>>(
-        B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_nbr_cnt, ee_nbr_idx, ee_nbr_rev_slot, ee_row_ptr,
-        ee_col_idx, ee_rev_edge, Q, dO, alpha_self, alpha_edge, dl_self, dl_edge, dK_out, dV_out);
-FERMINET_CUDA_LAUNCH_CHECK();
+        B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_nbr_cnt, ee_nbr_idx, ee_nbr_rev_slot, ee_row_ptr, ee_col_idx, ee_rev_edge,
+        Q, dO, alpha_self, alpha_edge, dl_self, dl_edge, dK_out, dV_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -3632,10 +3647,10 @@ inline void launch_fir_attn_primal_fixed_cap(CudaContext& ctx,
                                              T* alpha_self_out = nullptr,
                                              T* alpha_edge_out = nullptr,
                                              T* edivz_edge_out = nullptr) {
-  attn_pv_detail::dispatch_primal<T, false>(
-      ctx, g.B_c, g.ne, H, d_qk, d_v, g.ee_nbr_cap, g.ee_upair_cap, B_stride, B_col0, accum_out,
-      g.ee_nbr_cnt, g.ee_nbr_idx, g.ee_nbr_to_upair, nullptr, nullptr, nullptr, Q, K, V, B_u,
-      c_val_u, O_out, alpha_self_out, alpha_edge_out, edivz_edge_out);
+  attn_pv_detail::dispatch_primal<T, false>(ctx, g.B_c, g.ne, H, d_qk, d_v, g.ee_nbr_cap, g.ee_upair_cap, B_stride,
+                                            B_col0, accum_out, g.ee_nbr_cnt, g.ee_nbr_idx, g.ee_nbr_to_upair, nullptr,
+                                            nullptr, nullptr, Q, K, V, B_u, c_val_u, O_out, alpha_self_out,
+                                            alpha_edge_out, edivz_edge_out);
 }
 
 /// Fixed-Cap Attention VJP. Supports `edivz_edge == nullptr` when `c_val_u != nullptr`
@@ -3662,15 +3677,15 @@ inline void launch_fir_attn_vjp_fixed_cap(CudaContext& ctx,
                                           T* dB_u_acc,
                                           T* dc_u_acc,
                                           const T* c_val_u = nullptr) {
-  if (g.B_c * g.ne * H == 0) return;
+  if (g.B_c * g.ne * H == 0)
+    return;
   DeviceArenaScope scope(arena);
   T* dl_self = arena.alloc<T>(g.B_c * g.ne * H);
   T* dl_edge = (g.ee_nbr_cap > 0) ? arena.alloc<T>(g.B_c * g.ne * g.ee_nbr_cap * H) : nullptr;
-  attn_pv_detail::dispatch_vjp<T, false>(
-      ctx, g.B_c, g.ne, H, d_qk, d_v, g.ee_nbr_cap, g.ee_upair_cap, B_stride, B_col0, g.ee_nbr_cnt,
-      g.ee_nbr_idx, g.ee_nbr_to_upair, g.ee_nbr_rev_slot, nullptr, nullptr, nullptr, nullptr, Q, K,
-      V, dO, alpha_self, alpha_edge, edivz_edge, c_val_u, dQ_out, dK_out, dV_out, dl_self, dl_edge,
-      dB_u_acc, dc_u_acc);
+  attn_pv_detail::dispatch_vjp<T, false>(ctx, g.B_c, g.ne, H, d_qk, d_v, g.ee_nbr_cap, g.ee_upair_cap, B_stride, B_col0,
+                                         g.ee_nbr_cnt, g.ee_nbr_idx, g.ee_nbr_to_upair, g.ee_nbr_rev_slot, nullptr,
+                                         nullptr, nullptr, nullptr, Q, K, V, dO, alpha_self, alpha_edge, edivz_edge,
+                                         c_val_u, dQ_out, dK_out, dV_out, dl_self, dl_edge, dB_u_acc, dc_u_acc);
 }
 
 template <typename T>
@@ -3691,10 +3706,9 @@ inline void launch_fir_attn_primal_csr(CudaContext& ctx,
                                        T* alpha_self_out = nullptr,
                                        T* alpha_edge_out = nullptr,
                                        T* edivz_edge_out = nullptr) {
-  attn_pv_detail::dispatch_primal<T, true>(
-      ctx, g.B_c, g.ne, H, d_qk, d_v, 0, 0, B_stride, B_col0, accum_out, nullptr, nullptr, nullptr,
-      g.ee_row_ptr, g.ee_col_idx, g.ee_edge_to_upair, Q, K, V, B_u, c_val_u, O_out, alpha_self_out,
-      alpha_edge_out, edivz_edge_out);
+  attn_pv_detail::dispatch_primal<T, true>(ctx, g.B_c, g.ne, H, d_qk, d_v, 0, 0, B_stride, B_col0, accum_out, nullptr,
+                                           nullptr, nullptr, g.ee_row_ptr, g.ee_col_idx, g.ee_edge_to_upair, Q, K, V,
+                                           B_u, c_val_u, O_out, alpha_self_out, alpha_edge_out, edivz_edge_out);
 }
 
 /// Exact-CSR Attention VJP. Supports `edivz_edge == nullptr` when `c_val_u != nullptr`
@@ -3722,16 +3736,15 @@ inline void launch_fir_attn_vjp_csr(CudaContext& ctx,
                                     T* dB_u_acc = nullptr,
                                     T* dc_u_acc = nullptr,
                                     const T* c_val_u = nullptr) {
-  if (g.B_c * g.ne * H == 0) return;
+  if (g.B_c * g.ne * H == 0)
+    return;
   DeviceArenaScope scope(arena);
   T* dl_self = arena.alloc<T>(g.B_c * g.ne * H);
-  T* dB_dir_tmp =
-      (dB_dir_out == nullptr && g.E_dir_alloc > 0) ? arena.alloc<T>(g.E_dir_alloc * H) : dB_dir_out;
-  attn_pv_detail::dispatch_vjp<T, true>(
-      ctx, g.B_c, g.ne, H, d_qk, d_v, 0, 0, B_stride, B_col0, nullptr, nullptr, nullptr, nullptr,
-      g.ee_row_ptr, g.ee_col_idx, g.ee_edge_to_upair, g.ee_rev_edge, Q, K, V, dO, alpha_self,
-      alpha_edge, edivz_edge, c_val_u, dQ_out, dK_out, dV_out, dl_self, dB_dir_tmp, dB_u_acc,
-      dc_u_acc);
+  T* dB_dir_tmp = (dB_dir_out == nullptr && g.E_dir_alloc > 0) ? arena.alloc<T>(g.E_dir_alloc * H) : dB_dir_out;
+  attn_pv_detail::dispatch_vjp<T, true>(ctx, g.B_c, g.ne, H, d_qk, d_v, 0, 0, B_stride, B_col0, nullptr, nullptr,
+                                        nullptr, nullptr, g.ee_row_ptr, g.ee_col_idx, g.ee_edge_to_upair, g.ee_rev_edge,
+                                        Q, K, V, dO, alpha_self, alpha_edge, edivz_edge, c_val_u, dQ_out, dK_out,
+                                        dV_out, dl_self, dB_dir_tmp, dB_u_acc, dc_u_acc);
 }
 
 // =============================================================================
@@ -3749,13 +3762,15 @@ __global__ void symmetrize_db_dir_to_upair_kernel(std::size_t E_u_total,
                                                   T* __restrict__ dB_sym_u_out,
                                                   T* __restrict__ dB_sym_u_w_out) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= E_u_total * H) return;
+  if (idx >= E_u_total * H)
+    return;
   const std::size_t h = (H == 4) ? (idx & 3u) : (idx % H);
   const std::size_t u = (H == 4) ? (idx >> 2) : (idx / H);
   const std::size_t p_fwd = ee_upair_to_fwd[u];
   const std::size_t p_rev = ee_rev_edge[p_fwd];
   const T s = detail::ldg_t(dB_dir + p_fwd * H + h) + detail::ldg_t(dB_dir + p_rev * H + h);
-  if (dB_sym_u_out != nullptr) dB_sym_u_out[idx] = s;
+  if (dB_sym_u_out != nullptr)
+    dB_sym_u_out[idx] = s;
   if (dB_sym_u_w_out != nullptr) {
     const T wb = (walker_weights != nullptr) ? detail::ldg_t(walker_weights + ee_upair_w[u]) : T(1);
     dB_sym_u_w_out[idx] = wb * s;
@@ -3763,33 +3778,32 @@ __global__ void symmetrize_db_dir_to_upair_kernel(std::size_t E_u_total,
 }
 
 template <typename T>
-__global__ void add_matrix_inplace_kernel(std::size_t n,
-                                          const T* __restrict__ src,
-                                          T* __restrict__ dst) {
+__global__ void add_matrix_inplace_kernel(std::size_t n, const T* __restrict__ src, T* __restrict__ dst) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx < n) dst[idx] += src[idx];
+  if (idx < n)
+    dst[idx] += src[idx];
 }
 
 /// Zero-atomic SMEM-tiled per-walker `spring_dO` for `pair_w` (`[32, H]`), native `T`,
 /// coalesced loads of `pair_f_u` & `dB_sym_u` over contiguous walker slices `[u0, u1)`!
 template <typename T>
-__global__ void pair_w_spring_O_segmented_tiled_kernel(
-    std::size_t B_c,
-    std::size_t ne,
-    std::size_t H,
-    std::size_t off_w,
-    const std::size_t* __restrict__ ee_u_row_ptr,
-    const T* __restrict__ pair_f_u,
-    const T* __restrict__ dB_sym_u,
-    DeviceMatrixView<T> spring_dO) {
+__global__ void pair_w_spring_O_segmented_tiled_kernel(std::size_t B_c,
+                                                       std::size_t ne,
+                                                       std::size_t H,
+                                                       std::size_t off_w,
+                                                       const std::size_t* __restrict__ ee_u_row_ptr,
+                                                       const T* __restrict__ pair_f_u,
+                                                       const T* __restrict__ dB_sym_u,
+                                                       DeviceMatrixView<T> spring_dO) {
   constexpr int kUTile = 32;
   const std::size_t b = static_cast<std::size_t>(blockIdx.x);
-  if (b >= B_c) return;
+  if (b >= B_c)
+    return;
   const int tid = static_cast<int>(threadIdx.x);
   const std::size_t wh = fir_math::kPairFeatDim * H;
 
   extern __shared__ unsigned char smem_raw[];
-  T* s_pf = reinterpret_cast<T*>(smem_raw);       // [kUTile * 32]
+  T* s_pf = reinterpret_cast<T*>(smem_raw);          // [kUTile * 32]
   T* s_db = s_pf + kUTile * fir_math::kPairFeatDim;  // [kUTile * H]
 
   const std::size_t u0 = ee_u_row_ptr[b * ne];
@@ -3810,8 +3824,8 @@ __global__ void pair_w_spring_O_segmented_tiled_kernel(
     __syncthreads();
     if (tid < static_cast<int>(wh)) {
       for (int t = 0; t < n_u; ++t) {
-        acc = fir_math::fma_t(s_pf[t * static_cast<int>(fir_math::kPairFeatDim) + m],
-                              s_db[t * static_cast<int>(H) + h], acc);
+        acc = fir_math::fma_t(s_pf[t * static_cast<int>(fir_math::kPairFeatDim) + m], s_db[t * static_cast<int>(H) + h],
+                              acc);
       }
     }
     __syncthreads();
@@ -3832,7 +3846,8 @@ __global__ void pair_w_spring_O_segmented_kernel(std::size_t B_c,
                                                  DeviceMatrixView<T> spring_dO) {
   const std::size_t wh = fir_math::kPairFeatDim * H;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= B_c * wh) return;
+  if (idx >= B_c * wh)
+    return;
   const std::size_t b = idx / wh;
   const std::size_t mh = idx % wh;
   const std::size_t m = mh / H;
@@ -3842,8 +3857,8 @@ __global__ void pair_w_spring_O_segmented_kernel(std::size_t B_c,
   const std::size_t u1 = ee_u_row_ptr[(b + 1) * ne];
   T acc = T(0);
   for (std::size_t u = u0; u < u1; ++u) {
-    acc = fir_math::fma_t(detail::ldg_t(pair_f_u + u * fir_math::kPairFeatDim + m),
-                          detail::ldg_t(dB_sym_u + u * H + h), acc);
+    acc = fir_math::fma_t(detail::ldg_t(pair_f_u + u * fir_math::kPairFeatDim + m), detail::ldg_t(dB_sym_u + u * H + h),
+                          acc);
   }
   spring_dO.row_ptr(b)[off_w + mh] = acc;
 }
@@ -3863,7 +3878,8 @@ inline void launch_fir_pair_w_vjp_kfac_csr(CudaContext& ctx,
                                            DeviceMatrixView<T> spring_buf,
                                            DeviceKfacStats<T>* kfac_stats,
                                            const T* linear_walker_weights) {
-  if (g.E_u_total == 0) return;  // Spec §7.2: 0 active edges -> zero gradient, zero KFAC!
+  if (g.E_u_total == 0)
+    return;  // Spec §7.2: 0 active edges -> zero gradient, zero KFAC!
 
   // 1. Exact bit-consistent sparse KFAC (`A`: `2/(B_total*M_rep) * P_u^T P_u`,
   //    `G`: `2/(B_total*M_rep) * dB_dir^T dB_dir`).
@@ -3873,23 +3889,21 @@ inline void launch_fir_pair_w_vjp_kfac_csr(CudaContext& ctx,
     const T scale = static_cast<T>(2.0 / static_cast<double>(B_total * m_rep_ee));
     if (pair_f_gram_precomp != nullptr) {
       const std::size_t a_sz = fir_math::kPairFeatDim * fir_math::kPairFeatDim;
-      add_matrix_inplace_kernel<T>
-          <<<static_cast<unsigned int>((a_sz + 255) / 256), 256, 0, ctx.stream()>>>(
-              a_sz, pair_f_gram_precomp, kp.A_view().data());
+      add_matrix_inplace_kernel<T><<<static_cast<unsigned int>((a_sz + 255) / 256), 256, 0, ctx.stream()>>>(
+          a_sz, pair_f_gram_precomp, kp.A_view().data());
       FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       ConstDeviceMatrixView<T> Pu(pair_f_u, g.E_u_total, fir_math::kPairFeatDim);
-      blas::gemm<T>(ctx, Pu, Pu, kp.A_view(), scale, T(1), blas::Transpose::kTrans,
-                    blas::Transpose::kNoTrans);
+      blas::gemm<T>(ctx, Pu, Pu, kp.A_view(), scale, T(1), blas::Transpose::kTrans, blas::Transpose::kNoTrans);
     }
     ConstDeviceMatrixView<T> dBd(dB_dir, g.E_dir_total, H);
-    blas::gemm<T>(ctx, dBd, dBd, kp.G_view(), scale, T(1), blas::Transpose::kTrans,
-                  blas::Transpose::kNoTrans);
+    blas::gemm<T>(ctx, dBd, dBd, kp.G_view(), scale, T(1), blas::Transpose::kTrans, blas::Transpose::kNoTrans);
   }
 
   const bool need_grad = (eff_grad_acc != nullptr);
   const bool need_spring = !spring_buf.empty();
-  if (!need_grad && !need_spring) return;
+  if (!need_grad && !need_spring)
+    return;
 
   DeviceArenaScope scope(arena);
   T* dB_sym_u = arena.alloc<T>(g.E_u_alloc * H);
@@ -3898,25 +3912,22 @@ inline void launch_fir_pair_w_vjp_kfac_csr(CudaContext& ctx,
 
   symmetrize_db_dir_to_upair_kernel<T>
       <<<static_cast<unsigned int>((g.E_u_total * H + 255) / 256), 256, 0, ctx.stream()>>>(
-          g.E_u_total, H, g.ee_upair_to_fwd, g.ee_rev_edge, g.ee_upair_w, dB_dir,
-          linear_walker_weights, dB_sym_u, dB_sym_u_w);
+          g.E_u_total, H, g.ee_upair_to_fwd, g.ee_rev_edge, g.ee_upair_w, dB_dir, linear_walker_weights, dB_sym_u,
+          dB_sym_u_w);
   FERMINET_CUDA_LAUNCH_CHECK();
 
   if (need_spring) {
     const std::size_t wh = fir_math::kPairFeatDim * H;
     const std::size_t smem_bytes = 32 * (fir_math::kPairFeatDim + H) * sizeof(T);
-    if (wh <= 256 &&
-        configure_kernel_smem(ctx, pair_w_spring_O_segmented_tiled_kernel<T>, smem_bytes, false)) {
+    if (wh <= 256 && configure_kernel_smem(ctx, pair_w_spring_O_segmented_tiled_kernel<T>, smem_bytes, false)) {
       const unsigned int bdim = static_cast<unsigned int>((wh + 31) & ~std::size_t(31));
-      pair_w_spring_O_segmented_tiled_kernel<T>
-          <<<static_cast<unsigned int>(g.B_c), bdim, smem_bytes, ctx.stream()>>>(
-              g.B_c, g.ne, H, pw_ref.off_w, g.ee_u_row_ptr, pair_f_u, dB_sym_u, spring_buf);
+      pair_w_spring_O_segmented_tiled_kernel<T><<<static_cast<unsigned int>(g.B_c), bdim, smem_bytes, ctx.stream()>>>(
+          g.B_c, g.ne, H, pw_ref.off_w, g.ee_u_row_ptr, pair_f_u, dB_sym_u, spring_buf);
       FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       const std::size_t tot = g.B_c * wh;
-      pair_w_spring_O_segmented_kernel<T>
-          <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
-              g.B_c, g.ne, H, pw_ref.off_w, g.ee_u_row_ptr, pair_f_u, dB_sym_u, spring_buf);
+      pair_w_spring_O_segmented_kernel<T><<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
+          g.B_c, g.ne, H, pw_ref.off_w, g.ee_u_row_ptr, pair_f_u, dB_sym_u, spring_buf);
       FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
@@ -3947,7 +3958,8 @@ __global__ void pair_u_scalar_fixed_cap_kernel(std::size_t B_c,
                                                const T* __restrict__ dc_u,
                                                T* __restrict__ d_u_scalar_out) {
   const std::size_t up = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (up >= B_c * upair_cap) return;
+  if (up >= B_c * upair_cap)
+    return;
   const std::size_t b = up / upair_cap;
   const int u_loc = static_cast<int>(up % upair_cap);
   if (u_loc >= edge_cnt[b]) {
@@ -3983,20 +3995,20 @@ __global__ void pair_u_scalar_fixed_cap_kernel(std::size_t B_c,
 
 /// Zero-atomic per-electron coordinate gradient gather from `d_u_scalar` on Fixed-Cap e-e graph!
 template <typename T>
-__global__ void accum_ee_pair_coord_grad_fixed_cap_kernel(
-    std::size_t B_c,
-    std::size_t ne,
-    std::size_t ee_nbr_cap,
-    std::size_t ee_upair_cap,
-    const int* __restrict__ ee_nbr_cnt,
-    const int* __restrict__ ee_nbr_idx,
-    const int* __restrict__ ee_nbr_to_upair,
-    const T* __restrict__ d_R,
-    const T* __restrict__ d_metric,
-    const T* __restrict__ d_u_scalar,
-    T* __restrict__ grad_r_acc) {
+__global__ void accum_ee_pair_coord_grad_fixed_cap_kernel(std::size_t B_c,
+                                                          std::size_t ne,
+                                                          std::size_t ee_nbr_cap,
+                                                          std::size_t ee_upair_cap,
+                                                          const int* __restrict__ ee_nbr_cnt,
+                                                          const int* __restrict__ ee_nbr_idx,
+                                                          const int* __restrict__ ee_nbr_to_upair,
+                                                          const T* __restrict__ d_R,
+                                                          const T* __restrict__ d_metric,
+                                                          const T* __restrict__ d_u_scalar,
+                                                          T* __restrict__ grad_r_acc) {
   const std::size_t bi = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (bi >= B_c * ne) return;
+  if (bi >= B_c * ne)
+    return;
   const std::size_t b = bi / ne;
   const int deg = ee_nbr_cnt[bi];
   const int* nbr_i = (ee_nbr_cap > 0) ? (ee_nbr_idx + bi * ee_nbr_cap) : nullptr;
@@ -4007,7 +4019,8 @@ __global__ void accum_ee_pair_coord_grad_fixed_cap_kernel(
   T g0 = T(0), g1 = T(0), g2 = T(0);
   for (int s = 0; s < deg; ++s) {
     const int u_loc = u_map[s];
-    if (u_loc < 0 || u_loc >= static_cast<int>(ee_upair_cap)) continue;
+    if (u_loc < 0 || u_loc >= static_cast<int>(ee_upair_cap))
+      continue;
     const T du2 = T(2) * detail::ldg_t(d_u_scalar + b * ee_upair_cap + static_cast<std::size_t>(u_loc));
     const int j = nbr_i[s];
     const T* rj = d_R + (b * ne + static_cast<std::size_t>(j)) * 3;
@@ -4043,7 +4056,8 @@ __global__ void pair_u_scalar_csr_kernel(std::size_t E_u_total,
                                          const T* __restrict__ dc_u,
                                          T* __restrict__ d_u_scalar_out) {
   const std::size_t u = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (u >= E_u_total) return;
+  if (u >= E_u_total)
+    return;
 
   const std::size_t b = static_cast<std::size_t>(upair_w[u]);
   const std::uint32_t ab = upair_ab[u];
@@ -4084,7 +4098,8 @@ __global__ void accum_pair_coord_grad_csr_kernel(std::size_t B_c,
                                                  const T* __restrict__ d_u_scalar,
                                                  T* __restrict__ grad_r_acc) {
   const std::size_t bi = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (bi >= B_c * ne) return;
+  if (bi >= B_c * ne)
+    return;
   const std::size_t b = bi / ne;
   const std::size_t p0 = row_ptr[bi];
   const std::size_t p1 = row_ptr[bi + 1];
@@ -4128,36 +4143,36 @@ namespace attn_jet_detail {
 // - `Vec2` (`float2`/`double2`) loads/stores on `V_5p`/`out` for exact `d_v == 64`!
 // -----------------------------------------------------------------------------
 template <typename T, int kVChunks, bool ExactQk8, bool ExactV64Vec = false>
-__global__ __launch_bounds__(128, std::is_same_v<T, float> ? 4 : 3)
-void fir_attn_l0_jet_csr_fast_kernel(std::size_t B_c,
-                                     std::size_t ne,
-                                     std::size_t H,
-                                     std::size_t runtime_d_qk,
-                                     std::size_t d_v,
-                                     std::size_t B_stride,
-                                     std::size_t B_col0,
-                                     std::size_t cap_deg,
-                                     const std::size_t* __restrict__ ee_row_ptr,
-                                     const int* __restrict__ ee_col_idx,
-                                     const std::size_t* __restrict__ ee_edge_to_upair,
-                                     ConstDeviceJetView<T> Q_5p,
-                                     ConstDeviceJetView<T> K_5p,
-                                     ConstDeviceJetView<T> V_5p,
-                                     const T* __restrict__ c_8p_u,
-                                     const T* __restrict__ b_8p_u,
-                                     T* __restrict__ out_val,
-                                     T* __restrict__ out_lap,
-                                     T* __restrict__ out_jac,
-                                     T* __restrict__ alpha_self_out,
-                                     T* __restrict__ alpha_edge_out) {
+__global__ __launch_bounds__(128, std::is_same_v<T, float> ? 4 : 3) void fir_attn_l0_jet_csr_fast_kernel(
+    std::size_t B_c,
+    std::size_t ne,
+    std::size_t H,
+    std::size_t runtime_d_qk,
+    std::size_t d_v,
+    std::size_t B_stride,
+    std::size_t B_col0,
+    std::size_t cap_deg,
+    const std::size_t* __restrict__ ee_row_ptr,
+    const int* __restrict__ ee_col_idx,
+    const std::size_t* __restrict__ ee_edge_to_upair,
+    ConstDeviceJetView<T> Q_5p,
+    ConstDeviceJetView<T> K_5p,
+    ConstDeviceJetView<T> V_5p,
+    const T* __restrict__ c_8p_u,
+    const T* __restrict__ b_8p_u,
+    T* __restrict__ out_val,
+    T* __restrict__ out_lap,
+    T* __restrict__ out_jac,
+    T* __restrict__ alpha_self_out,
+    T* __restrict__ alpha_edge_out) {
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int sg = lane >> 3;  // 0..3
   const int sr = lane & 7;   // 0..7
-  const std::size_t warp_id =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const std::size_t warp_id = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const std::size_t bn = B_c * ne;
-  if (warp_id >= bn * H) return;
+  if (warp_id >= bn * H)
+    return;
 
   const int d_qk = ExactQk8 ? 8 : static_cast<int>(runtime_d_qk);
   const std::size_t bh = warp_id / ne;
@@ -4173,8 +4188,7 @@ void fir_attn_l0_jet_csr_fast_kernel(std::size_t B_c,
   const std::size_t v_off = i * d_a + h_dv;
 
   extern __shared__ unsigned char smem_raw[];
-  const std::size_t per_warp_bytes =
-      ((136 + 2 * cap_deg) * sizeof(T) + cap_deg * sizeof(int) + 7) & ~std::size_t(7);
+  const std::size_t per_warp_bytes = ((136 + 2 * cap_deg) * sizeof(T) + cap_deg * sizeof(int) + 7) & ~std::size_t(7);
   unsigned char* w_raw = smem_raw + static_cast<std::size_t>(wid) * per_warp_bytes;
   T* s_qv = reinterpret_cast<T*>(w_raw);  // [8]
   T* s_qg0 = s_qv + 8;                    // [8]
@@ -4285,9 +4299,11 @@ void fir_attn_l0_jet_csr_fast_kernel(std::size_t B_c,
       dot = detail::subwarp8_sum<T>(dot);
       if (sr == 0 && valid_t) {
         const T ell = dot + bc;
-        if (ell > max_loc) max_loc = ell;
+        if (ell > max_loc)
+          max_loc = ell;
         const int s_cur = s0 + t_sg;
-        if (s_cur < n_cached) s_edivz[s_cur] = ell;
+        if (s_cur < n_cached)
+          s_edivz[s_cur] = ell;
       }
     }
   }
@@ -4335,7 +4351,8 @@ void fir_attn_l0_jet_csr_fast_kernel(std::size_t B_c,
     s_edivz[s] *= inv_Z;
     const T a_s = s_a[s] * inv_Z;
     s_a[s] = a_s;
-    if (alpha_edge_out != nullptr) alpha_edge_out[(p0 + static_cast<std::size_t>(s)) * H + h] = a_s;
+    if (alpha_edge_out != nullptr)
+      alpha_edge_out[(p0 + static_cast<std::size_t>(s)) * H + h] = a_s;
   }
   __syncwarp();
 
@@ -4375,9 +4392,9 @@ void fir_attn_l0_jet_csr_fast_kernel(std::size_t B_c,
         if (c < d_v) {
           ov_r[k] = fir_math::fma_t(
               a3, detail::ldg_t(vj3 + c),
-              fir_math::fma_t(a2, detail::ldg_t(vj2 + c),
-                              fir_math::fma_t(a1, detail::ldg_t(vj1 + c),
-                                              fir_math::fma_t(a0, detail::ldg_t(vj0 + c), ov_r[k]))));
+              fir_math::fma_t(
+                  a2, detail::ldg_t(vj2 + c),
+                  fir_math::fma_t(a1, detail::ldg_t(vj1 + c), fir_math::fma_t(a0, detail::ldg_t(vj0 + c), ov_r[k]))));
         }
       }
     }
@@ -4393,7 +4410,8 @@ void fir_attn_l0_jet_csr_fast_kernel(std::size_t B_c,
 #pragma unroll
       for (int k = 0; k < kVChunks; ++k) {
         const std::size_t c = static_cast<std::size_t>(lane + k * 32);
-        if (c < d_v) ov_r[k] = fir_math::fma_t(a0, detail::ldg_t(vj0 + c), ov_r[k]);
+        if (c < d_v)
+          ov_r[k] = fir_math::fma_t(a0, detail::ldg_t(vj0 + c), ov_r[k]);
       }
     }
   }
@@ -4401,14 +4419,13 @@ void fir_attn_l0_jet_csr_fast_kernel(std::size_t B_c,
     const std::size_t p = p0 + static_cast<std::size_t>(s_ov);
     const std::size_t j = static_cast<std::size_t>(ee_col_idx[p]);
     const std::size_t u = ee_edge_to_upair[p];
-    T dot = (lane < 8 && (ExactQk8 || lane < d_qk))
-                ? (s_qv[lane] * detail::ldg_t(kv_bh + j * d_qk_all + lane))
-                : T(0);
+    T dot = (lane < 8 && (ExactQk8 || lane < d_qk)) ? (s_qv[lane] * detail::ldg_t(kv_bh + j * d_qk_all + lane)) : T(0);
     dot = __shfl_sync(fir_math::kFullMask, detail::subwarp8_sum<T>(dot), 0);
     const T bv = detail::ldg_t(b_8p_u + (u * 8 + 0) * B_stride + B_col0 + h);
     const T cv = detail::ldg_t(c_8p_u + u * 8 + 0);
     const T a_ov = (cv * detail::fast_exp_t<T>((dot + bv) - m_i)) * inv_Z;
-    if (lane == 0 && alpha_edge_out != nullptr) alpha_edge_out[p * H + h] = a_ov;
+    if (lane == 0 && alpha_edge_out != nullptr)
+      alpha_edge_out[p * H + h] = a_ov;
     const T* vj = vv_bh + j * d_a;
     if constexpr (ExactV64Vec) {
       const auto v0 = detail::ldg_v2<T>(vj, lane);
@@ -4418,7 +4435,8 @@ void fir_attn_l0_jet_csr_fast_kernel(std::size_t B_c,
 #pragma unroll
       for (int k = 0; k < kVChunks; ++k) {
         const std::size_t c = static_cast<std::size_t>(lane + k * 32);
-        if (c < d_v) ov_r[k] = fir_math::fma_t(a_ov, detail::ldg_t(vj + c), ov_r[k]);
+        if (c < d_v)
+          ov_r[k] = fir_math::fma_t(a_ov, detail::ldg_t(vj + c), ov_r[k]);
       }
     }
   }
@@ -4430,7 +4448,8 @@ void fir_attn_l0_jet_csr_fast_kernel(std::size_t B_c,
 #pragma unroll
     for (int k = 0; k < kVChunks; ++k) {
       const std::size_t c = static_cast<std::size_t>(lane + k * 32);
-      if (c < d_v) ov_dst[c] = ov_r[k];
+      if (c < d_v)
+        ov_dst[c] = ov_r[k];
     }
   }
 
@@ -4456,10 +4475,8 @@ void fir_attn_l0_jet_csr_fast_kernel(std::size_t B_c,
     dself_r[1][1] = fir_math::fma_t(gZ_self_1, dvc1, a_ii * g12.y);
     dself_r[2][0] = fir_math::fma_t(gZ_self_2, dvc0, a_ii * g22.x);
     dself_r[2][1] = fir_math::fma_t(gZ_self_2, dvc1, a_ii * g22.y);
-    ol_r[0] = lw_ii_div_z * v2.x +
-              T(2) * (gZ_self_0 * g02.x + gZ_self_1 * g12.x + gZ_self_2 * g22.x) + a_ii * l2.x;
-    ol_r[1] = lw_ii_div_z * v2.y +
-              T(2) * (gZ_self_0 * g02.y + gZ_self_1 * g12.y + gZ_self_2 * g22.y) + a_ii * l2.y;
+    ol_r[0] = lw_ii_div_z * v2.x + T(2) * (gZ_self_0 * g02.x + gZ_self_1 * g12.x + gZ_self_2 * g22.x) + a_ii * l2.x;
+    ol_r[1] = lw_ii_div_z * v2.y + T(2) * (gZ_self_0 * g02.y + gZ_self_1 * g12.y + gZ_self_2 * g22.y) + a_ii * l2.y;
   } else {
 #pragma unroll
     for (int k = 0; k < kVChunks; ++k) {
@@ -4474,8 +4491,7 @@ void fir_attn_l0_jet_csr_fast_kernel(std::size_t B_c,
         dself_r[0][k] = fir_math::fma_t(gZ_self_0, dvc, a_ii * dv0);
         dself_r[1][k] = fir_math::fma_t(gZ_self_1, dvc, a_ii * dv1);
         dself_r[2][k] = fir_math::fma_t(gZ_self_2, dvc, a_ii * dv2);
-        ol_r[k] = lw_ii_div_z * vc + T(2) * (gZ_self_0 * dv0 + gZ_self_1 * dv1 + gZ_self_2 * dv2) +
-                  a_ii * lv;
+        ol_r[k] = lw_ii_div_z * vc + T(2) * (gZ_self_0 * dv0 + gZ_self_1 * dv1 + gZ_self_2 * dv2) + a_ii * lv;
       } else {
         dself_r[0][k] = dself_r[1][k] = dself_r[2][k] = ol_r[k] = T(0);
       }
@@ -4496,8 +4512,7 @@ void fir_attn_l0_jet_csr_fast_kernel(std::size_t B_c,
       j_sg = (s < n_cached) ? s_j[s] : ee_col_idx[p];
       const std::size_t u_sg = ee_edge_to_upair[p];
       s_cb_c[lane] = detail::ldg_t(c_8p_u + u_sg * 8 + static_cast<std::size_t>(sr));
-      s_cb_b[lane] = detail::ldg_t(
-          b_8p_u + (u_sg * 8 + static_cast<std::size_t>(sr)) * B_stride + B_col0 + h);
+      s_cb_b[lane] = detail::ldg_t(b_8p_u + (u_sg * 8 + static_cast<std::size_t>(sr)) * B_stride + B_col0 + h);
       if (ExactQk8 || sr < d_qk) {
         const std::size_t kj_row = static_cast<std::size_t>(j_sg) * d_qk_all + sr;
         const T kv = detail::ldg_t(kv_bh + kj_row);
@@ -4512,7 +4527,8 @@ void fir_attn_l0_jet_csr_fast_kernel(std::size_t B_c,
         dk1 = q_sr * k1;
         dk2 = q_sr * k2;
         lap_l = fir_math::fma_t(s_ql[sr], kv, q_sr * kl);
-        if (s0 >= n_cached) dot_qk = q_sr * kv;
+        if (s0 >= n_cached)
+          dot_qk = q_sr * kv;
       }
     }
 
@@ -4523,7 +4539,8 @@ void fir_attn_l0_jet_csr_fast_kernel(std::size_t B_c,
     dk1 = detail::subwarp8_sum<T>(dk1);
     dk2 = detail::subwarp8_sum<T>(dk2);
     lap_l = detail::subwarp8_sum<T>(lap_l);
-    if (s0 >= n_cached) dot_qk = detail::subwarp8_sum<T>(dot_qk);
+    if (s0 >= n_cached)
+      dot_qk = detail::subwarp8_sum<T>(dot_qk);
 
     const int sb = sg << 3;
     __syncwarp();
@@ -4558,8 +4575,7 @@ void fir_attn_l0_jet_csr_fast_kernel(std::size_t B_c,
       }
 
       const T gl2 = dq0 * dq0 + dq1 * dq1 + dq2 * dq2 + dk0 * dk0 + dk1 * dk1 + dk2 * dk2;
-      const T cross_cl =
-          cgi0 * dq0 + cgi1 * dq1 + cgi2 * dq2 + cgj0 * dk0 + cgj1 * dk1 + cgj2 * dk2;
+      const T cross_cl = cgi0 * dq0 + cgi1 * dq1 + cgi2 * dq2 + cgj0 * dk0 + cgj1 * dk1 + cgj2 * dk2;
 
       T* dst_sc = s_nb_sc + sg * 8;
       dst_sc[0] = a_t;
@@ -4619,10 +4635,10 @@ void fir_attn_l0_jet_csr_fast_kernel(std::size_t B_c,
         dself_r[2][0] = fir_math::fma_t(dw2, dvc0, dself_r[2][0]);
         dself_r[2][1] = fir_math::fma_t(dw2, dvc1, dself_r[2][1]);
 
-        ol_r[0] += lwz * v2.x + ac * l2.x +
-                   T(2) * (gz0 * (g02.x - doe0x) + gz1 * (g12.x - doe1x) + gz2 * (g22.x - doe2x));
-        ol_r[1] += lwz * v2.y + ac * l2.y +
-                   T(2) * (gz0 * (g02.y - doe0y) + gz1 * (g12.y - doe1y) + gz2 * (g22.y - doe2y));
+        ol_r[0] +=
+            lwz * v2.x + ac * l2.x + T(2) * (gz0 * (g02.x - doe0x) + gz1 * (g12.x - doe1x) + gz2 * (g22.x - doe2x));
+        ol_r[1] +=
+            lwz * v2.y + ac * l2.y + T(2) * (gz0 * (g02.y - doe0y) + gz1 * (g12.y - doe1y) + gz2 * (g22.y - doe2y));
       } else {
 #pragma unroll
         for (int k = 0; k < kVChunks; ++k) {
@@ -4646,8 +4662,7 @@ void fir_attn_l0_jet_csr_fast_kernel(std::size_t B_c,
             dself_r[1][k] = fir_math::fma_t(dw1, dvc, dself_r[1][k]);
             dself_r[2][k] = fir_math::fma_t(dw2, dvc, dself_r[2][k]);
 
-            ol_r[k] += lwz * vc + ac * lv +
-                       T(2) * (gz0 * (dv0 - doe0) + gz1 * (dv1 - doe1) + gz2 * (dv2 - doe2));
+            ol_r[k] += lwz * vc + ac * lv + T(2) * (gz0 * (dv0 - doe0) + gz1 * (dv1 - doe1) + gz2 * (dv2 - doe2));
           }
         }
       }
@@ -4681,8 +4696,7 @@ void fir_attn_l0_jet_csr_fast_kernel(std::size_t B_c,
         dself_0[c] = ds0;
         dself_1[c] = ds1;
         dself_2[c] = ds2;
-        ol_dst[c] = ol_r[k] - L_Z * ov_r[k] -
-                    T(2) * (gZ_self_0 * ds0 + gZ_self_1 * ds1 + gZ_self_2 * ds2);
+        ol_dst[c] = ol_r[k] - L_Z * ov_r[k] - T(2) * (gZ_self_0 * ds0 + gZ_self_1 * ds1 + gZ_self_2 * ds2);
       }
     }
   }
@@ -4713,10 +4727,10 @@ __global__ void fir_attn_l0_jet_csr_general_kernel(std::size_t B_c,
                                                    T* __restrict__ alpha_edge_out) {
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  const std::size_t warp_id =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const std::size_t warp_id = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const std::size_t bn = B_c * ne;
-  if (warp_id >= bn * H) return;
+  if (warp_id >= bn * H)
+    return;
 
   const std::size_t h = warp_id % H;
   const std::size_t bi = warp_id / H;
@@ -4782,7 +4796,8 @@ __global__ void fir_attn_l0_jet_csr_general_kernel(std::size_t B_c,
     dot = fir_math::warp_sum<T>(dot);
     if (lane == 0) {
       const T ell = dot + b_8p_u[(u * 8 + 0) * B_stride + B_col0 + h];
-      if (ell > max_loc) max_loc = ell;
+      if (ell > max_loc)
+        max_loc = ell;
       if (s < n_cached) {
         s_edivz[s] = ell;
         s_a[s] = c_8p_u[u * 8 + 0];
@@ -4812,18 +4827,19 @@ __global__ void fir_attn_l0_jet_csr_general_kernel(std::size_t B_c,
     }
     dot = fir_math::warp_sum<T>(dot);
     if (lane == 0) {
-      z_loc += c_8p_u[u * 8 + 0] *
-               fir_math::exp_t((dot + b_8p_u[(u * 8 + 0) * B_stride + B_col0 + h]) - m_i);
+      z_loc += c_8p_u[u * 8 + 0] * fir_math::exp_t((dot + b_8p_u[(u * 8 + 0) * B_stride + B_col0 + h]) - m_i);
     }
   }
   const T inv_Z = T(1) / fir_math::warp_sum<T>(z_loc);
   const T a_ii = w_ii * inv_Z;
-  if (lane == 0 && alpha_self_out != nullptr) alpha_self_out[bi * H + h] = a_ii;
+  if (lane == 0 && alpha_self_out != nullptr)
+    alpha_self_out[bi * H + h] = a_ii;
   for (int s = lane; s < n_cached; s += 32) {
     s_edivz[s] *= inv_Z;
     const T a_s = s_a[s] * inv_Z;
     s_a[s] = a_s;
-    if (alpha_edge_out != nullptr) alpha_edge_out[(p0 + static_cast<std::size_t>(s)) * H + h] = a_s;
+    if (alpha_edge_out != nullptr)
+      alpha_edge_out[(p0 + static_cast<std::size_t>(s)) * H + h] = a_s;
   }
   __syncwarp();
 
@@ -4846,10 +4862,10 @@ __global__ void fir_attn_l0_jet_csr_general_kernel(std::size_t B_c,
       dot = fir_math::fma_t(qi_v[r], kj_v[r], dot);
     }
     dot = fir_math::warp_sum<T>(dot);
-    const T a_s = (c_8p_u[u * 8 + 0] *
-                   fir_math::exp_t((dot + b_8p_u[(u * 8 + 0) * B_stride + B_col0 + h]) - m_i)) *
-                  inv_Z;
-    if (lane == 0 && alpha_edge_out != nullptr) alpha_edge_out[p * H + h] = a_s;
+    const T a_s =
+        (c_8p_u[u * 8 + 0] * fir_math::exp_t((dot + b_8p_u[(u * 8 + 0) * B_stride + B_col0 + h]) - m_i)) * inv_Z;
+    if (lane == 0 && alpha_edge_out != nullptr)
+      alpha_edge_out[p * H + h] = a_s;
     const T* vj_v = V_5p.val_ptr(b) + j * d_a + h * d_v;
     for (std::size_t c = static_cast<std::size_t>(lane); c < d_v; c += 32) {
       ov_dst[c] = fir_math::fma_t(a_s, vj_v[c], ov_dst[c]);
@@ -4872,8 +4888,7 @@ __global__ void fir_attn_l0_jet_csr_general_kernel(std::size_t B_c,
     dself_0[c] = fir_math::fma_t(gZ_self_0, dvc, a_ii * dv0);
     dself_1[c] = fir_math::fma_t(gZ_self_1, dvc, a_ii * dv1);
     dself_2[c] = fir_math::fma_t(gZ_self_2, dvc, a_ii * dv2);
-    ol_dst[c] = lw_ii_div_z * vc + T(2) * (gZ_self_0 * dv0 + gZ_self_1 * dv1 + gZ_self_2 * dv2) +
-                a_ii * lv;
+    ol_dst[c] = lw_ii_div_z * vc + T(2) * (gZ_self_0 * dv0 + gZ_self_1 * dv1 + gZ_self_2 * dv2) + a_ii * lv;
   }
 
   for (int s = 0; s < deg; ++s) {
@@ -4894,7 +4909,8 @@ __global__ void fir_attn_l0_jet_csr_general_kernel(std::size_t B_c,
     T dk0 = T(0), dk1 = T(0), dk2 = T(0), lap_l = T(0);
     for (std::size_t r = static_cast<std::size_t>(lane); r < d_qk; r += 32) {
       const T qv = qi_v[r], kv = kj_v[r];
-      if (s >= n_cached) dot = fir_math::fma_t(qv, kv, dot);
+      if (s >= n_cached)
+        dot = fir_math::fma_t(qv, kv, dot);
       dq0 = fir_math::fma_t(qi_g0[r], kv, dq0);
       dq1 = fir_math::fma_t(qi_g1[r], kv, dq1);
       dq2 = fir_math::fma_t(qi_g2[r], kv, dq2);
@@ -4903,7 +4919,8 @@ __global__ void fir_attn_l0_jet_csr_general_kernel(std::size_t B_c,
       dk2 = fir_math::fma_t(qv, kj_g2[r], dk2);
       lap_l += qi_l[r] * kv + qv * kj_l[r];
     }
-    if (s >= n_cached) dot = fir_math::warp_sum<T>(dot);
+    if (s >= n_cached)
+      dot = fir_math::warp_sum<T>(dot);
     dq0 = fir_math::warp_sum<T>(dq0) + b_8p_u[(u * 8 + off_i + 0) * B_stride + B_col0 + h];
     dq1 = fir_math::warp_sum<T>(dq1) + b_8p_u[(u * 8 + off_i + 1) * B_stride + B_col0 + h];
     dq2 = fir_math::warp_sum<T>(dq2) + b_8p_u[(u * 8 + off_i + 2) * B_stride + B_col0 + h];
@@ -4922,16 +4939,12 @@ __global__ void fir_attn_l0_jet_csr_general_kernel(std::size_t B_c,
       ac = c_8p_u[u * 8 + 0] * edivz;
     }
 
-    const T cgi0 = c_8p_u[u * 8 + off_i + 0], cgi1 = c_8p_u[u * 8 + off_i + 1],
-            cgi2 = c_8p_u[u * 8 + off_i + 2];
-    const T cgj0 = c_8p_u[u * 8 + off_j + 0], cgj1 = c_8p_u[u * 8 + off_j + 1],
-            cgj2 = c_8p_u[u * 8 + off_j + 2];
+    const T cgi0 = c_8p_u[u * 8 + off_i + 0], cgi1 = c_8p_u[u * 8 + off_i + 1], cgi2 = c_8p_u[u * 8 + off_i + 2];
+    const T cgj0 = c_8p_u[u * 8 + off_j + 0], cgj1 = c_8p_u[u * 8 + off_j + 1], cgj2 = c_8p_u[u * 8 + off_j + 2];
     const T clap = c_8p_u[u * 8 + 7];
 
-    const T dw0 = cgi0 * edivz + ac * dq0, dw1 = cgi1 * edivz + ac * dq1,
-            dw2 = cgi2 * edivz + ac * dq2;
-    const T gz0 = cgj0 * edivz + ac * dk0, gz1 = cgj1 * edivz + ac * dk1,
-            gz2 = cgj2 * edivz + ac * dk2;
+    const T dw0 = cgi0 * edivz + ac * dq0, dw1 = cgi1 * edivz + ac * dq1, dw2 = cgi2 * edivz + ac * dq2;
+    const T gz0 = cgj0 * edivz + ac * dk0, gz1 = cgj1 * edivz + ac * dk1, gz2 = cgj2 * edivz + ac * dk2;
     const T gl2 = dq0 * dq0 + dq1 * dq1 + dq2 * dq2 + dk0 * dk0 + dk1 * dk1 + dk2 * dk2;
     const T cross_cl = cgi0 * dq0 + cgi1 * dq1 + cgi2 * dq2 + cgj0 * dk0 + cgj1 * dk1 + cgj2 * dk2;
     const T lwz = clap * edivz + T(2) * edivz * cross_cl + ac * (lap_l + gl2);
@@ -4964,14 +4977,13 @@ __global__ void fir_attn_l0_jet_csr_general_kernel(std::size_t B_c,
       dself_0[c] += dw0 * dvc;
       dself_1[c] += dw1 * dvc;
       dself_2[c] += dw2 * dvc;
-      ol_dst[c] +=
-          lwz * vc + ac * lv + T(2) * (gz0 * (dv0 - doe0) + gz1 * (dv1 - doe1) + gz2 * (dv2 - doe2));
+      ol_dst[c] += lwz * vc + ac * lv + T(2) * (gz0 * (dv0 - doe0) + gz1 * (dv1 - doe1) + gz2 * (dv2 - doe2));
     }
   }
 
   for (std::size_t c = static_cast<std::size_t>(lane); c < d_v; c += 32) {
-    ol_dst[c] = ol_dst[c] - L_Z * ov_dst[c] -
-                T(2) * (gZ_self_0 * dself_0[c] + gZ_self_1 * dself_1[c] + gZ_self_2 * dself_2[c]);
+    ol_dst[c] =
+        ol_dst[c] - L_Z * ov_dst[c] - T(2) * (gZ_self_0 * dself_0[c] + gZ_self_1 * dself_1[c] + gZ_self_2 * dself_2[c]);
   }
 }
 
@@ -4983,39 +4995,42 @@ __global__ void fir_attn_l0_jet_csr_general_kernel(std::size_t B_c,
 // - Register-slimmed staged Pass 4b + direct SMEM `s_nb_sc` reads -> 3 CTAs/SM in FP64 (+50% occ!)
 // -----------------------------------------------------------------------------
 template <typename T, int kVChunks, bool ExactQk8, bool ExactV64Vec = false>
-__global__ __launch_bounds__(128, std::is_same_v<T, float> ? ((ExactQk8 || !ExactV64Vec) ? 4 : 3)
-                                                            : (kVChunks == 1 ? 3 : 2))
-void fir_dense_attn_jet_csr_fast_kernel(std::size_t B_c,
-                                        std::size_t ne,
-                                        std::size_t H,
-                                        std::size_t runtime_d_qk,
-                                        std::size_t d_v,
-                                        std::size_t B_stride,
-                                        std::size_t B_col0,
-                                        std::size_t cap_deg,
-                                        const std::size_t* __restrict__ ee_row_ptr,
-                                        const int* __restrict__ ee_col_idx,
-                                        const std::size_t* __restrict__ ee_edge_to_upair,
-                                        const T* __restrict__ Q_val,
-                                        const T* __restrict__ Q_lap,
-                                        const T* __restrict__ Q_jac,
-                                        ConstDeviceJetView<T> K_5p,
-                                        ConstDeviceJetView<T> V_5p,
-                                        const T* __restrict__ c_8p_u,
-                                        const T* __restrict__ b_8p_u,
-                                        T* __restrict__ a_val_inout,
-                                        T* __restrict__ a_lap_inout,
-                                        T* __restrict__ a_jac_inout,
-                                        T* __restrict__ alpha_self_out,
-                                        T* __restrict__ alpha_edge_out) {
+__global__ __launch_bounds__(
+    128,
+    std::is_same_v<T, float>
+        ? ((ExactQk8 || !ExactV64Vec) ? 4 : 3)
+        : (kVChunks == 1 ? 3
+                         : 2)) void fir_dense_attn_jet_csr_fast_kernel(std::size_t B_c,
+                                                                       std::size_t ne,
+                                                                       std::size_t H,
+                                                                       std::size_t runtime_d_qk,
+                                                                       std::size_t d_v,
+                                                                       std::size_t B_stride,
+                                                                       std::size_t B_col0,
+                                                                       std::size_t cap_deg,
+                                                                       const std::size_t* __restrict__ ee_row_ptr,
+                                                                       const int* __restrict__ ee_col_idx,
+                                                                       const std::size_t* __restrict__ ee_edge_to_upair,
+                                                                       const T* __restrict__ Q_val,
+                                                                       const T* __restrict__ Q_lap,
+                                                                       const T* __restrict__ Q_jac,
+                                                                       ConstDeviceJetView<T> K_5p,
+                                                                       ConstDeviceJetView<T> V_5p,
+                                                                       const T* __restrict__ c_8p_u,
+                                                                       const T* __restrict__ b_8p_u,
+                                                                       T* __restrict__ a_val_inout,
+                                                                       T* __restrict__ a_lap_inout,
+                                                                       T* __restrict__ a_jac_inout,
+                                                                       T* __restrict__ alpha_self_out,
+                                                                       T* __restrict__ alpha_edge_out) {
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int sg = lane >> 3;  // 0..3
   const int sr = lane & 7;   // 0..7
-  const std::size_t warp_id =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const std::size_t warp_id = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const std::size_t bn = B_c * ne;
-  if (warp_id >= bn * H) return;
+  if (warp_id >= bn * H)
+    return;
 
   const int d_qk = ExactQk8 ? 8 : static_cast<int>(runtime_d_qk);
   const std::size_t bh = warp_id / ne;
@@ -5030,8 +5045,7 @@ void fir_dense_attn_jet_csr_fast_kernel(std::size_t B_c,
 
   // Per-warp SMEM: `(236 + 2 * cap_deg) * sizeof(T) + cap_deg * sizeof(int)` (<= 28.0 KB/CTA @ cap_deg=256 FP64)
   extern __shared__ unsigned char smem_raw[];
-  const std::size_t per_warp_bytes =
-      ((236 + 2 * cap_deg) * sizeof(T) + cap_deg * sizeof(int) + 7) & ~std::size_t(7);
+  const std::size_t per_warp_bytes = ((236 + 2 * cap_deg) * sizeof(T) + cap_deg * sizeof(int) + 7) & ~std::size_t(7);
   unsigned char* w_raw = smem_raw + static_cast<std::size_t>(wid) * per_warp_bytes;
   T* s_qv = reinterpret_cast<T*>(w_raw);  // [8]
   T* s_ql = s_qv + 8;                     // [8]
@@ -5113,9 +5127,11 @@ void fir_dense_attn_jet_csr_fast_kernel(std::size_t B_c,
       dot = detail::subwarp8_sum<T>(dot);
       if (sr == 0 && valid_t) {
         const T ell = dot + bc;
-        if (ell > max_loc) max_loc = ell;
+        if (ell > max_loc)
+          max_loc = ell;
         const int s_cur = s0 + t_sg;
-        if (s_cur < n_cached) s_edivz[s_cur] = ell;
+        if (s_cur < n_cached)
+          s_edivz[s_cur] = ell;
       }
     }
   }
@@ -5163,7 +5179,8 @@ void fir_dense_attn_jet_csr_fast_kernel(std::size_t B_c,
     s_edivz[s] *= inv_Z;
     const T a_s = s_a[s] * inv_Z;
     s_a[s] = a_s;
-    if (alpha_edge_out != nullptr) alpha_edge_out[(p0 + static_cast<std::size_t>(s)) * H + h] = a_s;
+    if (alpha_edge_out != nullptr)
+      alpha_edge_out[(p0 + static_cast<std::size_t>(s)) * H + h] = a_s;
   }
   __syncwarp();
 
@@ -5292,16 +5309,13 @@ void fir_dense_attn_jet_csr_fast_kernel(std::size_t B_c,
     const int r1_lo = lane >> 3;
     const int r1_hi = 4 + r1_lo;
     const int r2_col = lane & 7;
-    T g0_acc = s_qg0[r1_lo] * s_qg0[r2_col] + s_qg1[r1_lo] * s_qg1[r2_col] +
-               s_qg2[r1_lo] * s_qg2[r2_col];
-    T g1_acc = s_qg0[r1_hi] * s_qg0[r2_col] + s_qg1[r1_hi] * s_qg1[r2_col] +
-               s_qg2[r1_hi] * s_qg2[r2_col];
+    T g0_acc = s_qg0[r1_lo] * s_qg0[r2_col] + s_qg1[r1_lo] * s_qg1[r2_col] + s_qg2[r1_lo] * s_qg2[r2_col];
+    T g1_acc = s_qg0[r1_hi] * s_qg0[r2_col] + s_qg1[r1_hi] * s_qg1[r2_col] + s_qg2[r1_hi] * s_qg2[r2_col];
 
     for (std::size_t p = p0; p < p1; ++p) {
       const std::size_t slot = bn + p;
       const T qv_c = (sg < 3 && (ExactQk8 || sr < d_qk))
-                         ? detail::ldg_t(Q_jac + (slot * 3 + static_cast<std::size_t>(sg)) * d_qk_all +
-                                         h_dqk + sr)
+                         ? detail::ldg_t(Q_jac + (slot * 3 + static_cast<std::size_t>(sg)) * d_qk_all + h_dqk + sr)
                          : T(0);
 #pragma unroll
       for (int dc = 0; dc < 3; ++dc) {
@@ -5398,11 +5412,9 @@ void fir_dense_attn_jet_csr_fast_kernel(std::size_t B_c,
       const auto g22 = detail::ldg_v2<T>(V_5p.grad_ptr(b, 2) + h_dv + vi_row, lane);
       const auto l2 = detail::ldg_v2<T>(V_5p.lap_ptr(b) + h_dv + vi_row, lane);
       const T dvc0 = v2.x - oi_r[0], dvc1 = v2.y - oi_r[1];
-      LN_r[0] = lw_ii_div_z * v2.x +
-                T(2) * (dw_ii_div_z0 * g02.x + dw_ii_div_z1 * g12.x + dw_ii_div_z2 * g22.x) +
+      LN_r[0] = lw_ii_div_z * v2.x + T(2) * (dw_ii_div_z0 * g02.x + dw_ii_div_z1 * g12.x + dw_ii_div_z2 * g22.x) +
                 a_ii * l2.x;
-      LN_r[1] = lw_ii_div_z * v2.y +
-                T(2) * (dw_ii_div_z0 * g02.y + dw_ii_div_z1 * g12.y + dw_ii_div_z2 * g22.y) +
+      LN_r[1] = lw_ii_div_z * v2.y + T(2) * (dw_ii_div_z0 * g02.y + dw_ii_div_z1 * g12.y + dw_ii_div_z2 * g22.y) +
                 a_ii * l2.y;
       doself_r[0][0] = fir_math::fma_t(rho_self0, dvc0, a_ii * g02.x);
       doself_r[0][1] = fir_math::fma_t(rho_self0, dvc1, a_ii * g02.y);
@@ -5421,9 +5433,8 @@ void fir_dense_attn_jet_csr_fast_kernel(std::size_t B_c,
           const T dv1 = detail::ldg_t(V_5p.grad_ptr(b, 1) + h_dv + vi_row + c);
           const T dv2 = detail::ldg_t(V_5p.grad_ptr(b, 2) + h_dv + vi_row + c);
           const T lv = detail::ldg_t(V_5p.lap_ptr(b) + h_dv + vi_row + c);
-          LN_r[k] = lw_ii_div_z * vc +
-                    T(2) * (dw_ii_div_z0 * dv0 + dw_ii_div_z1 * dv1 + dw_ii_div_z2 * dv2) +
-                    a_ii * lv;
+          LN_r[k] =
+              lw_ii_div_z * vc + T(2) * (dw_ii_div_z0 * dv0 + dw_ii_div_z1 * dv1 + dw_ii_div_z2 * dv2) + a_ii * lv;
           doself_r[0][k] = fir_math::fma_t(rho_self0, dvc, a_ii * dv0);
           doself_r[1][k] = fir_math::fma_t(rho_self1, dvc, a_ii * dv1);
           doself_r[2][k] = fir_math::fma_t(rho_self2, dvc, a_ii * dv2);
@@ -5450,8 +5461,7 @@ void fir_dense_attn_jet_csr_fast_kernel(std::size_t B_c,
         j_sg = (s < n_cached) ? s_j[s] : ee_col_idx[p];
         const std::size_t u_sg = ee_edge_to_upair[p];
         s_cb_c[lane] = detail::ldg_t(c_8p_u + u_sg * 8 + static_cast<std::size_t>(sr));
-        s_cb_b[lane] = detail::ldg_t(
-            b_8p_u + (u_sg * 8 + static_cast<std::size_t>(sr)) * B_stride + B_col0 + h);
+        s_cb_b[lane] = detail::ldg_t(b_8p_u + (u_sg * 8 + static_cast<std::size_t>(sr)) * B_stride + B_col0 + h);
         if (ExactQk8 || sr < d_qk) {
           const std::size_t s_nb = bn + p;
           const std::size_t h_off = h_dqk + static_cast<std::size_t>(sr);
@@ -5556,10 +5566,9 @@ void fir_dense_attn_jet_csr_fast_kernel(std::size_t B_c,
         const T dli0 = dqi_kj0 + bgi0, dli1 = dqi_kj1 + bgi1, dli2 = dqi_kj2 + bgi2;
         const T dlj0 = dqp_kj0 + bkv0, dlj1 = dqp_kj1 + bkv1, dlj2 = dqp_kj2 + bkv2;
         const T gl2 = kGk + bkv0 * (bkv0 + T(2) * dqp_kj0) + bgi0 * (bgi0 + T(2) * dqi_kj0) +
-                      bkv1 * (bkv1 + T(2) * dqp_kj1) + bgi1 * (bgi1 + T(2) * dqi_kj1) +
-                      bkv2 * (bkv2 + T(2) * dqp_kj2) + bgi2 * (bgi2 + T(2) * dqi_kj2);
-        const T cross_cl =
-            cgi0 * dli0 + cgi1 * dli1 + cgi2 * dli2 + cgj0 * dlj0 + cgj1 * dlj1 + cgj2 * dlj2;
+                      bkv1 * (bkv1 + T(2) * dqp_kj1) + bgi1 * (bgi1 + T(2) * dqi_kj1) + bkv2 * (bkv2 + T(2) * dqp_kj2) +
+                      bgi2 * (bgi2 + T(2) * dqi_kj2);
+        const T cross_cl = cgi0 * dli0 + cgi1 * dli1 + cgi2 * dli2 + cgj0 * dlj0 + cgj1 * dlj1 + cgj2 * dlj2;
 
         dst_sc[0] = a_ij;
         dst_sc[1] = rloc0;
@@ -5735,10 +5744,8 @@ void fir_dense_attn_jet_csr_fast_kernel(std::size_t B_c,
     const T dos0x = m0x + doself_r[0][0], dos0y = m0y + doself_r[0][1];
     const T dos1x = m1x + doself_r[1][0], dos1y = m1y + doself_r[1][1];
     const T dos2x = m2x + doself_r[2][0], dos2y = m2y + doself_r[2][1];
-    const T lap_ox = LN_r[0] - L_Z * oi_r[0] -
-                     T(2) * (gZ_self0 * dos0x + gZ_self1 * dos1x + gZ_self2 * dos2x);
-    const T lap_oy = LN_r[1] - L_Z * oi_r[1] -
-                     T(2) * (gZ_self0 * dos0y + gZ_self1 * dos1y + gZ_self2 * dos2y);
+    const T lap_ox = LN_r[0] - L_Z * oi_r[0] - T(2) * (gZ_self0 * dos0x + gZ_self1 * dos1x + gZ_self2 * dos2x);
+    const T lap_oy = LN_r[1] - L_Z * oi_r[1] - T(2) * (gZ_self0 * dos0y + gZ_self1 * dos1y + gZ_self2 * dos2y);
     const auto pv = detail::ldg_v2<T>(av_dst, lane);
     detail::stg_v2<T>(av_dst, lane, pv.x + oi_r[0], pv.y + oi_r[1]);
     const auto ps0 = detail::ldg_v2<T>(as_0, lane);
@@ -5767,8 +5774,7 @@ void fir_dense_attn_jet_csr_fast_kernel(std::size_t B_c,
         const T dos0 = m0 + doself_r[0][k];
         const T dos1 = m1 + doself_r[1][k];
         const T dos2 = m2 + doself_r[2][k];
-        const T lap_o = LN_r[k] - L_Z * oi_r[k] -
-                        T(2) * (gZ_self0 * dos0 + gZ_self1 * dos1 + gZ_self2 * dos2);
+        const T lap_o = LN_r[k] - L_Z * oi_r[k] - T(2) * (gZ_self0 * dos0 + gZ_self1 * dos1 + gZ_self2 * dos2);
         av_dst[c] += oi_r[k];
         as_0[c] += dos0;
         as_1[c] += dos1;
@@ -5807,16 +5813,15 @@ __global__ void fir_dense_attn_jet_csr_general_kernel(std::size_t B_c,
                                                       T* __restrict__ alpha_self_out,
                                                       T* __restrict__ alpha_edge_out) {
   const std::size_t warp_in_blk = static_cast<std::size_t>(threadIdx.x >> 5);
-  const std::size_t warp_id =
-      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const std::size_t warp_id = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t bn = B_c * ne;
-  if (warp_id >= bn * H) return;
+  if (warp_id >= bn * H)
+    return;
 
   extern __shared__ unsigned char smem_raw[];
-  T* ws = (gmem_scratch != nullptr)
-              ? (gmem_scratch + warp_id * per_warp_elems)
-              : (reinterpret_cast<T*>(smem_raw) + warp_in_blk * per_warp_elems);
+  T* ws = (gmem_scratch != nullptr) ? (gmem_scratch + warp_id * per_warp_elems)
+                                    : (reinterpret_cast<T*>(smem_raw) + warp_in_blk * per_warp_elems);
 
   T* s_kbar = ws;
   T* s_oi = s_kbar + d_qk;
@@ -5884,7 +5889,8 @@ __global__ void fir_dense_attn_jet_csr_general_kernel(std::size_t B_c,
     dot = fir_math::warp_sum<T>(dot);
     if (lane == 0) {
       const T ell = dot + b_8p_u[(u * 8 + 0) * B_stride + B_col0 + h];
-      if (ell > max_loc) max_loc = ell;
+      if (ell > max_loc)
+        max_loc = ell;
       if (s < n_cached) {
         s_edivz[s] = ell;
         s_a[s] = c_8p_u[u * 8 + 0];
@@ -5914,18 +5920,19 @@ __global__ void fir_dense_attn_jet_csr_general_kernel(std::size_t B_c,
     }
     dot = fir_math::warp_sum<T>(dot);
     if (lane == 0) {
-      z_loc += c_8p_u[u * 8 + 0] *
-               fir_math::exp_t((dot + b_8p_u[(u * 8 + 0) * B_stride + B_col0 + h]) - m_i);
+      z_loc += c_8p_u[u * 8 + 0] * fir_math::exp_t((dot + b_8p_u[(u * 8 + 0) * B_stride + B_col0 + h]) - m_i);
     }
   }
   const T inv_Z = T(1) / fir_math::warp_sum<T>(z_loc);
   const T a_ii = w_ii * inv_Z;
-  if (lane == 0 && alpha_self_out != nullptr) alpha_self_out[bi * H + h] = a_ii;
+  if (lane == 0 && alpha_self_out != nullptr)
+    alpha_self_out[bi * H + h] = a_ii;
   for (int s = lane; s < n_cached; s += 32) {
     s_edivz[s] *= inv_Z;
     const T a_s = s_a[s] * inv_Z;
     s_a[s] = a_s;
-    if (alpha_edge_out != nullptr) alpha_edge_out[(p0 + static_cast<std::size_t>(s)) * H + h] = a_s;
+    if (alpha_edge_out != nullptr)
+      alpha_edge_out[(p0 + static_cast<std::size_t>(s)) * H + h] = a_s;
   }
   __syncwarp();
 
@@ -5956,10 +5963,9 @@ __global__ void fir_dense_attn_jet_csr_general_kernel(std::size_t B_c,
         dot = fir_math::fma_t(qi_v[r], kj_v[r], dot);
       }
       dot = fir_math::warp_sum<T>(dot);
-      a_s = (c_8p_u[u * 8 + 0] *
-             fir_math::exp_t((dot + b_8p_u[(u * 8 + 0) * B_stride + B_col0 + h]) - m_i)) *
-            inv_Z;
-      if (lane == 0 && alpha_edge_out != nullptr) alpha_edge_out[p * H + h] = a_s;
+      a_s = (c_8p_u[u * 8 + 0] * fir_math::exp_t((dot + b_8p_u[(u * 8 + 0) * B_stride + B_col0 + h]) - m_i)) * inv_Z;
+      if (lane == 0 && alpha_edge_out != nullptr)
+        alpha_edge_out[p * H + h] = a_s;
     }
     for (std::size_t r = static_cast<std::size_t>(lane); r < d_qk; r += 32) {
       s_kbar[r] = fir_math::fma_t(a_s, kj_v[r], s_kbar[r]);
@@ -6015,7 +6021,8 @@ __global__ void fir_dense_attn_jet_csr_general_kernel(std::size_t B_c,
     dqi_kb2 += q2 * kb;
     lap_l_ii += ql * kv + qv * kl + T(2) * (q0 * k0 + q1 * k1 + q2 * k2);
     T gk = T(0);
-    for (std::size_t r2 = 0; r2 < d_qk; ++r2) gk = fir_math::fma_t(s_Gcov[r * d_qk + r2], ki_v[r2], gk);
+    for (std::size_t r2 = 0; r2 < d_qk; ++r2)
+      gk = fir_math::fma_t(s_Gcov[r * d_qk + r2], ki_v[r2], gk);
     kGk_ii = fir_math::fma_t(kv, gk, kGk_ii);
   }
   bkv_i0 = fir_math::warp_sum<T>(bkv_i0);
@@ -6043,8 +6050,7 @@ __global__ void fir_dense_attn_jet_csr_general_kernel(std::size_t B_c,
   for (std::size_t c = static_cast<std::size_t>(lane); c < d_v; c += 32) {
     const T vc = vi_v[c], dvc = vc - s_oi[c];
     const T dv0 = vi_g0[c], dv1 = vi_g1[c], dv2 = vi_g2[c], lv = vi_l[c];
-    s_LN[c] = lw_ii_div_z * vc +
-              T(2) * (dw_ii_div_z0 * dv0 + dw_ii_div_z1 * dv1 + dw_ii_div_z2 * dv2) + a_ii * lv;
+    s_LN[c] = lw_ii_div_z * vc + T(2) * (dw_ii_div_z0 * dv0 + dw_ii_div_z1 * dv1 + dw_ii_div_z2 * dv2) + a_ii * lv;
     s_doself[0 * d_v + c] = rho_self0 * dvc + a_ii * dv0;
     s_doself[1 * d_v + c] = rho_self1 * dvc + a_ii * dv1;
     s_doself[2 * d_v + c] = rho_self2 * dvc + a_ii * dv2;
@@ -6078,7 +6084,8 @@ __global__ void fir_dense_attn_jet_csr_general_kernel(std::size_t B_c,
       const T qv = qi_v[r], ql = qi_l[r], kv = kj_v[r];
       const T k0 = kj_g0[r], k1 = kj_g1[r], k2 = kj_g2[r], kl = kj_l[r];
       const T p0r = dqp0[r], p1r = dqp1[r], p2r = dqp2[r], kb = s_kbar[r];
-      if (s >= n_cached) dot_qk = fir_math::fma_t(qv, kv, dot_qk);
+      if (s >= n_cached)
+        dot_qk = fir_math::fma_t(qv, kv, dot_qk);
       dq_kb0 += p0r * kb;
       dq_kb1 += p1r * kb;
       dq_kb2 += p2r * kb;
@@ -6093,10 +6100,12 @@ __global__ void fir_dense_attn_jet_csr_general_kernel(std::size_t B_c,
       dqi_kj2 += qi_g2[r] * kv;
       lap_l += ql * kv + qv * kl + T(2) * (p0r * k0 + p1r * k1 + p2r * k2);
       T gk = T(0);
-      for (std::size_t r2 = 0; r2 < d_qk; ++r2) gk = fir_math::fma_t(s_Gcov[r * d_qk + r2], kj_v[r2], gk);
+      for (std::size_t r2 = 0; r2 < d_qk; ++r2)
+        gk = fir_math::fma_t(s_Gcov[r * d_qk + r2], kj_v[r2], gk);
       kGk = fir_math::fma_t(kv, gk, kGk);
     }
-    if (s >= n_cached) dot_qk = fir_math::warp_sum<T>(dot_qk);
+    if (s >= n_cached)
+      dot_qk = fir_math::warp_sum<T>(dot_qk);
     dq_kb0 = fir_math::warp_sum<T>(dq_kb0);
     dq_kb1 = fir_math::warp_sum<T>(dq_kb1);
     dq_kb2 = fir_math::warp_sum<T>(dq_kb2);
@@ -6115,10 +6124,8 @@ __global__ void fir_dense_attn_jet_csr_general_kernel(std::size_t B_c,
     const T bgi0 = b_8p_u[(u * 8 + off_i + 0) * B_stride + B_col0 + h];
     const T bgi1 = b_8p_u[(u * 8 + off_i + 1) * B_stride + B_col0 + h];
     const T bgi2 = b_8p_u[(u * 8 + off_i + 2) * B_stride + B_col0 + h];
-    const T cgi0 = c_8p_u[u * 8 + off_i + 0], cgi1 = c_8p_u[u * 8 + off_i + 1],
-            cgi2 = c_8p_u[u * 8 + off_i + 2];
-    const T cgj0 = c_8p_u[u * 8 + off_j + 0], cgj1 = c_8p_u[u * 8 + off_j + 1],
-            cgj2 = c_8p_u[u * 8 + off_j + 2];
+    const T cgi0 = c_8p_u[u * 8 + off_i + 0], cgi1 = c_8p_u[u * 8 + off_i + 1], cgi2 = c_8p_u[u * 8 + off_i + 2];
+    const T cgj0 = c_8p_u[u * 8 + off_j + 0], cgj1 = c_8p_u[u * 8 + off_j + 1], cgj2 = c_8p_u[u * 8 + off_j + 2];
     const T clap = c_8p_u[u * 8 + 7];
 
     T edivz = T(0), a_ij = T(0);
@@ -6145,10 +6152,9 @@ __global__ void fir_dense_attn_jet_csr_general_kernel(std::size_t B_c,
     const T dli0 = dqi_kj0 + bgi0, dli1 = dqi_kj1 + bgi1, dli2 = dqi_kj2 + bgi2;
     const T dlj0 = dqp_kj0 + bkv0, dlj1 = dqp_kj1 + bkv1, dlj2 = dqp_kj2 + bkv2;
     const T gl2 = kGk + bkv0 * (bkv0 + T(2) * dqp_kj0) + bgi0 * (bgi0 + T(2) * dqi_kj0) +
-                  bkv1 * (bkv1 + T(2) * dqp_kj1) + bgi1 * (bgi1 + T(2) * dqi_kj1) +
-                  bkv2 * (bkv2 + T(2) * dqp_kj2) + bgi2 * (bgi2 + T(2) * dqi_kj2);
-    const T cross_cl =
-        cgi0 * dli0 + cgi1 * dli1 + cgi2 * dli2 + cgj0 * dlj0 + cgj1 * dlj1 + cgj2 * dlj2;
+                  bkv1 * (bkv1 + T(2) * dqp_kj1) + bgi1 * (bgi1 + T(2) * dqi_kj1) + bkv2 * (bkv2 + T(2) * dqp_kj2) +
+                  bgi2 * (bgi2 + T(2) * dqi_kj2);
+    const T cross_cl = cgi0 * dli0 + cgi1 * dli1 + cgi2 * dli2 + cgj0 * dlj0 + cgj1 * dlj1 + cgj2 * dlj2;
     const T lw_div_z = clap * edivz + T(2) * edivz * cross_cl + a_ij * (lap_l + gl2);
     const T dwj0 = cgj0 * edivz + a_ij * dlj0;
     const T dwj1 = cgj1 * edivz + a_ij * dlj1;
@@ -6185,8 +6191,7 @@ __global__ void fir_dense_attn_jet_csr_general_kernel(std::size_t B_c,
       s_doself[1 * d_v + c] += rho_i1 * dvc;
       s_doself[2 * d_v + c] += rho_i2 * dvc;
       s_LN[c] += lw_div_z * vc + a_ij * lv +
-                 T(2) * (dwj0 * dv0 + dwj1 * dv1 + dwj2 * dv2 -
-                         (gZe0 * doe0 + gZe1 * doe1 + gZe2 * doe2));
+                 T(2) * (dwj0 * dv0 + dwj1 * dv1 + dwj2 * dv2 - (gZe0 * doe0 + gZe1 * doe1 + gZe2 * doe2));
     }
   }
 
@@ -6210,8 +6215,7 @@ __global__ void fir_dense_attn_jet_csr_general_kernel(std::size_t B_c,
     const T dos0 = m0 + s_doself[0 * d_v + c];
     const T dos1 = m1 + s_doself[1 * d_v + c];
     const T dos2 = m2 + s_doself[2 * d_v + c];
-    const T lap_o = s_LN[c] - L_Z * s_oi[c] -
-                    T(2) * (gZ_self0 * dos0 + gZ_self1 * dos1 + gZ_self2 * dos2);
+    const T lap_o = s_LN[c] - L_Z * s_oi[c] - T(2) * (gZ_self0 * dos0 + gZ_self1 * dos1 + gZ_self2 * dos2);
     av_dst[c] += s_oi[c];
     as_0[c] += dos0;
     as_1[c] += dos1;
@@ -6242,74 +6246,58 @@ inline void launch_fir_attn_l0_jet_csr(CudaContext& ctx,
                                        T* alpha_self_out = nullptr,
                                        T* alpha_edge_out = nullptr) {
   const std::size_t warps = g.B_c * g.ne * H;
-  if (warps == 0) return;
+  if (warps == 0)
+    return;
   const unsigned int grid = static_cast<unsigned int>((warps + 3) / 4);
-  const std::size_t cap_deg =
-      std::min<std::size_t>(g.ne > 0 ? g.ne - 1 : 0, detail::kMaxCacheDeg);
+  const std::size_t cap_deg = std::min<std::size_t>(g.ne > 0 ? g.ne - 1 : 0, detail::kMaxCacheDeg);
 
   if (d_qk <= 8 && d_v <= 64) {
-    const std::size_t per_warp_bytes =
-        ((136 + 2 * cap_deg) * sizeof(T) + cap_deg * sizeof(int) + 7) & ~std::size_t(7);
+    const std::size_t per_warp_bytes = ((136 + 2 * cap_deg) * sizeof(T) + cap_deg * sizeof(int) + 7) & ~std::size_t(7);
     const std::size_t smem_bytes = 4 * per_warp_bytes;
-    const bool vec64 = (d_v == 64) && detail::is_aligned16(V_5p.val_ptr(0)) &&
-                       detail::is_aligned16(out_sparse.val) &&
-                       detail::is_aligned16(out_sparse.lap) &&
-                       detail::is_aligned16(out_sparse.jac);
+    const bool vec64 = (d_v == 64) && detail::is_aligned16(V_5p.val_ptr(0)) && detail::is_aligned16(out_sparse.val) &&
+                       detail::is_aligned16(out_sparse.lap) && detail::is_aligned16(out_sparse.jac);
     if (vec64) {
       if (d_qk == 8) {
-        attn_jet_detail::fir_attn_l0_jet_csr_fast_kernel<T, 2, true, true>
-            <<<grid, 128, smem_bytes, ctx.stream()>>>(
-                g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx,
-                g.ee_edge_to_upair, Q_5p, K_5p, V_5p, c_8p_u, b_8p_u, out_sparse.val,
-                out_sparse.lap, out_sparse.jac, alpha_self_out, alpha_edge_out);
+        attn_jet_detail::fir_attn_l0_jet_csr_fast_kernel<T, 2, true, true><<<grid, 128, smem_bytes, ctx.stream()>>>(
+            g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx, g.ee_edge_to_upair, Q_5p,
+            K_5p, V_5p, c_8p_u, b_8p_u, out_sparse.val, out_sparse.lap, out_sparse.jac, alpha_self_out, alpha_edge_out);
         FERMINET_CUDA_LAUNCH_CHECK();
       } else {
-        attn_jet_detail::fir_attn_l0_jet_csr_fast_kernel<T, 2, false, true>
-            <<<grid, 128, smem_bytes, ctx.stream()>>>(
-                g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx,
-                g.ee_edge_to_upair, Q_5p, K_5p, V_5p, c_8p_u, b_8p_u, out_sparse.val,
-                out_sparse.lap, out_sparse.jac, alpha_self_out, alpha_edge_out);
+        attn_jet_detail::fir_attn_l0_jet_csr_fast_kernel<T, 2, false, true><<<grid, 128, smem_bytes, ctx.stream()>>>(
+            g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx, g.ee_edge_to_upair, Q_5p,
+            K_5p, V_5p, c_8p_u, b_8p_u, out_sparse.val, out_sparse.lap, out_sparse.jac, alpha_self_out, alpha_edge_out);
         FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else if (d_v <= 32) {
       if (d_qk == 8) {
-        attn_jet_detail::fir_attn_l0_jet_csr_fast_kernel<T, 1, true, false>
-            <<<grid, 128, smem_bytes, ctx.stream()>>>(
-                g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx,
-                g.ee_edge_to_upair, Q_5p, K_5p, V_5p, c_8p_u, b_8p_u, out_sparse.val,
-                out_sparse.lap, out_sparse.jac, alpha_self_out, alpha_edge_out);
+        attn_jet_detail::fir_attn_l0_jet_csr_fast_kernel<T, 1, true, false><<<grid, 128, smem_bytes, ctx.stream()>>>(
+            g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx, g.ee_edge_to_upair, Q_5p,
+            K_5p, V_5p, c_8p_u, b_8p_u, out_sparse.val, out_sparse.lap, out_sparse.jac, alpha_self_out, alpha_edge_out);
         FERMINET_CUDA_LAUNCH_CHECK();
       } else {
-        attn_jet_detail::fir_attn_l0_jet_csr_fast_kernel<T, 1, false, false>
-            <<<grid, 128, smem_bytes, ctx.stream()>>>(
-                g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx,
-                g.ee_edge_to_upair, Q_5p, K_5p, V_5p, c_8p_u, b_8p_u, out_sparse.val,
-                out_sparse.lap, out_sparse.jac, alpha_self_out, alpha_edge_out);
+        attn_jet_detail::fir_attn_l0_jet_csr_fast_kernel<T, 1, false, false><<<grid, 128, smem_bytes, ctx.stream()>>>(
+            g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx, g.ee_edge_to_upair, Q_5p,
+            K_5p, V_5p, c_8p_u, b_8p_u, out_sparse.val, out_sparse.lap, out_sparse.jac, alpha_self_out, alpha_edge_out);
         FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else {
       if (d_qk == 8) {
-        attn_jet_detail::fir_attn_l0_jet_csr_fast_kernel<T, 2, true, false>
-            <<<grid, 128, smem_bytes, ctx.stream()>>>(
-                g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx,
-                g.ee_edge_to_upair, Q_5p, K_5p, V_5p, c_8p_u, b_8p_u, out_sparse.val,
-                out_sparse.lap, out_sparse.jac, alpha_self_out, alpha_edge_out);
+        attn_jet_detail::fir_attn_l0_jet_csr_fast_kernel<T, 2, true, false><<<grid, 128, smem_bytes, ctx.stream()>>>(
+            g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx, g.ee_edge_to_upair, Q_5p,
+            K_5p, V_5p, c_8p_u, b_8p_u, out_sparse.val, out_sparse.lap, out_sparse.jac, alpha_self_out, alpha_edge_out);
         FERMINET_CUDA_LAUNCH_CHECK();
       } else {
-        attn_jet_detail::fir_attn_l0_jet_csr_fast_kernel<T, 2, false, false>
-            <<<grid, 128, smem_bytes, ctx.stream()>>>(
-                g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx,
-                g.ee_edge_to_upair, Q_5p, K_5p, V_5p, c_8p_u, b_8p_u, out_sparse.val,
-                out_sparse.lap, out_sparse.jac, alpha_self_out, alpha_edge_out);
+        attn_jet_detail::fir_attn_l0_jet_csr_fast_kernel<T, 2, false, false><<<grid, 128, smem_bytes, ctx.stream()>>>(
+            g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx, g.ee_edge_to_upair, Q_5p,
+            K_5p, V_5p, c_8p_u, b_8p_u, out_sparse.val, out_sparse.lap, out_sparse.jac, alpha_self_out, alpha_edge_out);
         FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
   } else {
     const std::size_t smem_bytes = 4 * (2 * cap_deg) * sizeof(T);
     attn_jet_detail::fir_attn_l0_jet_csr_general_kernel<T><<<grid, 128, smem_bytes, ctx.stream()>>>(
-        g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx,
-        g.ee_edge_to_upair, Q_5p, K_5p, V_5p, c_8p_u, b_8p_u, out_sparse.val, out_sparse.lap,
-        out_sparse.jac, alpha_self_out, alpha_edge_out);
+        g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx, g.ee_edge_to_upair, Q_5p,
+        K_5p, V_5p, c_8p_u, b_8p_u, out_sparse.val, out_sparse.lap, out_sparse.jac, alpha_self_out, alpha_edge_out);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
@@ -6336,72 +6324,60 @@ inline void launch_fir_dense_attn_jet_csr(CudaContext& ctx,
                                           T* alpha_self_out = nullptr,
                                           T* alpha_edge_out = nullptr) {
   const std::size_t warps = g.B_c * g.ne * H;
-  if (warps == 0) return;
+  if (warps == 0)
+    return;
 
-  const std::size_t cap_deg =
-      std::min<std::size_t>(g.ne > 0 ? g.ne - 1 : 0, detail::kMaxCacheDeg);
+  const std::size_t cap_deg = std::min<std::size_t>(g.ne > 0 ? g.ne - 1 : 0, detail::kMaxCacheDeg);
 
   if (d_qk <= 8 && d_v <= 64) {
     const unsigned int grid = static_cast<unsigned int>((warps + 3) / 4);
-    const std::size_t per_warp_bytes =
-        ((236 + 2 * cap_deg) * sizeof(T) + cap_deg * sizeof(int) + 7) & ~std::size_t(7);
+    const std::size_t per_warp_bytes = ((236 + 2 * cap_deg) * sizeof(T) + cap_deg * sizeof(int) + 7) & ~std::size_t(7);
     const std::size_t smem_bytes = 4 * per_warp_bytes;
     const bool vec64 = (d_v == 64) && detail::is_aligned16(V_5p.val_ptr(0)) &&
-                       detail::is_aligned16(a_sparse_inout.val) &&
-                       detail::is_aligned16(a_sparse_inout.lap) &&
+                       detail::is_aligned16(a_sparse_inout.val) && detail::is_aligned16(a_sparse_inout.lap) &&
                        detail::is_aligned16(a_sparse_inout.jac);
     if (vec64) {
       if (d_qk == 8) {
-        attn_jet_detail::fir_dense_attn_jet_csr_fast_kernel<T, 2, true, true>
-            <<<grid, 128, smem_bytes, ctx.stream()>>>(
-                g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx,
-                g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p, c_8p_u,
-                b_8p_u, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac, alpha_self_out,
-                alpha_edge_out);
+        attn_jet_detail::fir_dense_attn_jet_csr_fast_kernel<T, 2, true, true><<<grid, 128, smem_bytes, ctx.stream()>>>(
+            g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx, g.ee_edge_to_upair,
+            Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p, c_8p_u, b_8p_u, a_sparse_inout.val,
+            a_sparse_inout.lap, a_sparse_inout.jac, alpha_self_out, alpha_edge_out);
         FERMINET_CUDA_LAUNCH_CHECK();
       } else {
-        attn_jet_detail::fir_dense_attn_jet_csr_fast_kernel<T, 2, false, true>
-            <<<grid, 128, smem_bytes, ctx.stream()>>>(
-                g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx,
-                g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p, c_8p_u,
-                b_8p_u, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac, alpha_self_out,
-                alpha_edge_out);
+        attn_jet_detail::fir_dense_attn_jet_csr_fast_kernel<T, 2, false, true><<<grid, 128, smem_bytes, ctx.stream()>>>(
+            g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx, g.ee_edge_to_upair,
+            Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p, c_8p_u, b_8p_u, a_sparse_inout.val,
+            a_sparse_inout.lap, a_sparse_inout.jac, alpha_self_out, alpha_edge_out);
         FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else if (d_v <= 32) {
       if (d_qk == 8) {
-        attn_jet_detail::fir_dense_attn_jet_csr_fast_kernel<T, 1, true, false>
-            <<<grid, 128, smem_bytes, ctx.stream()>>>(
-                g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx,
-                g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p, c_8p_u,
-                b_8p_u, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac, alpha_self_out,
-                alpha_edge_out);
+        attn_jet_detail::fir_dense_attn_jet_csr_fast_kernel<T, 1, true, false><<<grid, 128, smem_bytes, ctx.stream()>>>(
+            g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx, g.ee_edge_to_upair,
+            Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p, c_8p_u, b_8p_u, a_sparse_inout.val,
+            a_sparse_inout.lap, a_sparse_inout.jac, alpha_self_out, alpha_edge_out);
         FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         attn_jet_detail::fir_dense_attn_jet_csr_fast_kernel<T, 1, false, false>
             <<<grid, 128, smem_bytes, ctx.stream()>>>(
-                g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx,
-                g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p, c_8p_u,
-                b_8p_u, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac, alpha_self_out,
-                alpha_edge_out);
+                g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx, g.ee_edge_to_upair,
+                Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p, c_8p_u, b_8p_u, a_sparse_inout.val,
+                a_sparse_inout.lap, a_sparse_inout.jac, alpha_self_out, alpha_edge_out);
         FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else {
       if (d_qk == 8) {
-        attn_jet_detail::fir_dense_attn_jet_csr_fast_kernel<T, 2, true, false>
-            <<<grid, 128, smem_bytes, ctx.stream()>>>(
-                g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx,
-                g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p, c_8p_u,
-                b_8p_u, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac, alpha_self_out,
-                alpha_edge_out);
+        attn_jet_detail::fir_dense_attn_jet_csr_fast_kernel<T, 2, true, false><<<grid, 128, smem_bytes, ctx.stream()>>>(
+            g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx, g.ee_edge_to_upair,
+            Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p, c_8p_u, b_8p_u, a_sparse_inout.val,
+            a_sparse_inout.lap, a_sparse_inout.jac, alpha_self_out, alpha_edge_out);
         FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         attn_jet_detail::fir_dense_attn_jet_csr_fast_kernel<T, 2, false, false>
             <<<grid, 128, smem_bytes, ctx.stream()>>>(
-                g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx,
-                g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p, c_8p_u,
-                b_8p_u, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac, alpha_self_out,
-                alpha_edge_out);
+                g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx, g.ee_edge_to_upair,
+                Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p, c_8p_u, b_8p_u, a_sparse_inout.val,
+                a_sparse_inout.lap, a_sparse_inout.jac, alpha_self_out, alpha_edge_out);
         FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
@@ -6416,27 +6392,24 @@ inline void launch_fir_dense_attn_jet_csr(CudaContext& ctx,
   if (configure_kernel_smem(ctx, kern, 4 * per_warp_bytes)) {
     const unsigned int grid = static_cast<unsigned int>((warps + 3) / 4);
     kern<<<grid, 128, 4 * per_warp_bytes, ctx.stream()>>>(
-        g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, per_warp_elems, g.ee_row_ptr,
-        g.ee_col_idx, g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p,
-        c_8p_u, b_8p_u, nullptr, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac,
-        alpha_self_out, alpha_edge_out);
+        g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, per_warp_elems, g.ee_row_ptr, g.ee_col_idx,
+        g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p, c_8p_u, b_8p_u, nullptr,
+        a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac, alpha_self_out, alpha_edge_out);
     FERMINET_CUDA_LAUNCH_CHECK();
   } else if (configure_kernel_smem(ctx, kern, per_warp_bytes)) {
     kern<<<static_cast<unsigned int>(warps), 32, per_warp_bytes, ctx.stream()>>>(
-        g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, per_warp_elems, g.ee_row_ptr,
-        g.ee_col_idx, g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p,
-        c_8p_u, b_8p_u, nullptr, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac,
-        alpha_self_out, alpha_edge_out);
+        g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, per_warp_elems, g.ee_row_ptr, g.ee_col_idx,
+        g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p, c_8p_u, b_8p_u, nullptr,
+        a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac, alpha_self_out, alpha_edge_out);
     FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     DeviceArenaScope scope(arena);
     T* gmem_ws = arena.alloc<T>(warps * per_warp_elems);
     const unsigned int grid = static_cast<unsigned int>((warps + 3) / 4);
-    kern<<<grid, 128, 0, ctx.stream()>>>(
-        g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, per_warp_elems, g.ee_row_ptr,
-        g.ee_col_idx, g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p,
-        c_8p_u, b_8p_u, gmem_ws, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac,
-        alpha_self_out, alpha_edge_out);
+    kern<<<grid, 128, 0, ctx.stream()>>>(g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, per_warp_elems,
+                                         g.ee_row_ptr, g.ee_col_idx, g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap,
+                                         Q_sparse.jac, K_5p, V_5p, c_8p_u, b_8p_u, gmem_ws, a_sparse_inout.val,
+                                         a_sparse_inout.lap, a_sparse_inout.jac, alpha_self_out, alpha_edge_out);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 }

@@ -24,9 +24,7 @@ __global__ void adam_step_partials_kernel(T* params,
   double local_sq = 0.0;
 
   const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-  for (std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       j < n;
-       j += stride) {
+  for (std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; j < n; j += stride) {
     const double gj = (clip ? *clip : 1.0) * static_cast<double>(grad[j]);
     const double mj = b1 * mu[j] + one_m_b1 * gj;
     const double vj = b2 * nu[j] + one_m_b2 * gj * gj;
@@ -65,7 +63,8 @@ __global__ void lamb_adam_direction_kernel(const T* grad,
   const double one_m_b1 = 1.0 - b1;
   const double one_m_b2 = 1.0 - b2;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= n) return;
+  if (idx >= n)
+    return;
   const double gj = (clip ? *clip : 1.0) * static_cast<double>(grad[idx]);
   const double mj = b1 * mu[idx] + one_m_b1 * gj;
   const double vj = b2 * nu[idx] + one_m_b2 * gj * gj;
@@ -84,7 +83,8 @@ __global__ void lamb_leaf_trust_ratios_kernel(const T* params,
                                               double* leaf_ratios_out) {
   __shared__ double smem[8];
   const std::size_t leaf_id = blockIdx.x;
-  if (leaf_id >= num_leaves) return;
+  if (leaf_id >= num_leaves)
+    return;
   const std::size_t off = leaves[leaf_id].offset;
   const std::size_t len = leaves[leaf_id].length;
 
@@ -117,9 +117,7 @@ __global__ void lamb_apply_update_partials_kernel(T* params,
   __shared__ double smem[8];
   double local_sq = 0.0;
   const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-  for (std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       j < n;
-       j += stride) {
+  for (std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; j < n; j += stride) {
     const int lid = param_leaf_idx[j];
     const double ratio = (lid >= 0) ? leaf_ratios[lid] : 1.0;
     const double pj = static_cast<double>(params[j]);
@@ -146,9 +144,7 @@ __global__ void lamb_apply_update_partials_kernel(T* params,
 // =============================================================================
 
 template <typename T>
-GpuAdamOptimizer<T>::GpuAdamOptimizer(ferminet::opt::AdamConfig cfg,
-                                      std::size_t num_params,
-                                      double max_grad_norm)
+GpuAdamOptimizer<T>::GpuAdamOptimizer(ferminet::opt::AdamConfig cfg, std::size_t num_params, double max_grad_norm)
     : cfg_(cfg), max_grad_norm_(max_grad_norm), num_params_(num_params) {}
 
 template <typename T>
@@ -201,13 +197,11 @@ ferminet::opt::OptimizerStepStats GpuAdamOptimizer<T>::step(CudaContext& ctx,
     double* d_part = ctx.arena().alloc<double>(nb);
     const bool clip = max_grad_norm_ > 0.0;
     if (clip) {
-      compute_clip<false, T>(ctx, num_params, d_grad, nullptr, max_grad_norm_, lr_t,
-                             d_scalars_.data(), d_part);
+      compute_clip<false, T>(ctx, num_params, d_grad, nullptr, max_grad_norm_, lr_t, d_scalars_.data(), d_part);
     }
     adam_step_partials_kernel<T><<<nb, kBlockThreads, 0, ctx.stream()>>>(
-        d_params_inout, d_grad, d_mu_.data(), d_nu_.data(), num_params,
-        clip ? d_scalars_.data() + 1 : nullptr, cfg_.b1, cfg_.b2,
-        inv_bc1, inv_bc2, cfg_.eps, cfg_.eps_root, lr_t, d_part);
+        d_params_inout, d_grad, d_mu_.data(), d_nu_.data(), num_params, clip ? d_scalars_.data() + 1 : nullptr, cfg_.b1,
+        cfg_.b2, inv_bc1, inv_bc2, cfg_.eps, cfg_.eps_root, lr_t, d_part);
     FERMINET_CUDA_LAUNCH_CHECK();
     launch_reduce_finalize_f64(ctx, d_part, nb, 1, d_scalars_.data());
     d_scalars_.download(stats, clip ? 2 : 1, ctx.stream());
@@ -276,7 +270,8 @@ void GpuLambOptimizer<T>::rebuild_leaves(std::size_t num_params) {
   std::vector<int> p_leaf(num_params, -1);
 
   auto add_leaf = [&](std::size_t off, std::size_t len) {
-    if (len == 0 || off >= num_params) return;
+    if (len == 0 || off >= num_params)
+      return;
     const std::size_t real_len = std::min(len, num_params - off);
     const int lid = static_cast<int>(host_leaves_.size());
     host_leaves_.push_back(GpuLeafSpan{off, real_len});
@@ -303,7 +298,8 @@ void GpuLambOptimizer<T>::rebuild_leaves(std::size_t num_params) {
         continue;
       }
       const std::size_t start = idx;
-      while (idx < num_params && p_leaf[idx] < 0) ++idx;
+      while (idx < num_params && p_leaf[idx] < 0)
+        ++idx;
       add_leaf(start, idx - start);
     }
   }
@@ -331,8 +327,7 @@ ferminet::opt::OptimizerStepStats GpuLambOptimizer<T>::step(CudaContext& ctx,
                                                             std::size_t num_params,
                                                             double loss_re,
                                                             double variance) {
-  if (d_mu_.size() > 0 &&
-      (d_mu_.size() != num_params || d_param_leaf_idx_.size() != num_params)) {
+  if (d_mu_.size() > 0 && (d_mu_.size() != num_params || d_param_leaf_idx_.size() != num_params)) {
     throw std::invalid_argument("GpuLambOptimizer::step: num_params mismatch");
   }
   if (d_mu_.size() != num_params || d_param_leaf_idx_.size() != num_params) {
@@ -356,28 +351,23 @@ ferminet::opt::OptimizerStepStats GpuLambOptimizer<T>::step(CudaContext& ctx,
     double* d_part = ctx.arena().alloc<double>(nb);
     const bool clip = cfg_.global_grad_clip > 0.0;
     if (clip) {
-      compute_clip<false, T>(ctx, num_params, d_grad, nullptr, cfg_.global_grad_clip, lr_t,
-                             d_scalars_.data(), d_part);
+      compute_clip<false, T>(ctx, num_params, d_grad, nullptr, cfg_.global_grad_clip, lr_t, d_scalars_.data(), d_part);
     }
-    const unsigned int full_blk =
-        static_cast<unsigned int>((num_params + kBlockThreads - 1) / kBlockThreads);
+    const unsigned int full_blk = static_cast<unsigned int>((num_params + kBlockThreads - 1) / kBlockThreads);
     lamb_adam_direction_kernel<T><<<full_blk, kBlockThreads, 0, ctx.stream()>>>(
-        d_grad, d_mu_.data(), d_nu_.data(), d_u_.data(), num_params,
-        clip ? d_scalars_.data() + 1 : nullptr, cfg_.b1, cfg_.b2,
-        inv_bc1, inv_bc2, cfg_.eps);
+        d_grad, d_mu_.data(), d_nu_.data(), d_u_.data(), num_params, clip ? d_scalars_.data() + 1 : nullptr, cfg_.b1,
+        cfg_.b2, inv_bc1, inv_bc2, cfg_.eps);
     FERMINET_CUDA_LAUNCH_CHECK();
 
     if (!host_leaves_.empty()) {
       lamb_leaf_trust_ratios_kernel<T, GpuLeafSpan>
           <<<static_cast<unsigned int>(host_leaves_.size()), kBlockThreads, 0, ctx.stream()>>>(
-              d_params_inout, d_u_.data(), d_leaves_.data(), host_leaves_.size(),
-              d_leaf_ratios_.data());
-          FERMINET_CUDA_LAUNCH_CHECK();
+              d_params_inout, d_u_.data(), d_leaves_.data(), host_leaves_.size(), d_leaf_ratios_.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
 
     lamb_apply_update_partials_kernel<T><<<nb, kBlockThreads, 0, ctx.stream()>>>(
-        d_params_inout, d_u_.data(), d_param_leaf_idx_.data(), d_leaf_ratios_.data(), num_params,
-        lr_t, d_part);
+        d_params_inout, d_u_.data(), d_param_leaf_idx_.data(), d_leaf_ratios_.data(), num_params, lr_t, d_part);
     FERMINET_CUDA_LAUNCH_CHECK();
     launch_reduce_finalize_f64(ctx, d_part, nb, 1, d_scalars_.data());
     d_scalars_.download(stats, clip ? 2 : 1, ctx.stream());
@@ -418,7 +408,6 @@ ferminet::opt::AdamState GpuLambOptimizer<T>::download_state(CudaContext& ctx) c
   }
   return st;
 }
-
 
 template class GpuAdamOptimizer<float>;
 template class GpuAdamOptimizer<double>;

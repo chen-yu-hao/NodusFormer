@@ -19,8 +19,10 @@ namespace {
 constexpr double kPi = 3.14159265358979323846264338327950288;
 
 inline double softplus_stable(double x) noexcept {
-  if (x > 30.0) return x;
-  if (x < -30.0) return std::exp(x);
+  if (x > 30.0)
+    return x;
+  if (x < -30.0)
+    return std::exp(x);
   return std::log1p(std::exp(x));
 }
 
@@ -34,7 +36,8 @@ inline double sigmoid_stable(double x) noexcept {
 }
 
 double exact_median(std::vector<double>& vals) {
-  if (vals.empty()) return 0.0;
+  if (vals.empty())
+    return 0.0;
   const std::size_t n = vals.size();
   const std::size_t mid = n / 2;
   std::nth_element(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(mid), vals.end());
@@ -105,7 +108,8 @@ bool complex_slogdet_and_inv(const std::vector<std::complex<double>>& A,
     for (std::size_t col = 0; col < n; ++col) {
       std::vector<std::complex<double>> x(n, std::complex<double>(0.0, 0.0));
       for (std::size_t i = 0; i < n; ++i) {
-        if (piv[i] == col) x[i] = std::complex<double>(1.0, 0.0);
+        if (piv[i] == col)
+          x[i] = std::complex<double>(1.0, 0.0);
       }
       for (std::size_t i = 0; i < n; ++i) {
         for (std::size_t j = 0; j < i; ++j) {
@@ -169,11 +173,9 @@ void fft_radix2(std::vector<std::complex<double>>& a, bool invert) {
 // 1. PBC Geometry Helpers
 // =============================================================================
 
-void map_to_simulation_cell(double* pos,
-                            std::size_t n_points,
-                            int ndim,
-                            const LatticeSpec& pbc) noexcept {
-  if (!pbc.enabled || n_points == 0) return;
+void map_to_simulation_cell(double* pos, std::size_t n_points, int ndim, const LatticeSpec& pbc) noexcept {
+  if (!pbc.enabled || n_points == 0)
+    return;
   assert(ndim == 3);
   (void)ndim;
   const auto& inv = pbc.inv_lattice;
@@ -195,13 +197,11 @@ void map_to_simulation_cell(double* pos,
   }
 }
 
-void minimum_image_displacement(const double* disp,
-                                int ndim,
-                                const LatticeSpec& pbc,
-                                double* out) noexcept {
+void minimum_image_displacement(const double* disp, int ndim, const LatticeSpec& pbc, double* out) noexcept {
   if (!pbc.enabled) {
     if (out != disp) {
-      for (int k = 0; k < ndim; ++k) out[k] = disp[k];
+      for (int k = 0; k < ndim; ++k)
+        out[k] = disp[k];
     }
     return;
   }
@@ -323,8 +323,8 @@ JetEvalResult EnsembleWavefunction::eval_jet(core::ConstMatrixView R,
   for (std::size_t i = 0; i < S; ++i) {
     core::ConstMatrixView ri(flat_r + i * d_base, ne_base, nd);
     const double* chol_i = (metric_chol_LT != nullptr) ? (metric_chol_LT + i * 9 * ne_base) : nullptr;
-    base_wf_.eval_states_jet(
-        ri, jets.data() + i * S, grads_all.row_slice(i * S, S), core::MatrixView<double>{}, arena, chol_i);
+    base_wf_.eval_states_jet(ri, jets.data() + i * S, grads_all.row_slice(i * S, S), core::MatrixView<double>{}, arena,
+                             chol_i);
   }
 
   double max_l = -std::numeric_limits<double>::infinity();
@@ -338,7 +338,8 @@ JetEvalResult EnsembleWavefunction::eval_jet(core::ConstMatrixView R,
   if (!std::isfinite(max_l)) {
     res.psi.sign_or_phase = 0.0;
     res.psi.log_abs = -std::numeric_limits<double>::infinity();
-    if (grad_log_abs_out != nullptr) std::memset(grad_log_abs_out, 0, d_tot * sizeof(double));
+    if (grad_log_abs_out != nullptr)
+      std::memset(grad_log_abs_out, 0, d_tot * sizeof(double));
     return res;
   }
 
@@ -347,7 +348,8 @@ JetEvalResult EnsembleWavefunction::eval_jet(core::ConstMatrixView R,
     for (std::size_t j = 0; j < S; ++j) {
       const std::size_t flat_ij = i * S + j;
       const JetEvalResult& jr = jets[flat_ij];
-      if (jr.psi.sign_or_phase == 0.0 || !std::isfinite(jr.psi.log_abs)) continue;
+      if (jr.psi.sign_or_phase == 0.0 || !std::isfinite(jr.psi.log_abs))
+        continue;
       const double m_val = jr.psi.sign_or_phase * std::exp(jr.psi.log_abs - max_l);
       M_jet.val_ptr()[flat_ij] = m_val;
       const double* g_ij = grads_all.row_ptr(flat_ij);
@@ -396,22 +398,20 @@ PsiVal EnsembleWavefunction::eval_param_grad(core::ConstMatrixView R,
   core::ArenaScope scope(arena);
   std::vector<PsiVal> mat_vals(S * S);
   core::MatrixView<double> dp_re = core::make_arena_matrix<double>(arena, S * S, P, true);
-  core::MatrixView<double> dp_im = base_wf_.is_complex()
-                                       ? core::make_arena_matrix<double>(arena, S * S, P, true)
-                                       : core::MatrixView<double>{};
+  core::MatrixView<double> dp_im =
+      base_wf_.is_complex() ? core::make_arena_matrix<double>(arena, S * S, P, true) : core::MatrixView<double>{};
   const double* flat_r = R.data();
 
   for (std::size_t i = 0; i < S; ++i) {
     core::ConstMatrixView ri(flat_r + i * d_base, ne_base, nd);
-    core::MatrixView<double> sub_im =
-        base_wf_.is_complex() ? dp_im.row_slice(i * S, S) : core::MatrixView<double>{};
-    base_wf_.eval_states_param_grad(
-        ri, mat_vals.data() + i * S, dp_re.row_slice(i * S, S), sub_im, arena, kfac_acc);
+    core::MatrixView<double> sub_im = base_wf_.is_complex() ? dp_im.row_slice(i * S, S) : core::MatrixView<double>{};
+    base_wf_.eval_states_param_grad(ri, mat_vals.data() + i * S, dp_re.row_slice(i * S, S), sub_im, arena, kfac_acc);
   }
 
   double max_l = -std::numeric_limits<double>::infinity();
   for (std::size_t idx = 0; idx < S * S; ++idx) {
-    if (std::isfinite(mat_vals[idx].log_abs)) max_l = std::max(max_l, mat_vals[idx].log_abs);
+    if (std::isfinite(mat_vals[idx].log_abs))
+      max_l = std::max(max_l, mat_vals[idx].log_abs);
   }
   if (!std::isfinite(max_l)) {
     return PsiVal{0.0, -std::numeric_limits<double>::infinity(), base_wf_.is_complex()};
@@ -490,7 +490,8 @@ StateTraceWavefunction::StateTraceWavefunction(const Wavefunction& base_wf)
 
 PsiVal StateTraceWavefunction::eval_log_psi(core::ConstMatrixView R, core::Arena& arena) const {
   const std::size_t S = base_wf_.num_states();
-  if (S == 1) return base_wf_.eval_log_psi(R, arena);
+  if (S == 1)
+    return base_wf_.eval_log_psi(R, arena);
 
   const std::size_t ne_base = base_wf_.system().num_electrons();
   const std::size_t nd = static_cast<std::size_t>(base_wf_.system().ndim);
@@ -565,8 +566,10 @@ PsiVal StateTraceWavefunction::eval_param_grad(core::ConstMatrixView R,
   const std::size_t ne_base = base_wf_.system().num_electrons();
   const std::size_t nd = static_cast<std::size_t>(base_wf_.system().ndim);
   const std::size_t d_base = ne_base * nd;
-  if (dtheta_log_abs_out != nullptr && P > 0) std::memset(dtheta_log_abs_out, 0, P * sizeof(double));
-  if (dtheta_phase_out != nullptr && P > 0) std::memset(dtheta_phase_out, 0, P * sizeof(double));
+  if (dtheta_log_abs_out != nullptr && P > 0)
+    std::memset(dtheta_log_abs_out, 0, P * sizeof(double));
+  if (dtheta_phase_out != nullptr && P > 0)
+    std::memset(dtheta_phase_out, 0, P * sizeof(double));
 
   core::ArenaScope scope(arena);
   std::vector<PsiVal> row_vals(S);
@@ -575,8 +578,7 @@ PsiVal StateTraceWavefunction::eval_param_grad(core::ConstMatrixView R,
   double log_sum = 0.0;
   for (std::size_t i = 0; i < S; ++i) {
     core::ConstMatrixView ri(R.data() + i * d_base, ne_base, nd);
-    base_wf_.eval_states_param_grad(
-        ri, row_vals.data(), dp_re, core::MatrixView<double>{}, arena, kfac_acc);
+    base_wf_.eval_states_param_grad(ri, row_vals.data(), dp_re, core::MatrixView<double>{}, arena, kfac_acc);
     sign_prod *= row_vals[i].sign_or_phase;
     log_sum += row_vals[i].log_abs;
     if (dtheta_log_abs_out != nullptr && P > 0) {
@@ -646,7 +648,8 @@ double legacy_mcmc_step(const Wavefunction& wf,
                         std::uint64_t step_idx,
                         core::ThreadArenaPool& pool) {
   const std::size_t B = walkers_b_x_d.rows();
-  if (B == 0 || cfg.steps <= 0) return 0.0;
+  if (B == 0 || cfg.steps <= 0)
+    return 0.0;
 
   const SystemSpec& sys = wf.system();
   const int ndim = sys.ndim;
@@ -699,14 +702,14 @@ double legacy_mcmc_step(const Wavefunction& wf,
                 sig1[i] = width * h1[i];
                 for (int k = 0; k < ndim; ++k) {
                   x2[i * static_cast<std::size_t>(ndim) + static_cast<std::size_t>(k)] =
-                      x1[i * static_cast<std::size_t>(ndim) + static_cast<std::size_t>(k)] +
-                      sig1[i] * rng.normal();
+                      x1[i * static_cast<std::size_t>(ndim) + static_cast<std::size_t>(k)] + sig1[i] * rng.normal();
                 }
               }
               map_to_simulation_cell(x2, nelec, ndim, sys.pbc);
               lp_2 = 2.0 * wf.eval_log_psi(core::ConstMatrixView(x2, nelec, ndim), arena).log_abs;
               legacy_harmonic_mean(x2, nelec, ndim, sys, h2);
-              for (std::size_t i = 0; i < nelec; ++i) sig2[i] = width * h2[i];
+              for (std::size_t i = 0; i < nelec; ++i)
+                sig2[i] = width * h2[i];
               const double lq_1 = legacy_log_prob_gaussian(x1, x2, sig1, nelec, ndim);
               const double lq_2 = legacy_log_prob_gaussian(x2, x1, sig2, nelec, ndim);
               ratio = lp_2 + lq_2 - lp_1 - lq_1;
@@ -739,7 +742,8 @@ double legacy_mcmc_step(const Wavefunction& wf,
       pool);
 
   std::size_t tot_acc = 0;
-  for (std::size_t b = 0; b < B; ++b) tot_acc += accepts_per_w[b];
+  for (std::size_t b = 0; b < B; ++b)
+    tot_acc += accepts_per_w[b];
   return static_cast<double>(tot_acc) / (static_cast<double>(nsteps) * static_cast<double>(B));
 }
 
@@ -750,7 +754,8 @@ void update_mcmc_width(int t,
                        std::vector<double>& pmoves,
                        double pmove_max,
                        double pmove_min) {
-  if (adapt_frequency <= 0) return;
+  if (adapt_frequency <= 0)
+    return;
   if (static_cast<int>(pmoves.size()) < adapt_frequency) {
     pmoves.resize(static_cast<std::size_t>(adapt_frequency), 0.0);
   }
@@ -758,7 +763,8 @@ void update_mcmc_width(int t,
   pmoves[static_cast<std::size_t>(t_since)] = pmove;
   if (t > 0 && t_since == 0) {
     double sum = 0.0;
-    for (int i = 0; i < adapt_frequency; ++i) sum += pmoves[static_cast<std::size_t>(i)];
+    for (int i = 0; i < adapt_frequency; ++i)
+      sum += pmoves[static_cast<std::size_t>(i)];
     const double mean_p = sum / static_cast<double>(adapt_frequency);
     if (mean_p > pmove_max) {
       width *= 1.1;
@@ -793,7 +799,8 @@ double compute_single_electron_local_scale(const double* r_e,
         minimum_image_displacement(disp, ndim, sys.pbc, disp);
       }
       double r_sq = 0.0;
-      for (int k = 0; k < ndim; ++k) r_sq += disp[k] * disp[k];
+      for (int k = 0; k < ndim; ++k)
+        r_sq += disp[k] * disp[k];
       const double z_safe = std::max(sys.atoms[a].charge, 1.0);
       const double core_r = cfg.c_core / z_safe;
       const double r_eff = std::sqrt(r_sq + core_r * core_r + kEpsSq);
@@ -813,7 +820,8 @@ double compute_single_electron_local_scale(const double* r_e,
         minimum_image_displacement(disp, ndim, sys.pbc, disp);
       }
       double r_sq = 0.0;
-      for (int k = 0; k < ndim; ++k) r_sq += disp[k] * disp[k];
+      for (int k = 0; k < ndim; ++k)
+        r_sq += disp[k] * disp[k];
       const double z_safe = std::max(sys.atoms[a].charge, 1.0);
       const double core_r = cfg.c_core / z_safe;
       const double r_eff = std::sqrt(r_sq + core_r * core_r + kEpsSq);
@@ -837,7 +845,8 @@ double compute_single_electron_local_scale(const double* r_e,
       minimum_image_displacement(disp, ndim, sys.pbc, disp);
     }
     double r_sq = 0.0;
-    for (int k = 0; k < ndim; ++k) r_sq += disp[k] * disp[k];
+    for (int k = 0; k < ndim; ++k)
+      r_sq += disp[k] * disp[k];
     const double z_safe = std::max(sys.atoms[a].charge, 1.0);
     const double core_r = cfg.c_core / z_safe;
     const double r_eff = std::sqrt(r_sq + core_r * core_r + kEpsSq);
@@ -863,7 +872,8 @@ void compute_local_scale(core::ConstMatrixView pos_ne_x_d,
                          double* scale_out) noexcept {
   const std::size_t ne = pos_ne_x_d.rows();
   if (!cfg.use_nuclear_scale || sys.num_atoms() == 0) {
-    for (std::size_t i = 0; i < ne; ++i) scale_out[i] = 1.0;
+    for (std::size_t i = 0; i < ne; ++i)
+      scale_out[i] = 1.0;
     return;
   }
   for (std::size_t i = 0; i < ne; ++i) {
@@ -884,7 +894,8 @@ void compute_local_scale_and_log_grad(core::ConstMatrixView pos_ne_x_d,
       scale_out[i] = 1.0;
       if (with_grad) {
         double* g = grad_log_s_out.row_ptr(i);
-        for (int k = 0; k < ndim; ++k) g[k] = 0.0;
+        for (int k = 0; k < ndim; ++k)
+          g[k] = 0.0;
       }
     }
     return;
@@ -900,7 +911,8 @@ void compute_local_scale_and_log_grad(core::ConstMatrixView pos_ne_x_d,
   for (std::size_t i = 0; i < ne; ++i) {
     const double* r_e = pos_ne_x_d.row_ptr(i);
     double* g_out = grad_log_s_out.row_ptr(i);
-    for (int k = 0; k < ndim; ++k) g_out[k] = 0.0;
+    for (int k = 0; k < ndim; ++k)
+      g_out[k] = 0.0;
 
     double raw = 1.0;
     double grad_raw[3] = {0.0, 0.0, 0.0};
@@ -912,20 +924,24 @@ void compute_local_scale_and_log_grad(core::ConstMatrixView pos_ne_x_d,
         for (int k = 0; k < ndim; ++k) {
           disp[k] = r_e[k] - sys.atoms[a].coords[static_cast<std::size_t>(k)];
         }
-        if (sys.pbc.enabled) minimum_image_displacement(disp, ndim, sys.pbc, disp);
+        if (sys.pbc.enabled)
+          minimum_image_displacement(disp, ndim, sys.pbc, disp);
         double r_sq = 0.0;
-        for (int k = 0; k < ndim; ++k) r_sq += disp[k] * disp[k];
+        for (int k = 0; k < ndim; ++k)
+          r_sq += disp[k] * disp[k];
         const double z_safe = std::max(sys.atoms[a].charge, 1.0);
         const double core_r = cfg.c_core / z_safe;
         const double r_eff = std::sqrt(r_sq + core_r * core_r + kEpsSq);
         if (r_eff < min_r) {
           min_r = r_eff;
-          for (int k = 0; k < ndim; ++k) best_disp[k] = disp[k];
+          for (int k = 0; k < ndim; ++k)
+            best_disp[k] = disp[k];
         }
       }
       raw = min_r;
       const double inv_r = 1.0 / std::max(raw, 1.0e-30);
-      for (int k = 0; k < ndim; ++k) grad_raw[k] = best_disp[k] * inv_r;
+      for (int k = 0; k < ndim; ++k)
+        grad_raw[k] = best_disp[k] * inv_r;
     } else if (cfg.scale_mode == ScaleMode::kHarmonic) {
       double inv_sum = 0.0;
       double g_acc[3] = {0.0, 0.0, 0.0};
@@ -934,19 +950,23 @@ void compute_local_scale_and_log_grad(core::ConstMatrixView pos_ne_x_d,
         for (int k = 0; k < ndim; ++k) {
           disp[k] = r_e[k] - sys.atoms[a].coords[static_cast<std::size_t>(k)];
         }
-        if (sys.pbc.enabled) minimum_image_displacement(disp, ndim, sys.pbc, disp);
+        if (sys.pbc.enabled)
+          minimum_image_displacement(disp, ndim, sys.pbc, disp);
         double r_sq = 0.0;
-        for (int k = 0; k < ndim; ++k) r_sq += disp[k] * disp[k];
+        for (int k = 0; k < ndim; ++k)
+          r_sq += disp[k] * disp[k];
         const double z_safe = std::max(sys.atoms[a].charge, 1.0);
         const double core_r = cfg.c_core / z_safe;
         const double inv_r = 1.0 / std::sqrt(r_sq + core_r * core_r + kEpsSq);
         inv_sum += inv_r;
         const double inv_r3 = inv_r * inv_r * inv_r;
-        for (int k = 0; k < ndim; ++k) g_acc[k] += inv_r3 * disp[k];
+        for (int k = 0; k < ndim; ++k)
+          g_acc[k] += inv_r3 * disp[k];
       }
       raw = static_cast<double>(natoms) / std::max(inv_sum, 1.0e-30);
       const double fac = (raw * raw) / static_cast<double>(natoms);
-      for (int k = 0; k < ndim; ++k) grad_raw[k] = fac * g_acc[k];
+      for (int k = 0; k < ndim; ++k)
+        grad_raw[k] = fac * g_acc[k];
     } else {
       // Exact single-pass online r_ref-shifted softmin + gradient factorization
       // (ZERO heap allocs, ZERO far-field cancellation!).
@@ -964,9 +984,11 @@ void compute_local_scale_and_log_grad(core::ConstMatrixView pos_ne_x_d,
         for (int k = 0; k < ndim; ++k) {
           disp[k] = r_e[k] - sys.atoms[a].coords[static_cast<std::size_t>(k)];
         }
-        if (sys.pbc.enabled) minimum_image_displacement(disp, ndim, sys.pbc, disp);
+        if (sys.pbc.enabled)
+          minimum_image_displacement(disp, ndim, sys.pbc, disp);
         double r_sq = 0.0;
-        for (int k = 0; k < ndim; ++k) r_sq += disp[k] * disp[k];
+        for (int k = 0; k < ndim; ++k)
+          r_sq += disp[k] * disp[k];
         const double z_safe = std::max(sys.atoms[a].charge, 1.0);
         const double core_r = cfg.c_core / z_safe;
         const double r_eff = std::sqrt(r_sq + core_r * core_r + kEpsSq);
@@ -1019,7 +1041,8 @@ void compute_local_scale_and_log_grad(core::ConstMatrixView pos_ne_x_d,
     scale_out[i] = s_clip;
     if (raw > cfg.s_min && raw < cfg.s_max) {
       const double inv_s = 1.0 / s_clip;
-      for (int k = 0; k < ndim; ++k) g_out[k] = grad_raw[k] * inv_s;
+      for (int k = 0; k < ndim; ++k)
+        g_out[k] = grad_raw[k] * inv_s;
     }
   }
 }
@@ -1037,7 +1060,8 @@ double log_prob_gaussian_per_electron(const double* x_target,
     minimum_image_displacement(diff, ndim, pbc, diff);
   }
   double sq = 0.0;
-  for (int k = 0; k < ndim; ++k) sq += diff[k] * diff[k];
+  for (int k = 0; k < ndim; ++k)
+    sq += diff[k] * diff[k];
   return -0.5 * sq / (sigma * sigma) - static_cast<double>(ndim) * std::log(sigma);
 }
 
@@ -1051,8 +1075,7 @@ double log_prob_gaussian_masked(core::ConstMatrixView x_target_ne_x_d,
   double sum = 0.0;
   for (std::size_t i = 0; i < ne; ++i) {
     if (active_mask_ne == nullptr || active_mask_ne[i]) {
-      sum += log_prob_gaussian_per_electron(
-          x_target_ne_x_d.row_ptr(i), mu_ne_x_d.row_ptr(i), sigma_ne[i], ndim, pbc);
+      sum += log_prob_gaussian_per_electron(x_target_ne_x_d.row_ptr(i), mu_ne_x_d.row_ptr(i), sigma_ne[i], ndim, pbc);
     }
   }
   return sum;
@@ -1117,7 +1140,8 @@ void adapt_primary_width(double& width,
                          double adapt_rate,
                          double min_width,
                          double max_width) noexcept {
-  if (!should_adapt || adapt_mode == AdaptMode::kNone) return;
+  if (!should_adapt || adapt_mode == AdaptMode::kNone)
+    return;
 
   const double log_min = std::log(std::max(min_width, 1.0e-8));
   const double log_max = std::log(std::max(max_width, min_width));
@@ -1132,8 +1156,7 @@ void adapt_primary_width(double& width,
     const double delta_log = std::clamp(gain * h_new, -0.5, 0.5);
     const double log_w_new = std::clamp(log_width_avg + delta_log, log_min, log_max);
     const double beta = std::max(std::pow(t_f, -0.6), 0.15);
-    const double log_w_avg_new =
-        std::clamp((1.0 - beta) * log_width_avg + beta * log_w_new, log_min, log_max);
+    const double log_w_avg_new = std::clamp((1.0 - beta) * log_width_avg + beta * log_w_new, log_min, log_max);
     width = std::exp(log_w_new);
     log_width_avg = log_w_avg_new;
     adapt_h = h_new;
@@ -1164,7 +1187,8 @@ double adapt_secondary_width(double secondary_width,
                              double adapt_rate,
                              double min_width,
                              double max_width) noexcept {
-  if (!should_adapt || adapt_mode == AdaptMode::kNone) return secondary_width;
+  if (!should_adapt || adapt_mode == AdaptMode::kNone)
+    return secondary_width;
 
   const double log_min = std::log(std::max(min_width, 1.0e-8));
   const double log_max = std::log(std::max(max_width, min_width));
@@ -1211,9 +1235,9 @@ void compute_core_mask(core::ConstMatrixView walkers_b_x_d,
       for (std::size_t a = 0; a < natoms; ++a) {
         const double z = sys.atoms[a].charge;
         const double z_safe = std::max(z, 1.0);
-        const double cutoff =
-            has_heavy ? ((z >= min_heavy_z) ? (core_radius_factor / z_safe) : -1.0) : (1.0 / z_safe);
-        if (cutoff <= 0.0) continue;
+        const double cutoff = has_heavy ? ((z >= min_heavy_z) ? (core_radius_factor / z_safe) : -1.0) : (1.0 / z_safe);
+        if (cutoff <= 0.0)
+          continue;
         double disp[3] = {0.0, 0.0, 0.0};
         for (int k = 0; k < ndim; ++k) {
           disp[k] = ri[k] - sys.atoms[a].coords[static_cast<std::size_t>(k)];
@@ -1222,7 +1246,8 @@ void compute_core_mask(core::ConstMatrixView walkers_b_x_d,
           minimum_image_displacement(disp, ndim, sys.pbc, disp);
         }
         double d2 = 0.0;
-        for (int k = 0; k < ndim; ++k) d2 += disp[k] * disp[k];
+        for (int k = 0; k < ndim; ++k)
+          d2 += disp[k] * disp[k];
         if (std::sqrt(d2 + 1.0e-12) < cutoff) {
           is_core = true;
           break;
@@ -1275,12 +1300,16 @@ void compute_msjd(core::ConstMatrixView pos_before_b_x_d,
         const double z = sys.atoms[a].charge;
         const double z_safe = std::max(z, 1.0);
         const double cutoff = has_heavy ? ((z >= 3.0) ? (2.0 / z_safe) : -1.0) : (1.0 / z_safe);
-        if (cutoff <= 0.0) continue;
+        if (cutoff <= 0.0)
+          continue;
         double cdisp[3] = {0.0, 0.0, 0.0};
-        for (int k = 0; k < ndim; ++k) cdisp[k] = ri[k] - sys.atoms[a].coords[static_cast<std::size_t>(k)];
-        if (sys.pbc.enabled) minimum_image_displacement(cdisp, ndim, sys.pbc, cdisp);
+        for (int k = 0; k < ndim; ++k)
+          cdisp[k] = ri[k] - sys.atoms[a].coords[static_cast<std::size_t>(k)];
+        if (sys.pbc.enabled)
+          minimum_image_displacement(cdisp, ndim, sys.pbc, cdisp);
         double d2 = 0.0;
-        for (int k = 0; k < ndim; ++k) d2 += cdisp[k] * cdisp[k];
+        for (int k = 0; k < ndim; ++k)
+          d2 += cdisp[k] * cdisp[k];
         if (std::sqrt(d2 + 1.0e-12) < cutoff) {
           is_core = true;
           break;
@@ -1294,7 +1323,8 @@ void compute_msjd(core::ConstMatrixView pos_before_b_x_d,
         minimum_image_displacement(disp, ndim, sys.pbc, disp);
       }
       double sq = 0.0;
-      for (int k = 0; k < ndim; ++k) sq += disp[k] * disp[k];
+      for (int k = 0; k < ndim; ++k)
+        sq += disp[k] * disp[k];
       tot_sum += sq;
       if (is_core) {
         core_sum += sq;
@@ -1311,9 +1341,7 @@ void compute_msjd(core::ConstMatrixView pos_before_b_x_d,
   msjd_valence_out = (val_cnt > 0) ? (val_sum / static_cast<double>(val_cnt)) : 0.0;
 }
 
-double compute_lag1_autocorr(const double* obs_before,
-                             const double* obs_after,
-                             std::size_t batch_size) noexcept {
+double compute_lag1_autocorr(const double* obs_before, const double* obs_after, std::size_t batch_size) noexcept {
   double sx = 0.0;
   double sy = 0.0;
   std::size_t cnt = 0;
@@ -1324,7 +1352,8 @@ double compute_lag1_autocorr(const double* obs_before,
       ++cnt;
     }
   }
-  if (cnt < 2) return 0.0;
+  if (cnt < 2)
+    return 0.0;
   const double inv_n = 1.0 / static_cast<double>(cnt);
   const double mx = sx * inv_n;
   const double my = sy * inv_n;
@@ -1345,7 +1374,8 @@ double compute_lag1_autocorr(const double* obs_before,
   vx *= inv_n;
   vy *= inv_n;
   const double denom = std::sqrt(std::max(vx * vy, 0.0));
-  if (denom <= 1.0e-12) return 0.0;
+  if (denom <= 1.0e-12)
+    return 0.0;
   return std::clamp(cov / denom, -1.0, 1.0);
 }
 
@@ -1355,7 +1385,8 @@ double integrated_autocorrelation_time(core::ConstMatrixView series_t_x_b,
   const std::size_t T = series_t_x_b.rows();
   const std::size_t B = series_t_x_b.cols();
   if (T < 2 || B == 0) {
-    if (acf_out != nullptr) acf_out->assign(T, 1.0);
+    if (acf_out != nullptr)
+      acf_out->assign(T, 1.0);
     return 1.0;
   }
 
@@ -1363,12 +1394,14 @@ double integrated_autocorrelation_time(core::ConstMatrixView series_t_x_b,
   double global_sum = 0.0;
   for (std::size_t t = 0; t < T; ++t) {
     const double* row = series_t_x_b.row_ptr(t);
-    for (std::size_t b = 0; b < B; ++b) global_sum += row[b];
+    for (std::size_t b = 0; b < B; ++b)
+      global_sum += row[b];
   }
   const double global_mean = global_sum / static_cast<double>(T * B);
 
   std::size_t n_fft = 1;
-  while (n_fft < 2 * T - 1) n_fft <<= 1;
+  while (n_fft < 2 * T - 1)
+    n_fft <<= 1;
 
   std::vector<double> acov(T, 0.0);
   std::vector<std::complex<double>> buf(n_fft);
@@ -1393,7 +1426,8 @@ double integrated_autocorrelation_time(core::ConstMatrixView series_t_x_b,
     acov[lag] /= static_cast<double>(B);
   }
   if (acov[0] <= 1.0e-15) {
-    if (acf_out != nullptr) acf_out->assign(T, 1.0);
+    if (acf_out != nullptr)
+      acf_out->assign(T, 1.0);
     return 1.0;
   }
 
@@ -1412,7 +1446,8 @@ double integrated_autocorrelation_time(core::ConstMatrixView series_t_x_b,
       break;
     }
   }
-  if (acf_out != nullptr) *acf_out = std::move(acf);
+  if (acf_out != nullptr)
+    *acf_out = std::move(acf);
   return std::max(tau, 1.0);
 }
 
@@ -1442,10 +1477,12 @@ void unr_damped_velocity(core::ConstMatrixView force_ne_x_d,
       double f_max = 0.0;
       for (std::size_t k = 0; k < nd; ++k) {
         const double af = std::abs(f[k]);
-        if (af > f_max) f_max = af;
+        if (af > f_max)
+          f_max = af;
       }
       if (!(f_max > 0.0)) {
-        for (std::size_t k = 0; k < nd; ++k) v[k] = 0.0;
+        for (std::size_t k = 0; k < nd; ++k)
+          v[k] = 0.0;
         continue;
       }
 
@@ -1460,13 +1497,15 @@ void unr_damped_velocity(core::ConstMatrixView force_ne_x_d,
 
       if (r < 1.0e4) {
         const double scale = 2.0 / (std::hypot(1.0, r) + 1.0);
-        for (std::size_t k = 0; k < nd; ++k) v[k] = scale * f[k];
+        for (std::size_t k = 0; k < nd; ++k)
+          v[k] = scale * f[k];
       } else {
         const double inv_r = (std::isfinite(r) && r > 1.0) ? (1.0 / r) : 0.0;
         const double sat_ratio = 1.0 / (std::hypot(inv_r, 1.0) + inv_r);
         const double tau_safe = std::max(tau, 1.0e-30);
         const double mag = std::sqrt(2.0 / (unr_a * tau_safe)) * sat_ratio / scaled_norm;
-        for (std::size_t k = 0; k < nd; ++k) v[k] = mag * (f[k] / f_max);
+        for (std::size_t k = 0; k < nd; ++k)
+          v[k] = mag * (f[k] / f_max);
       }
     }
   }
@@ -1485,7 +1524,8 @@ void unr_damped_velocity(core::ConstMatrixView force_ne_x_d,
       const double cap_scale = max_global_drift_norm / std::max(u_norm, 1.0e-30);
       for (std::size_t i = 0; i < ne; ++i) {
         double* v = vel_out.row_ptr(i);
-        for (std::size_t k = 0; k < nd; ++k) v[k] *= cap_scale;
+        for (std::size_t k = 0; k < nd; ++k)
+          v[k] *= cap_scale;
       }
     }
   }
@@ -1504,7 +1544,8 @@ void unr_damped_drift(core::ConstMatrixView force_ne_x_d,
     for (std::size_t i = 0; i < ne; ++i) {
       const double* f = force_ne_x_d.row_ptr(i);
       double* d = drift_out.row_ptr(i);
-      for (std::size_t k = 0; k < nd; ++k) d[k] = tau_ne[i] * f[k];
+      for (std::size_t k = 0; k < nd; ++k)
+        d[k] = tau_ne[i] * f[k];
     }
   } else {
     for (std::size_t i = 0; i < ne; ++i) {
@@ -1515,10 +1556,12 @@ void unr_damped_drift(core::ConstMatrixView force_ne_x_d,
       double f_max = 0.0;
       for (std::size_t k = 0; k < nd; ++k) {
         const double af = std::abs(f[k]);
-        if (af > f_max) f_max = af;
+        if (af > f_max)
+          f_max = af;
       }
       if (!(f_max > 0.0)) {
-        for (std::size_t k = 0; k < nd; ++k) d[k] = 0.0;
+        for (std::size_t k = 0; k < nd; ++k)
+          d[k] = 0.0;
         continue;
       }
 
@@ -1533,12 +1576,14 @@ void unr_damped_drift(core::ConstMatrixView force_ne_x_d,
 
       if (r < 1.0e4) {
         const double scale = (2.0 * tau) / (std::hypot(1.0, r) + 1.0);
-        for (std::size_t k = 0; k < nd; ++k) d[k] = scale * f[k];
+        for (std::size_t k = 0; k < nd; ++k)
+          d[k] = scale * f[k];
       } else {
         const double inv_r = (std::isfinite(r) && r > 1.0) ? (1.0 / r) : 0.0;
         const double sat_ratio = 1.0 / (std::hypot(inv_r, 1.0) + inv_r);
         const double mag = std::sqrt(2.0 * tau / unr_a) * sat_ratio / scaled_norm;
-        for (std::size_t k = 0; k < nd; ++k) d[k] = mag * (f[k] / f_max);
+        for (std::size_t k = 0; k < nd; ++k)
+          d[k] = mag * (f[k] / f_max);
       }
     }
   }
@@ -1557,7 +1602,8 @@ void unr_damped_drift(core::ConstMatrixView force_ne_x_d,
       const double cap_scale = max_global_drift_norm / std::max(u_norm, 1.0e-30);
       for (std::size_t i = 0; i < ne; ++i) {
         double* d = drift_out.row_ptr(i);
-        for (std::size_t k = 0; k < nd; ++k) d[k] *= cap_scale;
+        for (std::size_t k = 0; k < nd; ++k)
+          d[k] *= cap_scale;
       }
     }
   }
@@ -1574,12 +1620,14 @@ double barker_log_prob_masked(core::ConstMatrixView x_target_ne_x_d,
   double total = 0.0;
 
   for (std::size_t i = 0; i < ne; ++i) {
-    if (active_mask_ne != nullptr && !active_mask_ne[i]) continue;
+    if (active_mask_ne != nullptr && !active_mask_ne[i])
+      continue;
     const double* xt = x_target_ne_x_d.row_ptr(i);
     const double* xs = x_source_ne_x_d.row_ptr(i);
     const double* sc = score_source_ne_x_d.row_ptr(i);
     double diff[3] = {0.0, 0.0, 0.0};
-    for (int k = 0; k < ndim; ++k) diff[k] = xt[k] - xs[k];
+    for (int k = 0; k < ndim; ++k)
+      diff[k] = xt[k] - xs[k];
     if (pbc.enabled) {
       minimum_image_displacement(diff, ndim, pbc, diff);
     }
@@ -1647,9 +1695,7 @@ void compute_smc_weights_and_ess(const double* log_psi_curr,
   double max_log_w = -std::numeric_limits<double>::infinity();
   for (std::size_t b = 0; b < batch_size; ++b) {
     if (valid[b] != 0) {
-      const double lw = (log_weight_clip > 0.0)
-                            ? std::min(raw_log_w[b] - center_log_w, log_weight_clip)
-                            : raw_log_w[b];
+      const double lw = (log_weight_clip > 0.0) ? std::min(raw_log_w[b] - center_log_w, log_weight_clip) : raw_log_w[b];
       log_w[b] = lw;
       max_log_w = std::max(max_log_w, lw);
     }
@@ -1686,13 +1732,12 @@ void compute_smc_weights_and_ess(const double* log_psi_curr,
   ess_ratio_out = std::clamp(ess_r, 1.0 / b_f, 1.0);
 }
 
-void systematic_resample_indices(const double* unnorm_weights,
-                                 std::size_t n,
-                                 double u0,
-                                 std::size_t* indices_out) {
-  if (n == 0) return;
+void systematic_resample_indices(const double* unnorm_weights, std::size_t n, double u0, std::size_t* indices_out) {
+  if (n == 0)
+    return;
   double w_sum = 0.0;
-  for (std::size_t i = 0; i < n; ++i) w_sum += unnorm_weights[i];
+  for (std::size_t i = 0; i < n; ++i)
+    w_sum += unnorm_weights[i];
 
   std::vector<double> cdf(n, 0.0);
   if (w_sum > 0.0) {
@@ -1727,11 +1772,13 @@ int compute_adaptive_steps(double ess_ratio,
                            int max_steps,
                            double ess_threshold,
                            double high_ess_threshold) noexcept {
-  if (!adaptive_steps) return base_steps;
+  if (!adaptive_steps)
+    return base_steps;
 
   const int lo = std::max(min_steps, 0);
   const int hi = std::max(max_steps, lo);
-  if (resampled) return hi;
+  if (resampled)
+    return hi;
 
   constexpr double kEps = 1.0e-7;
   const double lo_ess = std::clamp(ess_threshold, 1.0e-12, 1.0 - 2.0 * kEps);
@@ -1751,8 +1798,7 @@ int compute_adaptive_steps(double ess_ratio,
     frac = std::clamp((log_kl_hi - log_kl) / std::max(log_kl_hi - log_kl_lo, 1.0e-6), 0.0, 1.0);
   }
 
-  const int interp = static_cast<int>(
-      std::llround(static_cast<double>(hi) - frac * static_cast<double>(hi - lo)));
+  const int interp = static_cast<int>(std::llround(static_cast<double>(hi) - frac * static_cast<double>(hi - lo)));
   return std::clamp(interp, lo, hi);
 }
 
@@ -1791,7 +1837,8 @@ double run_rwmh_chain_impl(const Wavefunction& wf,
                            std::uint64_t step_tag,
                            core::ThreadArenaPool& pool) {
   const std::size_t B = walkers_b_x_d.rows();
-  if (B == 0 || num_steps <= 0) return 0.0;
+  if (B == 0 || num_steps <= 0)
+    return 0.0;
 
   const SystemSpec& sys = wf.system();
   const std::size_t ne = sys.num_electrons();
@@ -1806,7 +1853,8 @@ double run_rwmh_chain_impl(const Wavefunction& wf,
   std::vector<std::unique_ptr<bool[]>> raw_masks(eff_blocks);
   for (std::size_t mb = 0; mb < eff_blocks; ++mb) {
     raw_masks[mb].reset(new bool[ne]);
-    for (std::size_t i = 0; i < ne; ++i) raw_masks[mb][i] = block_masks[mb][i];
+    for (std::size_t i = 0; i < ne; ++i)
+      raw_masks[mb][i] = block_masks[mb][i];
   }
 
   std::vector<std::size_t> accepts_per_w(B, 0);
@@ -1826,9 +1874,11 @@ double run_rwmh_chain_impl(const Wavefunction& wf,
         if (asymmetric) {
           core::ConstMatrixView x1_init(x1, ne, static_cast<std::size_t>(ndim));
           compute_local_scale(x1_init, sys, scale_cfg, s1);
-          for (std::size_t i = 0; i < ne; ++i) sig1[i] = width * s1[i];
+          for (std::size_t i = 0; i < ne; ++i)
+            sig1[i] = width * s1[i];
         } else {
-          for (std::size_t i = 0; i < ne; ++i) sig1[i] = width;
+          for (std::size_t i = 0; i < ne; ++i)
+            sig1[i] = width;
         }
 
         for (int sub = 0; sub < total_substeps; ++sub) {
@@ -1860,7 +1910,8 @@ double run_rwmh_chain_impl(const Wavefunction& wf,
           if (asymmetric) {
             if (active_mask == nullptr) {
               compute_local_scale(x2_mat, sys, scale_cfg, s2);
-              for (std::size_t i = 0; i < ne; ++i) sig2[i] = width * s2[i];
+              for (std::size_t i = 0; i < ne; ++i)
+                sig2[i] = width * s2[i];
             } else {
               for (std::size_t i = 0; i < ne; ++i) {
                 sig2[i] = active_mask[i]
@@ -1879,12 +1930,12 @@ double run_rwmh_chain_impl(const Wavefunction& wf,
 
           const double log_u = std::log(rng.uniform_open_closed());
           const bool valid_2 = state_2_ok && q_valid;
-          const bool cond = state_1_ok
-                                ? (valid_2 && !std::isnan(log_ratio) && (log_ratio > log_u))
-                                : (valid_2 && q_rev_finite);
+          const bool cond =
+              state_1_ok ? (valid_2 && !std::isnan(log_ratio) && (log_ratio > log_u)) : (valid_2 && q_rev_finite);
           if (cond) {
             std::memcpy(x1, x2, D * sizeof(double));
-            if (asymmetric) std::memcpy(sig1, sig2, ne * sizeof(double));
+            if (asymmetric)
+              std::memcpy(sig1, sig2, ne * sizeof(double));
             lp_1 = lp_2;
             state_1_ok = state_2_ok;
             ++local_acc;
@@ -1896,9 +1947,9 @@ double run_rwmh_chain_impl(const Wavefunction& wf,
       pool);
 
   std::size_t tot_acc = 0;
-  for (std::size_t b = 0; b < B; ++b) tot_acc += accepts_per_w[b];
-  return static_cast<double>(tot_acc) /
-         (static_cast<double>(total_substeps) * static_cast<double>(B));
+  for (std::size_t b = 0; b < B; ++b)
+    tot_acc += accepts_per_w[b];
+  return static_cast<double>(tot_acc) / (static_cast<double>(total_substeps) * static_cast<double>(B));
 }
 
 double run_unr_mala_chain_impl(const Wavefunction& wf,
@@ -1926,14 +1977,16 @@ double run_unr_mala_chain_impl(const Wavefunction& wf,
   const int ndim = sys.ndim;
   const std::size_t D = sys.coord_dim();
   const bool use_ghmc = (momentum_persistence > 0.0) && (!unr_use_barker) && (momentum_b_x_d != nullptr);
-  if (B == 0) return 0.0;
+  if (B == 0)
+    return 0.0;
   if (num_steps <= 0) {
     if (use_ghmc && !momentum_initialized) {
       core::parallel_for_walkers(
           B, base_seed, step_tag,
           [&](std::size_t b, core::Arena&, core::PCG64& rng) {
             double* m = momentum_b_x_d + b * D;
-            for (std::size_t d = 0; d < D; ++d) m[d] = rng.normal();
+            for (std::size_t d = 0; d < D; ++d)
+              m[d] = rng.normal();
           },
           pool);
     }
@@ -1951,7 +2004,8 @@ double run_unr_mala_chain_impl(const Wavefunction& wf,
   std::vector<std::unique_ptr<bool[]>> raw_masks(eff_blocks);
   for (std::size_t mb = 0; mb < eff_blocks; ++mb) {
     raw_masks[mb].reset(new bool[ne]);
-    for (std::size_t i = 0; i < ne; ++i) raw_masks[mb][i] = block_masks[mb][i];
+    for (std::size_t i = 0; i < ne; ++i)
+      raw_masks[mb][i] = block_masks[mb][i];
   }
 
   std::vector<std::size_t> accepts_per_w(B, 0);
@@ -1971,7 +2025,8 @@ double run_unr_mala_chain_impl(const Wavefunction& wf,
         bool state_1_ok = lp_is_safe(lp_1) && f1_ok;
         double* mom = use_ghmc ? (momentum_b_x_d + b * D) : nullptr;
         if (use_ghmc && !momentum_initialized) {
-          for (std::size_t d = 0; d < D; ++d) mom[d] = rng.normal();
+          for (std::size_t d = 0; d < D; ++d)
+            mom[d] = rng.normal();
         }
 
         double* x2 = arena.alloc<double>(D);
@@ -1992,27 +2047,23 @@ double run_unr_mala_chain_impl(const Wavefunction& wf,
         double* p_out = arena.alloc<double>(D);
 
         core::ConstMatrixView x0_mat(x1, ne, static_cast<std::size_t>(ndim));
-        compute_local_scale_and_log_grad(
-            x0_mat, sys, scale_cfg, s1,
-            use_fp_drift ? core::MatrixView<double>(g_log_s, ne, static_cast<std::size_t>(ndim))
-                         : core::MatrixView<double>{});
+        compute_local_scale_and_log_grad(x0_mat, sys, scale_cfg, s1,
+                                         use_fp_drift
+                                             ? core::MatrixView<double>(g_log_s, ne, static_cast<std::size_t>(ndim))
+                                             : core::MatrixView<double>{});
         for (std::size_t i = 0; i < ne; ++i) {
           sig1[i] = width * s1[i];
           tau1[i] = 0.5 * sig1[i] * sig1[i];
         }
         if (unr_use_barker) {
-          unr_damped_velocity(
-              core::ConstMatrixView(force1, ne, static_cast<std::size_t>(ndim)),
-              tau1, unr_a, max_global_drift_norm,
-              core::MatrixView<double>(ds1, ne, static_cast<std::size_t>(ndim)));
+          unr_damped_velocity(core::ConstMatrixView(force1, ne, static_cast<std::size_t>(ndim)), tau1, unr_a,
+                              max_global_drift_norm, core::MatrixView<double>(ds1, ne, static_cast<std::size_t>(ndim)));
         } else {
           for (std::size_t d = 0; d < D; ++d) {
             f_eff_buf[d] = use_fp_drift ? (force1[d] + 2.0 * g_log_s[d]) : force1[d];
           }
-          unr_damped_drift(
-              core::ConstMatrixView(f_eff_buf, ne, static_cast<std::size_t>(ndim)),
-              tau1, unr_a, max_global_drift_norm,
-              core::MatrixView<double>(ds1, ne, static_cast<std::size_t>(ndim)));
+          unr_damped_drift(core::ConstMatrixView(f_eff_buf, ne, static_cast<std::size_t>(ndim)), tau1, unr_a,
+                           max_global_drift_norm, core::MatrixView<double>(ds1, ne, static_cast<std::size_t>(ndim)));
         }
 
         std::size_t local_acc = 0;
@@ -2078,10 +2129,10 @@ double run_unr_mala_chain_impl(const Wavefunction& wf,
           const bool state_2_ok = lp_2_ok && force2_finite;
 
           if (asymmetric) {
-            compute_local_scale_and_log_grad(
-                x2_mat, sys, scale_cfg, s2,
-                use_fp_drift ? core::MatrixView<double>(g_log_s, ne, static_cast<std::size_t>(ndim))
-                             : core::MatrixView<double>{});
+            compute_local_scale_and_log_grad(x2_mat, sys, scale_cfg, s2,
+                                             use_fp_drift
+                                                 ? core::MatrixView<double>(g_log_s, ne, static_cast<std::size_t>(ndim))
+                                                 : core::MatrixView<double>{});
           } else {
             std::memcpy(s2, s1, ne * sizeof(double));
           }
@@ -2093,24 +2144,21 @@ double run_unr_mala_chain_impl(const Wavefunction& wf,
           double lq_fwd = 0.0;
           double lq_rev = 0.0;
           if (unr_use_barker) {
-            unr_damped_velocity(
-                core::ConstMatrixView(force2, ne, static_cast<std::size_t>(ndim)),
-                tau2, unr_a, max_global_drift_norm,
-                core::MatrixView<double>(ds2, ne, static_cast<std::size_t>(ndim)));
-            lq_fwd = barker_log_prob_masked(
-                x2_mat, x1_mat, core::ConstMatrixView(ds1, ne, static_cast<std::size_t>(ndim)),
-                sig1, active_mask, sys.pbc);
-            lq_rev = barker_log_prob_masked(
-                x1_mat, x2_mat, core::ConstMatrixView(ds2, ne, static_cast<std::size_t>(ndim)),
-                sig2, active_mask, sys.pbc);
+            unr_damped_velocity(core::ConstMatrixView(force2, ne, static_cast<std::size_t>(ndim)), tau2, unr_a,
+                                max_global_drift_norm,
+                                core::MatrixView<double>(ds2, ne, static_cast<std::size_t>(ndim)));
+            lq_fwd =
+                barker_log_prob_masked(x2_mat, x1_mat, core::ConstMatrixView(ds1, ne, static_cast<std::size_t>(ndim)),
+                                       sig1, active_mask, sys.pbc);
+            lq_rev =
+                barker_log_prob_masked(x1_mat, x2_mat, core::ConstMatrixView(ds2, ne, static_cast<std::size_t>(ndim)),
+                                       sig2, active_mask, sys.pbc);
           } else {
             for (std::size_t d = 0; d < D; ++d) {
               f_eff_buf[d] = use_fp_drift ? (force2[d] + 2.0 * g_log_s[d]) : force2[d];
             }
-            unr_damped_drift(
-                core::ConstMatrixView(f_eff_buf, ne, static_cast<std::size_t>(ndim)),
-                tau2, unr_a, max_global_drift_norm,
-                core::MatrixView<double>(ds2, ne, static_cast<std::size_t>(ndim)));
+            unr_damped_drift(core::ConstMatrixView(f_eff_buf, ne, static_cast<std::size_t>(ndim)), tau2, unr_a,
+                             max_global_drift_norm, core::MatrixView<double>(ds2, ne, static_cast<std::size_t>(ndim)));
             for (std::size_t i = 0; i < ne; ++i) {
               const bool active = (active_mask == nullptr) || active_mask[i];
               const double inv_sig2 = 1.0 / std::max(sig2[i], 1.0e-30);
@@ -2134,12 +2182,12 @@ double run_unr_mala_chain_impl(const Wavefunction& wf,
           const double log_ratio = lp_2 + lq_rev - lp_1 - lq_fwd;
           const double log_u = std::log(rng.uniform_open_closed());
           const bool valid_2 = state_2_ok && std::isfinite(lq_fwd) && !std::isnan(lq_rev);
-          const bool accepted = state_1_ok
-                                    ? (valid_2 && !std::isnan(log_ratio) && (log_ratio > log_u))
-                                    : (valid_2 && std::isfinite(lq_rev));
+          const bool accepted = state_1_ok ? (valid_2 && !std::isnan(log_ratio) && (log_ratio > log_u))
+                                           : (valid_2 && std::isfinite(lq_rev));
           if (use_ghmc) {
             for (std::size_t i = 0; i < ne; ++i) {
-              if (active_mask != nullptr && !active_mask[i]) continue;
+              if (active_mask != nullptr && !active_mask[i])
+                continue;
               for (int k = 0; k < ndim; ++k) {
                 const std::size_t idx = i * static_cast<std::size_t>(ndim) + static_cast<std::size_t>(k);
                 mom[idx] = accepted ? (state_1_ok ? p_out[idx] : p_in[idx]) : (-p_in[idx]);
@@ -2164,30 +2212,32 @@ double run_unr_mala_chain_impl(const Wavefunction& wf,
       pool);
 
   std::size_t tot_acc = 0;
-  for (std::size_t b = 0; b < B; ++b) tot_acc += accepts_per_w[b];
-  return static_cast<double>(tot_acc) /
-         (static_cast<double>(total_substeps) * static_cast<double>(B));
+  for (std::size_t b = 0; b < B; ++b)
+    tot_acc += accepts_per_w[b];
+  return static_cast<double>(tot_acc) / (static_cast<double>(total_substeps) * static_cast<double>(B));
 }
 
 double logsumexp_array(const double* x, std::size_t n) noexcept {
   double m = -std::numeric_limits<double>::infinity();
   for (std::size_t i = 0; i < n; ++i) {
-    if (std::isfinite(x[i])) m = std::max(m, x[i]);
+    if (std::isfinite(x[i]))
+      m = std::max(m, x[i]);
   }
-  if (!std::isfinite(m)) return -std::numeric_limits<double>::infinity();
+  if (!std::isfinite(m))
+    return -std::numeric_limits<double>::infinity();
   double s = 0.0;
   for (std::size_t i = 0; i < n; ++i) {
-    if (std::isfinite(x[i])) s += std::exp(x[i] - m);
+    if (std::isfinite(x[i]))
+      s += std::exp(x[i] - m);
   }
   return m + std::log(s);
 }
 
-std::size_t sample_categorical_logits(const double* logits,
-                                      std::size_t K,
-                                      core::PCG64& rng) {
+std::size_t sample_categorical_logits(const double* logits, std::size_t K, core::PCG64& rng) {
   double m = -std::numeric_limits<double>::infinity();
   for (std::size_t k = 0; k < K; ++k) {
-    if (std::isfinite(logits[k])) m = std::max(m, logits[k]);
+    if (std::isfinite(logits[k]))
+      m = std::max(m, logits[k]);
   }
   if (!std::isfinite(m)) {
     return static_cast<std::size_t>(rng.bounded_u64(K));
@@ -2200,12 +2250,14 @@ std::size_t sample_categorical_logits(const double* logits,
     p[k] = std::isfinite(logits[k]) ? std::exp(logits[k] - m) : 0.0;
     tot += p[k];
   }
-  if (!(tot > 0.0)) return 0;
+  if (!(tot > 0.0))
+    return 0;
   const double u = rng.uniform_01() * tot;
   double cdf = 0.0;
   for (std::size_t k = 0; k + 1 < K; ++k) {
     cdf += p[k];
-    if (u < cdf) return k;
+    if (u < cdf)
+      return k;
   }
   return K - 1;
 }
@@ -2222,7 +2274,8 @@ double run_single_electron_mtm_chain_impl(const Wavefunction& wf,
                                           std::uint64_t step_tag,
                                           core::ThreadArenaPool& pool) {
   const std::size_t B = walkers_b_x_d.rows();
-  if (B == 0 || num_sweeps <= 0) return 0.0;
+  if (B == 0 || num_sweeps <= 0)
+    return 0.0;
 
   const SystemSpec& sys = wf.system();
   const std::size_t ne = sys.num_electrons();
@@ -2232,9 +2285,8 @@ double run_single_electron_mtm_chain_impl(const Wavefunction& wf,
   const bool use_mtm = use_incremental || (use_mtm_without_se_fn && (n_trials >= 2));
 
   if (!use_mtm && !wf.supports_single_electron()) {
-    return run_rwmh_chain_impl(
-        wf, walkers_b_x_d, lp_in_out, num_sweeps, width, static_cast<int>(ne),
-        scale_cfg, base_seed, step_tag, pool);
+    return run_rwmh_chain_impl(wf, walkers_b_x_d, lp_in_out, num_sweeps, width, static_cast<int>(ne), scale_cfg,
+                               base_seed, step_tag, pool);
   }
 
   const std::size_t K = static_cast<std::size_t>(std::max(n_trials, 1));
@@ -2248,8 +2300,8 @@ double run_single_electron_mtm_chain_impl(const Wavefunction& wf,
         double lp_cur = lp_in_out[b];
         std::size_t local_acc = 0;
 
-        auto state_x = wf.init_single_electron(
-            core::ConstMatrixView(x_flat, ne, static_cast<std::size_t>(ndim)), arena);
+        auto state_x =
+            wf.init_single_electron(core::ConstMatrixView(x_flat, ne, static_cast<std::size_t>(ndim)), arena);
 
         if (K == 1) {
           // Single-proposal incremental single-electron sweep (`accept_single_electron`).
@@ -2259,8 +2311,10 @@ double run_single_electron_mtm_chain_impl(const Wavefunction& wf,
             const std::size_t e_idx = mv % ne;
             const double* x_e = x_flat + e_idx * static_cast<std::size_t>(ndim);
             const double sig_x = width * compute_single_electron_local_scale(x_e, sys, scale_cfg);
-            for (int k = 0; k < ndim; ++k) y_prop[k] = x_e[k] + sig_x * rng.normal();
-            if (sys.pbc.enabled) map_to_simulation_cell(y_prop, 1, ndim, sys.pbc);
+            for (int k = 0; k < ndim; ++k)
+              y_prop[k] = x_e[k] + sig_x * rng.normal();
+            if (sys.pbc.enabled)
+              map_to_simulation_cell(y_prop, 1, ndim, sys.pbc);
 
             const PsiVal rat = wf.ratio_single_electron(*state_x, e_idx, y_prop, arena);
             const double lp_y = lp_cur + 2.0 * rat.log_abs;
@@ -2292,10 +2346,8 @@ double run_single_electron_mtm_chain_impl(const Wavefunction& wf,
         // log|Psi(x*_j)/Psi(y_sel)| + log|Psi(y_sel)/Psi(x)| == log|Psi(x*_j)/Psi(x)|!
         // Thus x*_j ratios are evaluated directly against `*state_x` with ZERO per-move
         // `init_single_electron(pos_y)` rebuild, calling `accept_single_electron` ONLY on accept!
-        core::MatrixView<double> y_cand =
-            core::make_arena_matrix<double>(arena, K, static_cast<std::size_t>(ndim));
-        core::MatrixView<double> x_star =
-            core::make_arena_matrix<double>(arena, K - 1, static_cast<std::size_t>(ndim));
+        core::MatrixView<double> y_cand = core::make_arena_matrix<double>(arena, K, static_cast<std::size_t>(ndim));
+        core::MatrixView<double> x_star = core::make_arena_matrix<double>(arena, K - 1, static_cast<std::size_t>(ndim));
         double* sig_y = arena.alloc<double>(K);
         double* log_w_y = arena.alloc<double>(K);
         double* log_w_rev = arena.alloc<double>(K);
@@ -2310,7 +2362,8 @@ double run_single_electron_mtm_chain_impl(const Wavefunction& wf,
 
           for (std::size_t k = 0; k < K; ++k) {
             double* yk = y_cand.row_ptr(k);
-            for (int c = 0; c < ndim; ++c) yk[c] = x_e[c] + sig_x * rng.normal();
+            for (int c = 0; c < ndim; ++c)
+              yk[c] = x_e[c] + sig_x * rng.normal();
           }
           if (sys.pbc.enabled) {
             map_to_simulation_cell(y_cand.data(), K, ndim, sys.pbc);
@@ -2322,8 +2375,7 @@ double run_single_electron_mtm_chain_impl(const Wavefunction& wf,
           for (std::size_t k = 0; k < K; ++k) {
             const double dlog = ratios_y[k].log_abs;
             sig_y[k] = width * compute_single_electron_local_scale(y_cand.row_ptr(k), sys, scale_cfg);
-            const double lq_x_given_y =
-                log_prob_gaussian_per_electron(x_e, y_cand.row_ptr(k), sig_y[k], ndim, sys.pbc);
+            const double lq_x_given_y = log_prob_gaussian_per_electron(x_e, y_cand.row_ptr(k), sig_y[k], ndim, sys.pbc);
             const double lw_raw = 2.0 * dlog + lq_x_given_y;
             if (std::isfinite(dlog) && std::isfinite(lw_raw) && ratios_y[k].sign_or_phase != 0.0) {
               log_w_y[k] = lw_raw;
@@ -2332,7 +2384,8 @@ double run_single_electron_mtm_chain_impl(const Wavefunction& wf,
               log_w_y[k] = -std::numeric_limits<double>::infinity();
             }
           }
-          if (!any_finite_y) continue;
+          if (!any_finite_y)
+            continue;
 
           const std::size_t chosen_j = sample_categorical_logits(log_w_y, K, rng);
           const double* y_sel = y_cand.row_ptr(chosen_j);
@@ -2342,7 +2395,8 @@ double run_single_electron_mtm_chain_impl(const Wavefunction& wf,
 
           for (std::size_t j = 0; j < K - 1; ++j) {
             double* xs = x_star.row_ptr(j);
-            for (int c = 0; c < ndim; ++c) xs[c] = y_sel[c] + sig_ysel * rng.normal();
+            for (int c = 0; c < ndim; ++c)
+              xs[c] = y_sel[c] + sig_ysel * rng.normal();
           }
           if (sys.pbc.enabled) {
             map_to_simulation_cell(x_star.data(), K - 1, ndim, sys.pbc);
@@ -2352,13 +2406,11 @@ double run_single_electron_mtm_chain_impl(const Wavefunction& wf,
 
           for (std::size_t j = 0; j < K - 1; ++j) {
             const double dlog_xs_from_x = ratios_xstar[j].log_abs;
-            const double sig_xs =
-                width * compute_single_electron_local_scale(x_star.row_ptr(j), sys, scale_cfg);
+            const double sig_xs = width * compute_single_electron_local_scale(x_star.row_ptr(j), sys, scale_cfg);
             const double lq_y_given_xs =
                 log_prob_gaussian_per_electron(y_sel, x_star.row_ptr(j), sig_xs, ndim, sys.pbc);
             const double lw_rev = 2.0 * dlog_xs_from_x + lq_y_given_xs;
-            if (std::isfinite(dlog_xs_from_x) && std::isfinite(lw_rev) &&
-                ratios_xstar[j].sign_or_phase != 0.0) {
+            if (std::isfinite(dlog_xs_from_x) && std::isfinite(lw_rev) && ratios_xstar[j].sign_or_phase != 0.0) {
               log_w_rev[j] = lw_rev;
             } else {
               log_w_rev[j] = -std::numeric_limits<double>::infinity();
@@ -2387,20 +2439,18 @@ double run_single_electron_mtm_chain_impl(const Wavefunction& wf,
       pool);
 
   std::size_t tot_acc = 0;
-  for (std::size_t b = 0; b < B; ++b) tot_acc += accepts_per_w[b];
-  return static_cast<double>(tot_acc) /
-         (static_cast<double>(total_moves) * static_cast<double>(B));
+  for (std::size_t b = 0; b < B; ++b)
+    tot_acc += accepts_per_w[b];
+  return static_cast<double>(tot_acc) / (static_cast<double>(total_moves) * static_cast<double>(B));
 }
 
 }  // namespace
 
 QmcSampler::QmcSampler(SamplerConfig cfg, SpatialValueAndGradFn custom_vg_fn)
     : cfg_(cfg), eff_scale_(cfg.scale), custom_vg_fn_(std::move(custom_vg_fn)) {
-  if (cfg_.kernel == SamplerKernel::kHybrid &&
-      cfg_.hybrid_secondary_kernel != SamplerKernel::kMultiscaleRwmh &&
+  if (cfg_.kernel == SamplerKernel::kHybrid && cfg_.hybrid_secondary_kernel != SamplerKernel::kMultiscaleRwmh &&
       cfg_.hybrid_secondary_kernel != SamplerKernel::kSingleElectron) {
-    throw std::invalid_argument(
-        "QmcSampler: hybrid_secondary_kernel must be kMultiscaleRwmh or kSingleElectron");
+    throw std::invalid_argument("QmcSampler: hybrid_secondary_kernel must be kMultiscaleRwmh or kSingleElectron");
   }
   if (cfg_.scale.s_min <= 0.0 || cfg_.scale.s_max < cfg_.scale.s_min) {
     throw std::invalid_argument("QmcSampler: require 0 < s_min <= s_max");
@@ -2409,8 +2459,7 @@ QmcSampler::QmcSampler(SamplerConfig cfg, SpatialValueAndGradFn custom_vg_fn)
     eff_scale_.use_nuclear_scale = false;
   }
 
-  const bool uses_grad = (cfg_.kernel == SamplerKernel::kUnrMala) ||
-                         (cfg_.kernel == SamplerKernel::kUnrGhmc) ||
+  const bool uses_grad = (cfg_.kernel == SamplerKernel::kUnrMala) || (cfg_.kernel == SamplerKernel::kUnrGhmc) ||
                          (cfg_.kernel == SamplerKernel::kHybrid);
   if (cfg_.unr_use_barker || !uses_grad) {
     eff_persistence_ = 0.0;
@@ -2421,9 +2470,8 @@ QmcSampler::QmcSampler(SamplerConfig cfg, SpatialValueAndGradFn custom_vg_fn)
   } else {
     eff_persistence_ = 0.0;
   }
-  eff_metric_drift_ = cfg_.unr_metric_drift.has_value()
-                          ? *cfg_.unr_metric_drift
-                          : (cfg_.kernel == SamplerKernel::kUnrGhmc);
+  eff_metric_drift_ =
+      cfg_.unr_metric_drift.has_value() ? *cfg_.unr_metric_drift : (cfg_.kernel == SamplerKernel::kUnrGhmc);
 
   if (cfg_.target_pmove > 0.0) {
     eff_target_pmove_ = cfg_.target_pmove;
@@ -2462,8 +2510,7 @@ SamplerDiagnostics QmcSampler::step(const Wavefunction& wf,
     sampler_state.has_momentum = false;
   }
 
-  const bool uses_grad = (cfg_.kernel == SamplerKernel::kUnrMala) ||
-                         (cfg_.kernel == SamplerKernel::kUnrGhmc) ||
+  const bool uses_grad = (cfg_.kernel == SamplerKernel::kUnrMala) || (cfg_.kernel == SamplerKernel::kUnrGhmc) ||
                          (cfg_.kernel == SamplerKernel::kHybrid);
 
   // 1. Evaluate initial log|Psi| (and force if uses_grad) at CURRENT parameters.
@@ -2489,7 +2536,8 @@ SamplerDiagnostics QmcSampler::step(const Wavefunction& wf,
                                 ? -std::numeric_limits<double>::infinity()
                                 : pv.log_abs;
           double* fb = force_curr.matrix_view().row_ptr(b);
-          for (std::size_t d = 0; d < D; ++d) fb[d] = 2.0 * grad_buf[d];
+          for (std::size_t d = 0; d < D; ++d)
+            fb[d] = 2.0 * grad_buf[d];
         } else {
           const PsiVal pv = wf.eval_log_psi(r_mat, arena);
           log_psi_curr[b] = ((!pv.is_complex && pv.sign_or_phase == 0.0) || !std::isfinite(pv.log_abs))
@@ -2525,7 +2573,8 @@ SamplerDiagnostics QmcSampler::step(const Wavefunction& wf,
             const double z = (safe_dlp[b] - mean_dlp) * 4.0;
             c_w = std::exp(-0.5 * z * z);
           }
-          if (c_w == 1.0) return;
+          if (c_w == 1.0)
+            return;
           const double noise = std::sqrt(std::max(1.0 - c_w * c_w, 0.0));
           double* m = sampler_state.momentum.data() + b * D;
           for (std::size_t d = 0; d < D; ++d) {
@@ -2542,10 +2591,9 @@ SamplerDiagnostics QmcSampler::step(const Wavefunction& wf,
   bool resampled = false;
 
   if (cfg_.smc_enabled) {
-    compute_smc_weights_and_ess(
-        log_psi_curr.data(), sampler_state.log_psi_prev.data(), B,
-        sampler_state.has_prev_log_psi, cfg_.smc_log_weight_clip,
-        weights_mean1.data(), unnorm_u.data(), ess_ratio);
+    compute_smc_weights_and_ess(log_psi_curr.data(), sampler_state.log_psi_prev.data(), B,
+                                sampler_state.has_prev_log_psi, cfg_.smc_log_weight_clip, weights_mean1.data(),
+                                unnorm_u.data(), ess_ratio);
 
     resampled = sampler_state.has_prev_log_psi && (ess_ratio < cfg_.smc_ess_threshold);
     if (resampled) {
@@ -2560,14 +2608,14 @@ SamplerDiagnostics QmcSampler::step(const Wavefunction& wf,
       }
       std::vector<double> old_lp = log_psi_curr;
       core::Tensor<double> old_force;
-      if (uses_grad) old_force = force_curr;
+      if (uses_grad)
+        old_force = force_curr;
       for (std::size_t b = 0; b < B; ++b) {
         const std::size_t src = anc_idx[b];
         std::memcpy(walkers_b_x_d.row_ptr(b), old_walkers.matrix_view().row_ptr(src), D * sizeof(double));
         log_psi_curr[b] = old_lp[src];
         if (uses_grad) {
-          std::memcpy(force_curr.matrix_view().row_ptr(b),
-                      old_force.matrix_view().row_ptr(src), D * sizeof(double));
+          std::memcpy(force_curr.matrix_view().row_ptr(b), old_force.matrix_view().row_ptr(src), D * sizeof(double));
         }
       }
       if (use_ghmc) {
@@ -2576,7 +2624,8 @@ SamplerDiagnostics QmcSampler::step(const Wavefunction& wf,
             B, base_seed ^ 0x5AC12345ULL, step_idx * 4ULL + 1ULL,
             [&](std::size_t b, core::Arena&, core::PCG64& rng) {
               double* m = sampler_state.momentum.data() + b * D;
-              for (std::size_t d = 0; d < D; ++d) m[d] = rng.normal();
+              for (std::size_t d = 0; d < D; ++d)
+                m[d] = rng.normal();
             },
             pool);
         sampler_state.has_momentum = true;
@@ -2584,14 +2633,14 @@ SamplerDiagnostics QmcSampler::step(const Wavefunction& wf,
     }
   } else if (cfg_.smc_adaptive_steps) {
     // SMC-free wavefunction-drift ESS estimation for dynamic step-count scheduling (zero resampling!).
-    compute_smc_weights_and_ess(
-        log_psi_curr.data(), sampler_state.log_psi_prev.data(), B,
-        sampler_state.has_prev_log_psi, cfg_.smc_log_weight_clip,
-        weights_mean1.data(), unnorm_u.data(), ess_ratio);
+    compute_smc_weights_and_ess(log_psi_curr.data(), sampler_state.log_psi_prev.data(), B,
+                                sampler_state.has_prev_log_psi, cfg_.smc_log_weight_clip, weights_mean1.data(),
+                                unnorm_u.data(), ess_ratio);
   }
 
   std::vector<double> lp_chain(B, 0.0);
-  for (std::size_t b = 0; b < B; ++b) lp_chain[b] = 2.0 * log_psi_curr[b];
+  for (std::size_t b = 0; b < B; ++b)
+    lp_chain[b] = 2.0 * log_psi_curr[b];
 
   core::Tensor<double> pos_pre_mcmc;
   if (cfg_.compute_diagnostics) {
@@ -2611,39 +2660,33 @@ SamplerDiagnostics QmcSampler::step(const Wavefunction& wf,
   const bool do_adapt_steps = cfg_.smc_adaptive_steps;
 
   if (cfg_.kernel == SamplerKernel::kRwmh || cfg_.kernel == SamplerKernel::kMultiscaleRwmh) {
-    const int n_steps = compute_adaptive_steps(
-        ess_ratio, resampled, cfg_.steps, do_adapt_steps,
-        cfg_.smc_min_steps, cfg_.smc_max_steps, cfg_.smc_ess_threshold, cfg_.smc_high_ess_threshold);
-    pmove_primary = run_rwmh_chain_impl(
-        wf, walkers_b_x_d, lp_chain.data(), n_steps, sampler_state.width, cfg_.blocks,
-        eff_scale_, base_seed, step_idx * 4ULL + 2ULL, pool);
+    const int n_steps = compute_adaptive_steps(ess_ratio, resampled, cfg_.steps, do_adapt_steps, cfg_.smc_min_steps,
+                                               cfg_.smc_max_steps, cfg_.smc_ess_threshold, cfg_.smc_high_ess_threshold);
+    pmove_primary = run_rwmh_chain_impl(wf, walkers_b_x_d, lp_chain.data(), n_steps, sampler_state.width, cfg_.blocks,
+                                        eff_scale_, base_seed, step_idx * 4ULL + 2ULL, pool);
     steps_taken = n_steps;
     pmove_report = pmove_primary;
     primary_ran = (n_steps > 0);
   } else if (cfg_.kernel == SamplerKernel::kUnrMala || cfg_.kernel == SamplerKernel::kUnrGhmc) {
-    const int n_steps = compute_adaptive_steps(
-        ess_ratio, resampled, cfg_.steps, do_adapt_steps,
-        cfg_.smc_min_steps, cfg_.smc_max_steps, cfg_.smc_ess_threshold, cfg_.smc_high_ess_threshold);
-    pmove_primary = run_unr_mala_chain_impl(
-        wf, custom_vg_fn_, walkers_b_x_d, lp_chain.data(), force_curr.matrix_view(),
-        n_steps, sampler_state.width, cfg_.blocks, eff_scale_,
-        cfg_.unr_a, cfg_.unr_use_barker, cfg_.unr_max_global_drift_norm,
-        eff_metric_drift_, eff_persistence_,
-        use_ghmc ? sampler_state.momentum.data() : nullptr,
-        sampler_state.has_momentum,
-        base_seed, step_idx * 4ULL + 2ULL, pool);
-    if (use_ghmc) sampler_state.has_momentum = true;
+    const int n_steps = compute_adaptive_steps(ess_ratio, resampled, cfg_.steps, do_adapt_steps, cfg_.smc_min_steps,
+                                               cfg_.smc_max_steps, cfg_.smc_ess_threshold, cfg_.smc_high_ess_threshold);
+    pmove_primary = run_unr_mala_chain_impl(wf, custom_vg_fn_, walkers_b_x_d, lp_chain.data(), force_curr.matrix_view(),
+                                            n_steps, sampler_state.width, cfg_.blocks, eff_scale_, cfg_.unr_a,
+                                            cfg_.unr_use_barker, cfg_.unr_max_global_drift_norm, eff_metric_drift_,
+                                            eff_persistence_, use_ghmc ? sampler_state.momentum.data() : nullptr,
+                                            sampler_state.has_momentum, base_seed, step_idx * 4ULL + 2ULL, pool);
+    if (use_ghmc)
+      sampler_state.has_momentum = true;
     steps_taken = n_steps;
     pmove_report = pmove_primary;
     primary_ran = (n_steps > 0);
   } else if (cfg_.kernel == SamplerKernel::kSingleElectron) {
-    const int n_sweeps = compute_adaptive_steps(
-        ess_ratio, resampled, cfg_.single_electron_sweeps, do_adapt_steps,
-        cfg_.smc_min_steps, cfg_.smc_max_steps, cfg_.smc_ess_threshold, cfg_.smc_high_ess_threshold);
+    const int n_sweeps =
+        compute_adaptive_steps(ess_ratio, resampled, cfg_.single_electron_sweeps, do_adapt_steps, cfg_.smc_min_steps,
+                               cfg_.smc_max_steps, cfg_.smc_ess_threshold, cfg_.smc_high_ess_threshold);
     pmove_primary = run_single_electron_mtm_chain_impl(
-        wf, walkers_b_x_d, lp_chain.data(), n_sweeps, sampler_state.width,
-        cfg_.single_electron_trials, cfg_.use_mtm_without_se_fn, eff_scale_,
-        base_seed, step_idx * 4ULL + 2ULL, pool);
+        wf, walkers_b_x_d, lp_chain.data(), n_sweeps, sampler_state.width, cfg_.single_electron_trials,
+        cfg_.use_mtm_without_se_fn, eff_scale_, base_seed, step_idx * 4ULL + 2ULL, pool);
     steps_taken = n_sweeps;
     pmove_report = pmove_primary;
     primary_ran = (n_sweeps > 0);
@@ -2653,55 +2696,49 @@ SamplerDiagnostics QmcSampler::step(const Wavefunction& wf,
     int n_sec = cfg_.hybrid_secondary_steps;
     if (do_adapt_steps) {
       const int base_tot = std::max(cfg_.hybrid_mala_steps + cfg_.hybrid_secondary_steps, 1);
-      const int tot_adapt = compute_adaptive_steps(
-          ess_ratio, resampled, base_tot, true, cfg_.smc_min_steps, cfg_.smc_max_steps,
-          cfg_.smc_ess_threshold, cfg_.smc_high_ess_threshold);
+      const int tot_adapt =
+          compute_adaptive_steps(ess_ratio, resampled, base_tot, true, cfg_.smc_min_steps, cfg_.smc_max_steps,
+                                 cfg_.smc_ess_threshold, cfg_.smc_high_ess_threshold);
       const double mala_frac = static_cast<double>(cfg_.hybrid_mala_steps) / static_cast<double>(base_tot);
       n_mala = std::clamp(static_cast<int>(std::llround(tot_adapt * mala_frac)), 0, tot_adapt);
       n_sec = tot_adapt - n_mala;
     }
 
-    pmove_primary = run_unr_mala_chain_impl(
-        wf, custom_vg_fn_, walkers_b_x_d, lp_chain.data(), force_curr.matrix_view(),
-        n_mala, sampler_state.width, cfg_.blocks, eff_scale_,
-        cfg_.unr_a, cfg_.unr_use_barker, cfg_.unr_max_global_drift_norm,
-        eff_metric_drift_, eff_persistence_,
-        use_ghmc ? sampler_state.momentum.data() : nullptr,
-        sampler_state.has_momentum,
-        base_seed, step_idx * 4ULL + 2ULL, pool);
-    if (use_ghmc) sampler_state.has_momentum = true;
+    pmove_primary = run_unr_mala_chain_impl(wf, custom_vg_fn_, walkers_b_x_d, lp_chain.data(), force_curr.matrix_view(),
+                                            n_mala, sampler_state.width, cfg_.blocks, eff_scale_, cfg_.unr_a,
+                                            cfg_.unr_use_barker, cfg_.unr_max_global_drift_norm, eff_metric_drift_,
+                                            eff_persistence_, use_ghmc ? sampler_state.momentum.data() : nullptr,
+                                            sampler_state.has_momentum, base_seed, step_idx * 4ULL + 2ULL, pool);
+    if (use_ghmc)
+      sampler_state.has_momentum = true;
 
     if (cfg_.hybrid_secondary_kernel == SamplerKernel::kSingleElectron) {
       pmove_sec = run_single_electron_mtm_chain_impl(
-          wf, walkers_b_x_d, lp_chain.data(), n_sec, sampler_state.secondary_width,
-          cfg_.single_electron_trials, cfg_.use_mtm_without_se_fn, eff_scale_,
-          base_seed, step_idx * 4ULL + 3ULL, pool);
+          wf, walkers_b_x_d, lp_chain.data(), n_sec, sampler_state.secondary_width, cfg_.single_electron_trials,
+          cfg_.use_mtm_without_se_fn, eff_scale_, base_seed, step_idx * 4ULL + 3ULL, pool);
     } else {
-      pmove_sec = run_rwmh_chain_impl(
-          wf, walkers_b_x_d, lp_chain.data(), n_sec, sampler_state.secondary_width, cfg_.blocks,
-          eff_scale_, base_seed, step_idx * 4ULL + 3ULL, pool);
+      pmove_sec = run_rwmh_chain_impl(wf, walkers_b_x_d, lp_chain.data(), n_sec, sampler_state.secondary_width,
+                                      cfg_.blocks, eff_scale_, base_seed, step_idx * 4ULL + 3ULL, pool);
     }
     steps_taken = n_mala + n_sec;
     primary_ran = (n_mala > 0);
     sec_ran = (n_sec > 0);
     if (steps_taken > 0) {
-      pmove_report = (static_cast<double>(n_mala) * pmove_primary +
-                      static_cast<double>(n_sec) * pmove_sec) /
+      pmove_report = (static_cast<double>(n_mala) * pmove_primary + static_cast<double>(n_sec) * pmove_sec) /
                      static_cast<double>(steps_taken);
     }
   }
 
   // 4. Adapt primary and secondary proposal widths.
   const int prev_adapt_step = sampler_state.adapt_step;
-  adapt_primary_width(
-      sampler_state.width, sampler_state.log_width_avg, sampler_state.adapt_h,
-      sampler_state.adapt_step, pmove_primary, primary_ran, cfg_.adapt_mode,
-      eff_target_pmove_, cfg_.adapt_rate, cfg_.min_width, cfg_.max_width);
+  adapt_primary_width(sampler_state.width, sampler_state.log_width_avg, sampler_state.adapt_h, sampler_state.adapt_step,
+                      pmove_primary, primary_ran, cfg_.adapt_mode, eff_target_pmove_, cfg_.adapt_rate, cfg_.min_width,
+                      cfg_.max_width);
 
   if (cfg_.kernel == SamplerKernel::kHybrid) {
-    sampler_state.secondary_width = adapt_secondary_width(
-        sampler_state.secondary_width, prev_adapt_step, pmove_sec, sec_ran,
-        cfg_.adapt_mode, 0.50, cfg_.adapt_rate, cfg_.min_width, cfg_.max_width);
+    sampler_state.secondary_width =
+        adapt_secondary_width(sampler_state.secondary_width, prev_adapt_step, pmove_sec, sec_ran, cfg_.adapt_mode, 0.50,
+                              cfg_.adapt_rate, cfg_.min_width, cfg_.max_width);
   } else {
     sampler_state.secondary_width = sampler_state.width;
   }
@@ -2711,7 +2748,8 @@ SamplerDiagnostics QmcSampler::step(const Wavefunction& wf,
   bool final_all_finite = true;
   for (std::size_t b = 0; b < B; ++b) {
     log_psi_final[b] = 0.5 * lp_chain[b];
-    if (!std::isfinite(log_psi_final[b])) final_all_finite = false;
+    if (!std::isfinite(log_psi_final[b]))
+      final_all_finite = false;
   }
 
   const bool keep_prev = (steps_taken == 0) && (!resampled) && sampler_state.has_prev_log_psi;
@@ -2724,8 +2762,7 @@ SamplerDiagnostics QmcSampler::step(const Wavefunction& wf,
 
   constexpr double kEmaAlpha = 0.1;
   if (steps_taken > 0) {
-    sampler_state.pmove_ema =
-        (1.0 - kEmaAlpha) * sampler_state.pmove_ema + kEmaAlpha * pmove_report;
+    sampler_state.pmove_ema = (1.0 - kEmaAlpha) * sampler_state.pmove_ema + kEmaAlpha * pmove_report;
   }
   sampler_state.ess_ema = (1.0 - kEmaAlpha) * sampler_state.ess_ema + kEmaAlpha * ess_ratio;
 
@@ -2747,8 +2784,7 @@ SamplerDiagnostics QmcSampler::step(const Wavefunction& wf,
   diag.steps_taken = static_cast<double>(steps_taken);
 
   if (cfg_.compute_diagnostics) {
-    compute_msjd(pos_pre_mcmc.matrix_view(), walkers_b_x_d, sys,
-                 diag.msjd, diag.msjd_core, diag.msjd_valence);
+    compute_msjd(pos_pre_mcmc.matrix_view(), walkers_b_x_d, sys, diag.msjd, diag.msjd_core, diag.msjd_valence);
     diag.lag1_autocorr = compute_lag1_autocorr(log_psi_curr.data(), log_psi_final.data(), B);
   }
   return diag;

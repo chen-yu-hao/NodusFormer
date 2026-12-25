@@ -44,8 +44,8 @@ int g_fail = 0;
 void check_close(double act, double exp, double tol, const char* msg, int line) {
   const double err = std::abs(act - exp) / std::max(1.0, std::abs(exp));
   if (!std::isfinite(act) || err > tol) {
-    std::fprintf(stderr, "[FAIL] line %d (%s): actual=%.12g expected=%.12g rel/abs=%.3e tol=%.3e\n",
-                 line, msg, act, exp, err, tol);
+    std::fprintf(stderr, "[FAIL] line %d (%s): actual=%.12g expected=%.12g rel/abs=%.3e tol=%.3e\n", line, msg, act,
+                 exp, err, tol);
     ++g_fail;
   }
 }
@@ -60,8 +60,7 @@ SystemSpec make_hex_h6_system() {
   sys.nspins = {2, 2};
   for (int k = 0; k < 6; ++k) {
     const double ang = 0.5 * kPi + static_cast<double>(k) * (kPi / 3.0);
-    sys.atoms.emplace_back("H", 1,
-                           std::array<double, 3>{1.8 * std::cos(ang), 1.8 * std::sin(ang), 0.0});
+    sys.atoms.emplace_back("H", 1, std::array<double, 3>{1.8 * std::cos(ang), 1.8 * std::sin(ang), 0.0});
   }
   return sys;
 }
@@ -69,7 +68,8 @@ SystemSpec make_hex_h6_system() {
 template <typename T>
 void upload_f64(CudaContext& ctx, const std::vector<double>& src, DeviceBuffer<T>& dst) {
   std::vector<T> tmp(src.size());
-  for (std::size_t i = 0; i < src.size(); ++i) tmp[i] = static_cast<T>(src[i]);
+  for (std::size_t i = 0; i < src.size(); ++i)
+    tmp[i] = static_cast<T>(src[i]);
   dst.upload(tmp.data(), tmp.size(), ctx.stream());
   ctx.synchronize();
 }
@@ -80,7 +80,8 @@ std::vector<double> download_f64(CudaContext& ctx, const DeviceBuffer<T>& src, s
   src.download(tmp.data(), n, ctx.stream());
   ctx.synchronize();
   std::vector<double> out(n);
-  for (std::size_t i = 0; i < n; ++i) out[i] = static_cast<double>(tmp[i]);
+  for (std::size_t i = 0; i < n; ++i)
+    out[i] = static_cast<double>(tmp[i]);
   return out;
 }
 
@@ -107,14 +108,22 @@ void test_gpu_projected_wavefunction_parity(CudaContext& ctx, double tol) {
   std::vector<double> h_R(B * D);
   std::vector<double> h_w(B);
   std::vector<double> h_chol(B * ne * 9);
-  for (double& x : h_R) x = 0.8 * rng.normal();
-  for (double& w : h_w) w = rng.normal();
+  for (double& x : h_R)
+    x = 0.8 * rng.normal();
+  for (double& w : h_w)
+    w = rng.normal();
   for (std::size_t b = 0; b < B; ++b) {
     for (std::size_t e = 0; e < ne; ++e) {
       double* L = h_chol.data() + (b * ne + e) * 9;
-      L[0] = 1.1; L[1] = 0.0; L[2] = 0.0;
-      L[3] = 0.2; L[4] = 0.9; L[5] = 0.0;
-      L[6] = -0.1; L[7] = 0.15; L[8] = 1.05;
+      L[0] = 1.1;
+      L[1] = 0.0;
+      L[2] = 0.0;
+      L[3] = 0.2;
+      L[4] = 0.9;
+      L[5] = 0.0;
+      L[6] = -0.1;
+      L[7] = 0.15;
+      L[8] = 1.05;
     }
   }
 
@@ -138,8 +147,8 @@ void test_gpu_projected_wavefunction_parity(CudaContext& ctx, double tol) {
 
   // 2. `eval_jet_batch` (Euclidean + Cholesky metric_chol_LT)
   for (bool use_metric : {false, true}) {
-    gpu_proj.eval_jet_batch(ctx, B, d_R.data(), d_sign.data(), d_log.data(), d_grad.data(),
-                            d_lap.data(), use_metric ? d_chol.data() : nullptr);
+    gpu_proj.eval_jet_batch(ctx, B, d_R.data(), d_sign.data(), d_log.data(), d_grad.data(), d_lap.data(),
+                            use_metric ? d_chol.data() : nullptr);
     const auto gs = download_f64(ctx, d_sign, B);
     const auto gl = download_f64(ctx, d_log, B);
     const auto gg = download_f64(ctx, d_grad, B * D);
@@ -147,9 +156,8 @@ void test_gpu_projected_wavefunction_parity(CudaContext& ctx, double tol) {
 
     std::vector<double> ref_g(D);
     for (std::size_t b = 0; b < B; ++b) {
-      const JetEvalResult ref = cpu_proj.eval_jet(
-          core::ConstMatrixView(h_R.data() + b * D, ne, 3), ref_g.data(), nullptr, arena,
-          use_metric ? (h_chol.data() + b * ne * 9) : nullptr);
+      const JetEvalResult ref = cpu_proj.eval_jet(core::ConstMatrixView(h_R.data() + b * D, ne, 3), ref_g.data(),
+                                                  nullptr, arena, use_metric ? (h_chol.data() + b * ne * 9) : nullptr);
       CHECK_CLOSE(gs[b], ref.psi.sign_or_phase, tol, "proj jet sign");
       CHECK_CLOSE(gl[b], ref.psi.log_abs, tol, "proj jet log_abs");
       CHECK_CLOSE(glap[b], ref.lap_log_abs, tol * 10.0, "proj jet lap");
@@ -163,21 +171,20 @@ void test_gpu_projected_wavefunction_parity(CudaContext& ctx, double tol) {
   std::vector<double> ref_O(B * P, 0.0);
   std::vector<double> ref_gparam(P, 0.0);
   for (std::size_t b = 0; b < B; ++b) {
-    cpu_proj.eval_param_grad(core::ConstMatrixView(h_R.data() + b * D, ne, 3),
-                             ref_O.data() + b * P, nullptr, arena, nullptr);
-    for (std::size_t p = 0; p < P; ++p) ref_gparam[p] += h_w[b] * ref_O[b * P + p];
+    cpu_proj.eval_param_grad(core::ConstMatrixView(h_R.data() + b * D, ne, 3), ref_O.data() + b * P, nullptr, arena,
+                             nullptr);
+    for (std::size_t p = 0; p < P; ++p)
+      ref_gparam[p] += h_w[b] * ref_O[b * P + p];
   }
 
   DeviceKfacStats<T> kfac_stats(gpu_proj.param_blocks());
-  gpu_proj.eval_param_grad_batch(ctx, B, d_R.data(), d_w.data(), d_gparams.data(), nullptr,
-                                 &kfac_stats);
+  gpu_proj.eval_param_grad_batch(ctx, B, d_R.data(), d_w.data(), d_gparams.data(), nullptr, &kfac_stats);
   const auto g_gp1 = download_f64(ctx, d_gparams, P);
   for (std::size_t p = 0; p < P; ++p) {
     CHECK_CLOSE(g_gp1[p], ref_gparam[p], tol * 20.0, "proj fast weighted grad");
   }
 
-  gpu_proj.eval_param_grad_batch(ctx, B, d_R.data(), d_w.data(), d_gparams.data(), d_O.data(),
-                                 &kfac_stats);
+  gpu_proj.eval_param_grad_batch(ctx, B, d_R.data(), d_w.data(), d_gparams.data(), d_O.data(), &kfac_stats);
   const auto g_gp2 = download_f64(ctx, d_gparams, P);
   const auto g_O = download_f64(ctx, d_O, B * P);
   for (std::size_t p = 0; p < P; ++p) {
@@ -203,7 +210,8 @@ void test_gpu_penalty_obs_and_s2_parity(CudaContext& ctx, double tol) {
 
   core::PCG64 rng(902ULL);
   std::vector<double> h_R(B * D);
-  for (double& x : h_R) x = 0.7 * rng.normal();
+  for (double& x : h_R)
+    x = 0.7 * rng.normal();
   DeviceBuffer<T> d_R;
   upload_f64(ctx, h_R, d_R);
 
@@ -215,8 +223,8 @@ void test_gpu_penalty_obs_and_s2_parity(CudaContext& ctx, double tol) {
   std::vector<double> h_el_init(B, 1.5);
   upload_f64(ctx, h_el_init, d_el);
 
-  const double mean_gpu_pen = gpu_pen.eval_batch(ctx, gpu_wf, B, d_R.data(), nullptr, nullptr,
-                                                 123ULL, 0ULL, d_pen.data(), d_el.data());
+  const double mean_gpu_pen =
+      gpu_pen.eval_batch(ctx, gpu_wf, B, d_R.data(), nullptr, nullptr, 123ULL, 0ULL, d_pen.data(), d_el.data());
   const auto g_pen = download_f64(ctx, d_pen, B);
   const auto g_el = download_f64(ctx, d_el, B);
 
@@ -224,8 +232,7 @@ void test_gpu_penalty_obs_and_s2_parity(CudaContext& ctx, double tol) {
   double mean_cpu_pen = 0.0;
   for (std::size_t b = 0; b < B; ++b) {
     const double p_ref =
-        cpu_pen.eval_single_state(*cpu_wf, core::ConstMatrixView(h_R.data() + b * D, ne, 3), arena)
-            .real();
+        cpu_pen.eval_single_state(*cpu_wf, core::ConstMatrixView(h_R.data() + b * D, ne, 3), arena).real();
     mean_cpu_pen += p_ref / static_cast<double>(B);
     CHECK_CLOSE(g_pen[b], p_ref, tol * 10.0, "GPU vs CPU D6h penalty per walker");
     CHECK_CLOSE(g_el[b], 1.5 + p_ref, tol * 10.0, "GPU penalty add_to_energy");
@@ -239,8 +246,7 @@ void test_gpu_penalty_obs_and_s2_parity(CudaContext& ctx, double tol) {
   core::Tensor<double> mean_kk2({cpu_obs.num_static_ops(), 2}, true);
   core::Tensor<double> tmp_kk2({cpu_obs.num_static_ops(), 2}, true);
   for (std::size_t b = 0; b < B; ++b) {
-    cpu_obs.eval_walker(*cpu_wf, core::ConstMatrixView(h_R.data() + b * D, ne, 3),
-                        tmp_kk2.matrix_view(), arena);
+    cpu_obs.eval_walker(*cpu_wf, core::ConstMatrixView(h_R.data() + b * D, ne, 3), tmp_kk2.matrix_view(), arena);
     for (std::size_t i = 0; i < tmp_kk2.size(); ++i) {
       mean_kk2.data()[i] += tmp_kk2.data()[i] / static_cast<double>(B);
     }
@@ -251,20 +257,17 @@ void test_gpu_penalty_obs_and_s2_parity(CudaContext& ctx, double tol) {
 
   // Random SO(3) GPU penalty is finite & non-negative on average:
   GpuSymmetryPenalty<T> gpu_so3({net::make_random_so3_op(1.0)});
-  const double so3_mean =
-      gpu_so3.eval_batch(ctx, gpu_wf, B, d_R.data(), nullptr, nullptr, 555ULL, 1ULL);
+  const double so3_mean = gpu_so3.eval_batch(ctx, gpu_wf, B, d_R.data(), nullptr, nullptr, 555ULL, 1ULL);
   CHECK(std::isfinite(so3_mean), "GPU random SO(3) penalty finite");
 
   // `<S^2>` GPU vs CPU parity:
   GpuS2Evaluator<T> gpu_s2(sys);
   DeviceBuffer<T> d_s2(B);
-  const double mean_gpu_s2 =
-      gpu_s2.eval_batch(ctx, gpu_wf, B, d_R.data(), nullptr, nullptr, d_s2.data());
+  const double mean_gpu_s2 = gpu_s2.eval_batch(ctx, gpu_wf, B, d_R.data(), nullptr, nullptr, d_s2.data());
   const auto g_s2 = download_f64(ctx, d_s2, B);
   double mean_cpu_s2 = 0.0;
   for (std::size_t b = 0; b < B; ++b) {
-    const double ref_s2 =
-        ham::eval_s2_local(*cpu_wf, core::ConstMatrixView(h_R.data() + b * D, ne, 3), arena);
+    const double ref_s2 = ham::eval_s2_local(*cpu_wf, core::ConstMatrixView(h_R.data() + b * D, ne, 3), arena);
     mean_cpu_s2 += ref_s2 / static_cast<double>(B);
     CHECK_CLOSE(g_s2[b], ref_s2, tol * 10.0, "GPU vs CPU S^2 per walker");
   }
@@ -327,8 +330,7 @@ int main() {
     }
 
     CudaContext ctx(0, 256ULL * 1024ULL * 1024ULL, MatmulPrecision::kPedanticFp32);
-    std::printf("=== test_cuda_symmetry on GPU %d: %s ===\n", ctx.device_id(),
-                ctx.props().name.c_str());
+    std::printf("=== test_cuda_symmetry on GPU %d: %s ===\n", ctx.device_id(), ctx.props().name.c_str());
 
     test_gpu_projected_wavefunction_parity<double>(ctx, 1e-11);
     test_gpu_projected_wavefunction_parity<float>(ctx, 2e-4);

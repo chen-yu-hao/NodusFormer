@@ -33,32 +33,32 @@ enum class SpinorNormPosition {
 };
 
 struct SpinorConfig {
-  std::string backbone = "psiformer";           ///< `"psiformer"` or `"ferminet"`
+  std::string backbone = "psiformer";  ///< `"psiformer"` or `"ferminet"`
   std::size_t determinants = 16;
   bool bias_orbitals = false;
 
   // Spin & 2-component relativistic orbital options:
-  std::string spin_representation = "discrete"; ///< `"discrete"` (`+-1`) or `"continuous"` (`[0, 2*pi)`)
-  int spin_in_backbone = -1;                    ///< `-1` = auto, `0` = false, `1` = true
-  bool so_adapted_orbitals = true;              ///< `(sigma . rhat_A)` channels (`false` for `so_ecp`)
-  bool thomson_cusp = true;                     ///< Hyperboloid `s_{1/2}` + Pade-Thomson `p_{1/2}` cusps
-  bool nuclear_singularity = true;              ///< Outer `(r / (r + rho))^s` wrapper (`false` for `so_ecp`)
-  double singularity_radius = 0.0;              ///< `<= 0` -> `max(0.5, 1 / Z_A)`
+  std::string spin_representation = "discrete";  ///< `"discrete"` (`+-1`) or `"continuous"` (`[0, 2*pi)`)
+  int spin_in_backbone = -1;                     ///< `-1` = auto, `0` = false, `1` = true
+  bool so_adapted_orbitals = true;               ///< `(sigma . rhat_A)` channels (`false` for `so_ecp`)
+  bool thomson_cusp = true;                      ///< Hyperboloid `s_{1/2}` + Pade-Thomson `p_{1/2}` cusps
+  bool nuclear_singularity = true;               ///< Outer `(r / (r + rho))^s` wrapper (`false` for `so_ecp`)
+  double singularity_radius = 0.0;               ///< `<= 0` -> `max(0.5, 1 / Z_A)`
   int singularity_ell = 0;
   double speed_of_light = 137.035999084;
-  bool zora_envelope_init = false;              ///< Geometric `[Z_A, sigma_outer]` envelope init
+  bool zora_envelope_init = false;  ///< Geometric `[Z_A, sigma_outer]` envelope init
 
   // Features & Jastrow:
-  bool zora_features = false;                   ///< Multi-scale `[log(1 + Z r), Z ae / (1 + Z r)]`
+  bool zora_features = false;  ///< Multi-scale `[log(1 + Z r), Z ae / (1 + Z r)]`
   bool rescale_inputs = false;
-  JastrowKind jastrow = JastrowKind::kSimpleEE; ///< `kNone`, `kSimpleEE`, or `kSpatialEE`
+  JastrowKind jastrow = JastrowKind::kSimpleEE;  ///< `kNone`, `kSimpleEE`, or `kSpatialEE`
 
   // Exact angular-momentum & parity symmetry projections:
-  int parity = 0;                               ///< `0`, `+1`, or `-1` (`R -> 2c - R`)
+  int parity = 0;  ///< `0`, `+1`, or `-1` (`R -> 2c - R`)
   bool has_target_mj = false;
-  double target_mj = 0.0;                       ///< Discrete `C_K` `J_z = M_J` projection
-  int mj_projection_order = 4;                  ///< `K >= 2`
-  std::string j0_projection;                    ///< `""`, `"T"` (12), `"O"` (24), `"D4_A2"` (8)
+  double target_mj = 0.0;       ///< Discrete `C_K` `J_z = M_J` projection
+  int mj_projection_order = 4;  ///< `K >= 2`
+  std::string j0_projection;    ///< `""`, `"T"` (12), `"O"` (24), `"D4_A2"` (8)
   std::array<double, 3> symmetry_center{0.0, 0.0, 0.0};
 
   // Psiformer backbone options:
@@ -73,14 +73,13 @@ struct SpinorConfig {
   double residual_init_scale = 1.0;
 
   // FermiNet backbone options:
-  std::vector<std::pair<std::size_t, std::size_t>> ferminet_hidden_dims{
-      {256, 32}, {256, 32}, {256, 32}, {256, 32}};
+  std::vector<std::pair<std::size_t, std::size_t>> ferminet_hidden_dims{{256, 32}, {256, 32}, {256, 32}, {256, 32}};
 };
 
 /// Single group element `g in G` for `C_K` (`M_J`) or `SO(3) x SU(2)` (`T`, `O`, `D4_A2`) projection.
 struct SpinorGroupElement {
   std::array<double, 9> R_T{1, 0, 0, 0, 1, 0, 0, 0, 1};  ///< Spatial `R_g^T` (`x' = R_g^T (x - c) + c`)
-  std::complex<double> u00{1.0, 0.0};                     ///< Scaled `SU(2)` matrix `(u00, u01; u10, u11)`
+  std::complex<double> u00{1.0, 0.0};                    ///< Scaled `SU(2)` matrix `(u00, u01; u10, u11)`
   std::complex<double> u01{0.0, 0.0};
   std::complex<double> u10{0.0, 0.0};
   std::complex<double> u11{1.0, 0.0};
@@ -118,12 +117,8 @@ class SpinorWavefunction final : public SpinorCapableWavefunction {
   // SpinorCapableWavefunction interface:
   bool is_spinor() const noexcept override { return true; }
   bool is_continuous_spin() const noexcept override { return continuous_spin_; }
-  bool has_spin_free_components() const noexcept override {
-    return !eff_spin_in_backbone_ && (cfg_.parity == 0);
-  }
-  std::size_t effective_determinants() const noexcept override {
-    return cfg_.determinants * group_elems_.size();
-  }
+  bool has_spin_free_components() const noexcept override { return !eff_spin_in_backbone_ && (cfg_.parity == 0); }
+  std::size_t effective_determinants() const noexcept override { return cfg_.determinants * group_elems_.size(); }
   const std::vector<double>& current_spins() const noexcept override { return spins_; }
   void set_current_spins(const double* spins, std::size_t n) override;
 
@@ -139,9 +134,7 @@ class SpinorWavefunction final : public SpinorCapableWavefunction {
                          core::Arena& arena,
                          KfacBlockAccumulator* kfac_acc = nullptr) const override;
 
-  PsiVal eval_log_psi_with_spins(core::ConstMatrixView R,
-                                 const double* spins,
-                                 core::Arena& arena) const override;
+  PsiVal eval_log_psi_with_spins(core::ConstMatrixView R, const double* spins, core::Arena& arena) const override;
   JetEvalResult eval_jet_with_spins(core::ConstMatrixView R,
                                     const double* spins,
                                     double* grad_log_abs_out,
@@ -225,9 +218,9 @@ class SpinorWavefunction final : public SpinorCapableWavefunction {
     LinearMeta doubles;
   };
   struct EnvMeta {
-    std::size_t n_orb = 0;        ///< `n_channels * K_base * N_e`
-    std::size_t off_pi = 0;       ///< `[N_atom, n_orb]`
-    std::size_t off_sigma = 0;    ///< `[N_atom, n_orb]`
+    std::size_t n_orb = 0;      ///< `n_channels * K_base * N_e`
+    std::size_t off_pi = 0;     ///< `[N_atom, n_orb]`
+    std::size_t off_sigma = 0;  ///< `[N_atom, n_orb]`
     std::size_t blk_pi = 0;
     std::size_t blk_sigma = 0;
   };
@@ -349,7 +342,7 @@ struct SpinorMcmcConfig {
   double move_width = 0.02;
   bool scale_by_nuclear_distance = true;
   bool spin_sampling = true;
-  int spin_flips = 0;                   ///< `<= 0` -> 1 spin move per spatial step
+  int spin_flips = 0;  ///< `<= 0` -> 1 spin move per spatial step
   bool marginalize_spins = false;
   int marginal_spin_max_electrons = 8;
 };

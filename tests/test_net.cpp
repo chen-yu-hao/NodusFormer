@@ -51,16 +51,10 @@ double scaled_error(double actual, double expected) {
   return std::min(abs_err, abs_err / scale);
 }
 
-void check_close(double actual,
-                 double expected,
-                 double tol,
-                 const char* label,
-                 const char* file,
-                 int line) {
+void check_close(double actual, double expected, double tol, const char* label, const char* file, int line) {
   const double err = scaled_error(actual, expected);
   if (!(err <= tol)) {
-    std::fprintf(stderr,
-                 "[FAIL] %s:%d (%s): actual=%.15e expected=%.15e abs_err=%.3e scaled_err=%.3e (tol=%.1e)\n",
+    std::fprintf(stderr, "[FAIL] %s:%d (%s): actual=%.15e expected=%.15e abs_err=%.3e scaled_err=%.3e (tol=%.1e)\n",
                  file, line, label, actual, expected, std::abs(actual - expected), err, tol);
     ++g_failures;
   }
@@ -100,7 +94,8 @@ struct GoldenBundle {
     std::string line;
     std::size_t max_end = 0;
     while (std::getline(idx_in, line)) {
-      if (line.empty()) continue;
+      if (line.empty())
+        continue;
       std::istringstream iss(line);
       std::string tname;
       GoldenTensorInfo info;
@@ -141,9 +136,7 @@ struct GoldenBundle {
     return it->second;
   }
 
-  const double* ptr(const std::string& name) const {
-    return data.data() + info(name).offset;
-  }
+  const double* ptr(const std::string& name) const { return data.data() + info(name).offset; }
 };
 
 struct GoldenParitySummary {
@@ -169,17 +162,14 @@ SystemSpec make_system_from_golden(const GoldenBundle& b, int n_alpha, int n_bet
   sys.ndim = 3;
   for (std::size_t i = 0; i < na; ++i) {
     const int z = static_cast<int>(std::llround(c_ptr[i]));
-    sys.atoms.emplace_back("X", z,
-                           std::array<double, 3>{a_ptr[3 * i + 0], a_ptr[3 * i + 1], a_ptr[3 * i + 2]},
+    sys.atoms.emplace_back("X", z, std::array<double, 3>{a_ptr[3 * i + 0], a_ptr[3 * i + 1], a_ptr[3 * i + 2]},
                            c_ptr[i], 0);
   }
   return sys;
 }
 
 template <typename WavefnT>
-GoldenParitySummary verify_golden_wavefunction_case(const GoldenBundle& b,
-                                                    WavefnT& wf,
-                                                    double tol = 1e-10) {
+GoldenParitySummary verify_golden_wavefunction_case(const GoldenBundle& b, WavefnT& wf, double tol = 1e-10) {
   GoldenParitySummary rep;
   rep.name = b.case_name;
 
@@ -268,8 +258,8 @@ GoldenParitySummary verify_golden_wavefunction_case(const GoldenBundle& b,
   }
 
   std::printf("  [PASS] Golden %-26s | orb=%.2e  psi=%.2e  grad_r=%.2e  lap_r=%.2e  grad_th=%.2e\n",
-              b.case_name.c_str(), rep.max_orb_err, rep.max_psi_err,
-              rep.max_grad_r_err, rep.max_lap_r_err, rep.max_grad_theta_err);
+              b.case_name.c_str(), rep.max_orb_err, rep.max_psi_err, rep.max_grad_r_err, rep.max_lap_r_err,
+              rep.max_grad_theta_err);
   return rep;
 }
 
@@ -297,18 +287,15 @@ void verify_wavefunction_fd(Wavefunction& wf,
     std::vector<JetEvalResult> jets(ns);
     core::Tensor<double> gre({ns, D}, true);
     core::Tensor<double> gim({ns, D}, true);
-    wf.eval_states_jet(R_base.matrix_view(), jets.data(),
-                       gre.matrix_view(),
-                       cplx ? gim.matrix_view() : core::MatrixView<double>{},
-                       arena, metric_LT);
+    wf.eval_states_jet(R_base.matrix_view(), jets.data(), gre.matrix_view(),
+                       cplx ? gim.matrix_view() : core::MatrixView<double>{}, arena, metric_LT);
 
     std::vector<PsiVal> base_states(ns);
     wf.eval_states_log_psi(R_base.matrix_view(), base_states.data(), arena);
     for (std::size_t s = 0; s < ns; ++s) {
       CHECK_CLOSE(jets[s].psi.log_abs, base_states[s].log_abs, tol, sublabel);
       if (cplx) {
-        CHECK_CLOSE(unwrap_phase_diff(jets[s].psi.sign_or_phase - base_states[s].sign_or_phase),
-                    0.0, tol, sublabel);
+        CHECK_CLOSE(unwrap_phase_diff(jets[s].psi.sign_or_phase - base_states[s].sign_or_phase), 0.0, tol, sublabel);
       } else {
         CHECK_CLOSE(jets[s].psi.sign_or_phase, base_states[s].sign_or_phase, tol, sublabel);
       }
@@ -350,16 +337,13 @@ void verify_wavefunction_fd(Wavefunction& wf,
             R_pert(e, 2) += Le[2 * 3 + a] * step;
           }
           core::ArenaScope step_scope(arena);
-          wf.eval_states_jet(R_pert.matrix_view(), pert_jets.data(),
-                             pert_gre.matrix_view(),
-                             cplx ? pert_gim.matrix_view() : core::MatrixView<double>{},
-                             arena, metric_LT);
+          wf.eval_states_jet(R_pert.matrix_view(), pert_jets.data(), pert_gre.matrix_view(),
+                             cplx ? pert_gim.matrix_view() : core::MatrixView<double>{}, arena, metric_LT);
           for (std::size_t s = 0; s < ns; ++s) {
             f_re[k * ns + s] = pert_jets[s].psi.log_abs;
             gd_re[k * ns + s] = pert_gre(s, d);
             if (cplx) {
-              f_im[k * ns + s] =
-                  unwrap_phase_diff(pert_jets[s].psi.sign_or_phase - base_states[s].sign_or_phase);
+              f_im[k * ns + s] = unwrap_phase_diff(pert_jets[s].psi.sign_or_phase - base_states[s].sign_or_phase);
               gd_im[k * ns + s] = pert_gim(s, d);
             }
           }
@@ -426,10 +410,8 @@ void verify_wavefunction_fd(Wavefunction& wf,
     std::vector<PsiVal> states_vjp(ns);
     core::Tensor<double> dre({ns, P}, true);
     core::Tensor<double> dim({ns, P}, true);
-    wf.eval_states_param_grad(R_base.matrix_view(), states_vjp.data(),
-                              dre.matrix_view(),
-                              cplx ? dim.matrix_view() : core::MatrixView<double>{},
-                              arena, nullptr);
+    wf.eval_states_param_grad(R_base.matrix_view(), states_vjp.data(), dre.matrix_view(),
+                              cplx ? dim.matrix_view() : core::MatrixView<double>{}, arena, nullptr);
 
     std::vector<double> theta_orig(P, 0.0);
     wf.get_params(theta_orig.data());
@@ -440,7 +422,8 @@ void verify_wavefunction_fd(Wavefunction& wf,
     std::vector<std::size_t> param_indices;
     if (P <= 128) {
       param_indices.resize(P);
-      for (std::size_t p = 0; p < P; ++p) param_indices[p] = p;
+      for (std::size_t p = 0; p < P; ++p)
+        param_indices[p] = p;
     } else {
       for (const auto& blk : wf.param_blocks()) {
         if (blk.has_bias && blk.in_dim > 0 && blk.out_dim > 0) {
@@ -454,10 +437,10 @@ void verify_wavefunction_fd(Wavefunction& wf,
         }
       }
       const std::size_t stride = std::max<std::size_t>(1, P / 64);
-      for (std::size_t p = 0; p < P; p += stride) param_indices.push_back(p);
+      for (std::size_t p = 0; p < P; p += stride)
+        param_indices.push_back(p);
       std::sort(param_indices.begin(), param_indices.end());
-      param_indices.erase(std::unique(param_indices.begin(), param_indices.end()),
-                          param_indices.end());
+      param_indices.erase(std::unique(param_indices.begin(), param_indices.end()), param_indices.end());
     }
 
     constexpr double hp = 8.0e-4;
@@ -477,8 +460,7 @@ void verify_wavefunction_fd(Wavefunction& wf,
         for (std::size_t s = 0; s < ns; ++s) {
           vals_re[k * ns + s] = pert_s[s].log_abs;
           if (cplx) {
-            vals_im[k * ns + s] =
-                unwrap_phase_diff(pert_s[s].sign_or_phase - states_vjp[s].sign_or_phase);
+            vals_im[k * ns + s] = unwrap_phase_diff(pert_s[s].sign_or_phase - states_vjp[s].sign_or_phase);
           }
         }
       }
@@ -488,7 +470,8 @@ void verify_wavefunction_fd(Wavefunction& wf,
         double fd_im = 0.0;
         for (int k = 0; k < 6; ++k) {
           fd_re += kCp[k] * vals_re[k * ns + s];
-          if (cplx) fd_im += kCp[k] * vals_im[k * ns + s];
+          if (cplx)
+            fd_im += kCp[k] * vals_im[k * ns + s];
         }
         fd_re /= hp;
         CHECK_CLOSE(dre(s, p), fd_re, tol, p_lbl.c_str());
@@ -701,20 +684,20 @@ void run_golden_parity_tests(const std::string& golden_dir) {
     CHECK_TRUE(fn_wf.supports_single_electron());
     CHECK_TRUE(ps_wf.supports_single_electron());
 
-    const double* base_pos = se.ptr("base_positions");         // [2, 15]
-    const double* cand_pos = se.ptr("candidate_positions");    // [2, 5, 4, 3]
-    const double* fn_sr = se.ptr("ferminet/sign_ratio");       // [2, 5, 4]
-    const double* fn_dl = se.ptr("ferminet/delta_log_psi");    // [2, 5, 4]
-    const double* ps_sr = se.ptr("psiformer/sign_ratio");      // [2, 5, 4]
-    const double* ps_dl = se.ptr("psiformer/delta_log_psi");   // [2, 5, 4]
+    const double* base_pos = se.ptr("base_positions");        // [2, 15]
+    const double* cand_pos = se.ptr("candidate_positions");   // [2, 5, 4, 3]
+    const double* fn_sr = se.ptr("ferminet/sign_ratio");      // [2, 5, 4]
+    const double* fn_dl = se.ptr("ferminet/delta_log_psi");   // [2, 5, 4]
+    const double* ps_sr = se.ptr("psiformer/sign_ratio");     // [2, 5, 4]
+    const double* ps_dl = se.ptr("psiformer/delta_log_psi");  // [2, 5, 4]
 
     core::Arena arena(8ULL * 1024ULL * 1024ULL);
     double max_fn_err = 0.0;
     double max_ps_err = 0.0;
     double max_accept_err = 0.0;
 
-    auto test_wf_se = [&](const Wavefunction& wf, const double* ref_sr, const double* ref_dl,
-                          double& max_err_out, const char* tag) {
+    auto test_wf_se = [&](const Wavefunction& wf, const double* ref_sr, const double* ref_dl, double& max_err_out,
+                          const char* tag) {
       for (std::size_t w = 0; w < 2; ++w) {
         core::ConstMatrixView R_w(base_pos + w * 15, 5, 3, 3);
         auto st = wf.init_single_electron(R_w, arena);
@@ -744,8 +727,7 @@ void run_golden_parity_tests(const std::string& golden_dir) {
           const PsiVal exact_psi = wf.eval_log_psi(st->positions.matrix_view(), arena);
           CHECK_CLOSE(st->current_psi.sign_or_phase, exact_psi.sign_or_phase, 1e-12, tag);
           CHECK_CLOSE(st->current_psi.log_abs, exact_psi.log_abs, 1e-10, tag);
-          max_accept_err = std::max(max_accept_err,
-                                    scaled_error(st->current_psi.log_abs, exact_psi.log_abs));
+          max_accept_err = std::max(max_accept_err, scaled_error(st->current_psi.log_abs, exact_psi.log_abs));
 
           // Verify ratio after accept also matches fresh full evaluation!
           const std::size_t next_e = (e + 1) % 5;
@@ -753,12 +735,10 @@ void run_golden_parity_tests(const std::string& golden_dir) {
           const PsiVal inc_ratio = wf.ratio_single_electron(*st, next_e, probe_pos, arena);
           core::Tensor<double> R_trial = st->positions;
           std::memcpy(R_trial.matrix_view().row_ptr(next_e), probe_pos, 3 * sizeof(double));
-          const PsiVal full_ratio = PsiVal::ratio(wf.eval_log_psi(R_trial.matrix_view(), arena),
-                                                  exact_psi);
+          const PsiVal full_ratio = PsiVal::ratio(wf.eval_log_psi(R_trial.matrix_view(), arena), exact_psi);
           CHECK_CLOSE(inc_ratio.sign_or_phase, full_ratio.sign_or_phase, 1e-12, tag);
           CHECK_CLOSE(inc_ratio.log_abs, full_ratio.log_abs, 1e-10, tag);
-          max_accept_err = std::max(max_accept_err,
-                                    scaled_error(inc_ratio.log_abs, full_ratio.log_abs));
+          max_accept_err = std::max(max_accept_err, scaled_error(inc_ratio.log_abs, full_ratio.log_abs));
         }
       }
     };
@@ -778,8 +758,7 @@ void run_golden_parity_tests(const std::string& golden_dir) {
 
     core::Tensor<double> A_inv_upd({5, 5}, false);
     std::memcpy(A_inv_upd.data(), se.ptr("sm_test/A_inv"), 25 * sizeof(double));
-    const double ratio2 =
-        core::linalg::sherman_morrison_row_update(A_inv_upd.matrix_view(), moved_row, new_row);
+    const double ratio2 = core::linalg::sherman_morrison_row_update(A_inv_upd.matrix_view(), moved_row, new_row);
     CHECK_CLOSE(ratio2, ref_det_ratio, 1e-12, "sm_test/update_ratio");
     double max_sm_inv_err = 0.0;
     for (std::size_t idx = 0; idx < 25; ++idx) {
@@ -787,8 +766,8 @@ void run_golden_parity_tests(const std::string& golden_dir) {
       CHECK_CLOSE(A_inv_upd.data()[idx], ref_new_inv[idx], 1e-10, "sm_test/A_new_inv");
     }
 
-    std::printf("  [PASS] Golden %-26s | fn=%.2e  ps=%.2e  accept=%.2e  sm_inv=%.2e\n",
-                "single_electron_ratios", max_fn_err, max_ps_err, max_accept_err, max_sm_inv_err);
+    std::printf("  [PASS] Golden %-26s | fn=%.2e  ps=%.2e  accept=%.2e  sm_inv=%.2e\n", "single_electron_ratios",
+                max_fn_err, max_ps_err, max_accept_err, max_sm_inv_err);
   }
 }
 
@@ -821,18 +800,15 @@ void run_envelope_pbc_sto_tests() {
   lih.nspins = {2, 2};
   lih.atoms = {
       Atom("Li", 3, {0.0, 0.0, 0.0}),
-      Atom("H",  1, {0.2, -0.15, 3.015}),
+      Atom("H", 1, {0.2, -0.15, 3.015}),
   };
   const auto R_lih = random_positions(4, 101ULL);
 
   const std::vector<std::pair<EnvelopeKind, const char*>> env_cases = {
-      {EnvelopeKind::kIsotropic,  "env_isotropic"},
-      {EnvelopeKind::kDiagonal,   "env_diagonal"},
-      {EnvelopeKind::kFull,       "env_full"},
-      {EnvelopeKind::kBottleneck, "env_bottleneck"},
-      {EnvelopeKind::kNull,       "env_null"},
-      {EnvelopeKind::kSto,        "env_sto"},
-      {EnvelopeKind::kStoPoly,    "env_sto_poly"},
+      {EnvelopeKind::kIsotropic, "env_isotropic"}, {EnvelopeKind::kDiagonal, "env_diagonal"},
+      {EnvelopeKind::kFull, "env_full"},           {EnvelopeKind::kBottleneck, "env_bottleneck"},
+      {EnvelopeKind::kNull, "env_null"},           {EnvelopeKind::kSto, "env_sto"},
+      {EnvelopeKind::kStoPoly, "env_sto_poly"},
   };
 
   for (const auto& [kind, name] : env_cases) {
@@ -865,32 +841,27 @@ void run_envelope_pbc_sto_tests() {
     verify_wavefunction_fd(wf, R_lih.matrix_view(), name, true, 1e-10);
 
     // Also verify SingleElectronState on Bottleneck (`PRE_DETERMINANT`) and PRE_ORBITAL (`StoPoly`):
-    if (kind == EnvelopeKind::kBottleneck || kind == EnvelopeKind::kDiagonal ||
-        kind == EnvelopeKind::kStoPoly) {
+    if (kind == EnvelopeKind::kBottleneck || kind == EnvelopeKind::kDiagonal || kind == EnvelopeKind::kStoPoly) {
       core::Arena arena(4ULL * 1024ULL * 1024ULL);
       auto st = wf.init_single_electron(R_lih.matrix_view(), arena);
       const double new_pos[3] = {-0.35, 0.62, 1.15};
       const PsiVal r_inc = wf.ratio_single_electron(*st, 2, new_pos, arena);
       core::Tensor<double> R_trial = R_lih;
       std::memcpy(R_trial.matrix_view().row_ptr(2), new_pos, 3 * sizeof(double));
-      const PsiVal r_full = PsiVal::ratio(wf.eval_log_psi(R_trial.matrix_view(), arena),
-                                          st->current_psi);
+      const PsiVal r_full = PsiVal::ratio(wf.eval_log_psi(R_trial.matrix_view(), arena), st->current_psi);
       CHECK_CLOSE(r_inc.sign_or_phase, r_full.sign_or_phase, 1e-12, name);
       CHECK_CLOSE(r_inc.log_abs, r_full.log_abs, 1e-11, name);
     }
   }
 
   // 3. Triclinic PBC cell + `make_pbc_kpoints` + `PbcMultiwave` envelope + PBC `SimpleEE` Jastrow:
-  const double A_triclinic[9] = {
-      4.2, 0.3, 0.1,
-      0.2, 4.5, -0.2,
-      -0.1, 0.25, 4.8};
+  const double A_triclinic[9] = {4.2, 0.3, 0.1, 0.2, 4.5, -0.2, -0.1, 0.25, 4.8};
   SystemSpec pbc_sys;
   pbc_sys.nspins = {2, 1};
   pbc_sys.pbc = LatticeSpec::from_lattice(A_triclinic);
   pbc_sys.atoms = {
       Atom("He", 2, {0.1, 0.2, 0.3}),
-      Atom("H",  1, {1.8, 2.0, 2.1}),
+      Atom("H", 1, {1.8, 2.0, 2.1}),
   };
 
   const auto kpts = make_pbc_kpoints(pbc_sys.pbc.lattice.data(), pbc_sys.nspins, 3);
@@ -924,9 +895,8 @@ void run_envelope_pbc_sto_tests() {
     core::Tensor<double> R_shifted = R_pbc;
     const int n_lat[3] = {1, -2, 1};
     for (int a = 0; a < 3; ++a) {
-      R_shifted(1, a) += A_triclinic[3 * a + 0] * n_lat[0] +
-                         A_triclinic[3 * a + 1] * n_lat[1] +
-                         A_triclinic[3 * a + 2] * n_lat[2];
+      R_shifted(1, a) +=
+          A_triclinic[3 * a + 0] * n_lat[0] + A_triclinic[3 * a + 1] * n_lat[1] + A_triclinic[3 * a + 2] * n_lat[2];
     }
     const PsiVal shift_p = wf.eval_log_psi(R_shifted.matrix_view(), arena);
     CHECK_CLOSE(shift_p.sign_or_phase, base_p.sign_or_phase, 1e-12, "pbc_periodic_sign");
@@ -948,7 +918,7 @@ void run_advanced_architecture_tests() {
   beh.nspins = {2, 1};
   beh.atoms = {
       Atom("Li", 3, {-0.1, 0.1, 0.0}),
-      Atom("H",  1, {0.2, -0.3, 2.2}),
+      Atom("H", 1, {0.2, -0.3, 2.2}),
   };
   const auto R3 = random_positions(3, 401ULL);
 
@@ -1062,7 +1032,8 @@ void run_advanced_architecture_tests() {
     PsiVal s_orig[2];
     wf_ps_ms.eval_states_log_psi(R3.matrix_view(), s_orig, arena);
     core::Tensor<double> R_swap = R3;
-    for (int a = 0; a < 3; ++a) std::swap(R_swap(0, a), R_swap(1, a));
+    for (int a = 0; a < 3; ++a)
+      std::swap(R_swap(0, a), R_swap(1, a));
     PsiVal s_swap[2];
     wf_ps_ms.eval_states_log_psi(R_swap.matrix_view(), s_swap, arena);
     for (int s = 0; s < 2; ++s) {
@@ -1113,8 +1084,7 @@ void run_advanced_architecture_tests() {
       const auto& meta = ps_wf.param_blocks()[b];
       if (meta.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
         CHECK_TRUE(ps_kfac.dense_calls[b] == 1);
-      } else if (meta.kfac_type == ParamBlockType::ScaleShiftDiagonal ||
-                 meta.kfac_type == ParamBlockType::Diagonal) {
+      } else if (meta.kfac_type == ParamBlockType::ScaleShiftDiagonal || meta.kfac_type == ParamBlockType::Diagonal) {
         CHECK_TRUE(ps_kfac.diag_calls[b] == 1);
       }
     }
@@ -1170,8 +1140,7 @@ void run_advanced_architecture_tests() {
 
       wf.eval_orbitals_vjp(
           R3.matrix_view(), vjp_orbs,
-          [&](const std::vector<core::Tensor<double>>& orbs,
-              std::vector<core::Tensor<double>>& cot) {
+          [&](const std::vector<core::Tensor<double>>& orbs, std::vector<core::Tensor<double>>& cot) {
             CHECK_TRUE(orbs.size() == cot.size());
             for (std::size_t b = 0; b < orbs.size(); ++b) {
               CHECK_TRUE(orbs[b].size() == cot[b].size());
@@ -1201,7 +1170,8 @@ void run_advanced_architecture_tests() {
         }
       }
       const std::size_t stride = std::max<std::size_t>(1, P / 64);
-      for (std::size_t p = 0; p < P; p += stride) pidxs.push_back(p);
+      for (std::size_t p = 0; p < P; p += stride)
+        pidxs.push_back(p);
       std::sort(pidxs.begin(), pidxs.end());
       pidxs.erase(std::unique(pidxs.begin(), pidxs.end()), pidxs.end());
 
@@ -1259,7 +1229,8 @@ void run_advanced_architecture_tests() {
       core::PCG64 rng(452ULL);
       for (const auto& blk : wf.param_blocks()) {
         if (blk.name == "envelope/pi") {
-          for (std::size_t i = 0; i < blk.size; ++i) th[blk.offset + i] = 0.3 * rng.normal();
+          for (std::size_t i = 0; i < blk.size; ++i)
+            th[blk.offset + i] = 0.3 * rng.normal();
         }
       }
       wf.set_params(th.data());
@@ -1325,20 +1296,22 @@ void run_symmetry_and_excited_state_tests() {
   }
 
   // 2. Check all 12 D6h irreps & zero-variance class-sum penalty on pure projected wavefunctions:
-  auto base_fn = std::make_shared<FermiNetWavefunction>(hex_sys, [&]() {
-    FermiNetConfig o;
-    o.hidden_dims = {{10, 4}, {10, 4}};
-    o.determinants = 2;
-    return o;
-  }(), 501ULL);
+  auto base_fn = std::make_shared<FermiNetWavefunction>(
+      hex_sys,
+      [&]() {
+        FermiNetConfig o;
+        o.hidden_dims = {{10, 4}, {10, 4}};
+        o.determinants = 2;
+        return o;
+      }(),
+      501ULL);
 
   core::Arena arena(16ULL * 1024ULL * 1024ULL);
   const auto R4 = random_positions(4, 502ULL);
 
   // Project onto 1A2u: must have zero local penalty and exact eigenvalues under `benzene_d6h_ops("1A2u")`:
   {
-    auto proj_a2u = std::make_shared<SymmetryProjectedWavefunction>(
-        base_fn, d6h_projection_terms("1A2u", 'y'));
+    auto proj_a2u = std::make_shared<SymmetryProjectedWavefunction>(base_fn, d6h_projection_terms("1A2u", 'y'));
     const auto ops_a2u = benzene_d6h_ops("1A2u", 'y', 0, true, false, 1.0);
     SymmetryPenaltyEvaluator pen_a2u(ops_a2u);
     const auto pval = pen_a2u.eval_single_state(*proj_a2u, R4.matrix_view(), arena);
@@ -1356,7 +1329,8 @@ void run_symmetry_and_excited_state_tests() {
     for (int w = 0; w < 2; ++w) {
       const auto Rw = random_positions(4, 510ULL + static_cast<std::uint64_t>(w));
       obs.eval_walker(*proj_a2u, Rw.matrix_view(), tmp_kk2.matrix_view(), arena);
-      for (std::size_t i = 0; i < tmp_kk2.size(); ++i) mean_kk2.data()[i] += 0.5 * tmp_kk2.data()[i];
+      for (std::size_t i = 0; i < tmp_kk2.size(); ++i)
+        mean_kk2.data()[i] += 0.5 * tmp_kk2.data()[i];
     }
     const auto summary = obs.summarize(mean_kk2.matrix_view(), 1e-10, 1e-10);
     CHECK_TRUE(summary.passed);
@@ -1378,15 +1352,14 @@ void run_symmetry_and_excited_state_tests() {
     o_real.hidden_dims = {{10, 4}, {10, 4}};
     o_real.determinants = 2;
     auto inner_real = std::make_shared<FermiNetWavefunction>(tri_sys, o_real, 521ULL);
-    SymmetryProjectedWavefunction proj_c3e(
-        inner_real, c3_projection_terms('E', 2), {0.0, 0.0, 0.1});
+    SymmetryProjectedWavefunction proj_c3e(inner_real, c3_projection_terms('E', 2), {0.0, 0.0, 0.1});
     verify_wavefunction_fd(proj_c3e, R_tri.matrix_view(), "symm_proj_c3_E_real", true, 1e-10);
 
     FermiNetConfig o_cplx = o_real;
     o_cplx.complex_output = true;
     auto inner_cplx = std::make_shared<FermiNetWavefunction>(tri_sys, o_cplx, 522ULL);
-    SymmetryProjectedWavefunction proj_inv_c(
-        inner_cplx, involution_projection_terms(mirror_matrix(0), -1.0), {0.0, 0.0, 0.1});
+    SymmetryProjectedWavefunction proj_inv_c(inner_cplx, involution_projection_terms(mirror_matrix(0), -1.0),
+                                             {0.0, 0.0, 0.1});
     verify_wavefunction_fd(proj_inv_c, R_tri.matrix_view(), "symm_proj_inv_complex", true, 1e-10);
 
     // Haar SO(3) matrix orthogonality & det == +1:
@@ -1394,15 +1367,12 @@ void run_symmetry_and_excited_state_tests() {
     const Mat3 Q = random_so3_matrix(rng);
     for (int i = 0; i < 3; ++i) {
       for (int j = 0; j < 3; ++j) {
-        const double dot = Q[3 * i + 0] * Q[3 * j + 0] +
-                           Q[3 * i + 1] * Q[3 * j + 1] +
-                           Q[3 * i + 2] * Q[3 * j + 2];
+        const double dot = Q[3 * i + 0] * Q[3 * j + 0] + Q[3 * i + 1] * Q[3 * j + 1] + Q[3 * i + 2] * Q[3 * j + 2];
         CHECK_CLOSE(dot, (i == j) ? 1.0 : 0.0, 1e-13, "so3_orthogonality");
       }
     }
-    const double det_Q = Q[0] * (Q[4] * Q[8] - Q[5] * Q[7]) -
-                         Q[1] * (Q[3] * Q[8] - Q[5] * Q[6]) +
-                         Q[2] * (Q[3] * Q[7] - Q[4] * Q[6]);
+    const double det_Q =
+        Q[0] * (Q[4] * Q[8] - Q[5] * Q[7]) - Q[1] * (Q[3] * Q[8] - Q[5] * Q[6]) + Q[2] * (Q[3] * Q[7] - Q[4] * Q[6]);
     CHECK_CLOSE(det_Q, 1.0, 1e-13, "so3_proper_det");
   }
 
@@ -1470,21 +1440,15 @@ struct JaxBenchRef {
 
 void run_speed_benchmarks(bool full_molecules = false) {
   const int nthreads = std::min(56, core::max_threads());
-  std::printf("\n=== [5/5] C++ (OpenMP=%d, MKL AVX-512) vs JAX Float64 (XLA 56T) Speed Benchmark ===\n",
-              nthreads);
-  std::printf("  %-26s | %-10s | %-11s | %-11s | %-10s | %-11s\n",
-              "Case (full default dims)", "Params", "Stage", "C++ (ms)", "JAX (ms)", "Speedup");
+  std::printf("\n=== [5/5] C++ (OpenMP=%d, MKL AVX-512) vs JAX Float64 (XLA 56T) Speed Benchmark ===\n", nthreads);
+  std::printf("  %-26s | %-10s | %-11s | %-11s | %-10s | %-11s\n", "Case (full default dims)", "Params", "Stage",
+              "C++ (ms)", "JAX (ms)", "Speedup");
   std::printf("  ---------------------------+------------+-------------+-------------+------------+------------\n");
 
   core::ThreadArenaPool pool(16ULL * 1024ULL * 1024ULL, nthreads);
 
-  auto bench_case = [&](const char* case_name,
-                        Wavefunction& wf,
-                        std::size_t batch_size,
-                        std::size_t expected_params,
-                        double jax_fwd_ms,
-                        double jax_folx_ms,
-                        double jax_se_sweep_ms) {
+  auto bench_case = [&](const char* case_name, Wavefunction& wf, std::size_t batch_size, std::size_t expected_params,
+                        double jax_fwd_ms, double jax_folx_ms, double jax_se_sweep_ms) {
     CHECK_TRUE(wf.num_params() == expected_params);
     const std::size_t ne = wf.system().num_electrons();
     const std::size_t D = 3 * ne;
@@ -1499,7 +1463,8 @@ void run_speed_benchmarks(bool full_molecules = false) {
     std::vector<double> out_lap(batch_size, 0.0);
 
     auto measure_median_ms = [&](int warmup, int repeats, auto&& body) {
-      for (int i = 0; i < warmup; ++i) body();
+      for (int i = 0; i < warmup; ++i)
+        body();
       std::vector<double> times;
       times.reserve(static_cast<std::size_t>(repeats));
       for (int r = 0; r < repeats; ++r) {
@@ -1522,8 +1487,8 @@ void run_speed_benchmarks(bool full_molecules = false) {
           },
           pool, nthreads);
     });
-    std::printf("  %-26s | %10zu | %-11s | %9.3f ms | %8.3f ms | %8.2fx\n",
-                case_name, wf.num_params(), "log_psi", cpp_fwd, jax_fwd_ms, jax_fwd_ms / cpp_fwd);
+    std::printf("  %-26s | %10zu | %-11s | %9.3f ms | %8.3f ms | %8.2fx\n", case_name, wf.num_params(), "log_psi",
+                cpp_fwd, jax_fwd_ms, jax_fwd_ms / cpp_fwd);
 
     // 2. Forward-Laplacian `eval_jet` (vs JAX `local_energy_folx`):
     const double cpp_jet = measure_median_ms(1, 5, [&]() {
@@ -1536,8 +1501,8 @@ void run_speed_benchmarks(bool full_molecules = false) {
           },
           pool, nthreads);
     });
-    std::printf("  %-26s | %10zu | %-11s | %9.3f ms | %8.3f ms | %8.2fx\n",
-                case_name, wf.num_params(), "eval_jet", cpp_jet, jax_folx_ms, jax_folx_ms / cpp_jet);
+    std::printf("  %-26s | %10zu | %-11s | %9.3f ms | %8.3f ms | %8.2fx\n", case_name, wf.num_params(), "eval_jet",
+                cpp_jet, jax_folx_ms, jax_folx_ms / cpp_jet);
 
     // 3. Single-electron 1-sweep (`init_single_electron` + `ne` moves, ~50% accept):
     if (jax_se_sweep_ms > 0.0 && wf.supports_single_electron()) {
@@ -1548,10 +1513,9 @@ void run_speed_benchmarks(bool full_molecules = false) {
               core::ConstMatrixView Rw(walkers.matrix_view().row_ptr(w), ne, 3, 3);
               auto st = wf.init_single_electron(Rw, arena);
               for (std::size_t e = 0; e < ne; ++e) {
-                double cand[3] = {
-                    st->positions(e, 0) + 0.15 * wrng.normal(),
-                    st->positions(e, 1) + 0.15 * wrng.normal(),
-                    st->positions(e, 2) + 0.15 * wrng.normal()};
+                double cand[3] = {st->positions(e, 0) + 0.15 * wrng.normal(),
+                                  st->positions(e, 1) + 0.15 * wrng.normal(),
+                                  st->positions(e, 2) + 0.15 * wrng.normal()};
                 const PsiVal r = wf.ratio_single_electron(*st, e, cand, arena);
                 if (2.0 * r.log_abs > std::log(wrng.uniform_open_closed())) {
                   wf.accept_single_electron(*st, e, cand, arena);
@@ -1560,9 +1524,8 @@ void run_speed_benchmarks(bool full_molecules = false) {
             },
             pool, nthreads);
       });
-      std::printf("  %-26s | %10zu | %-11s | %9.3f ms | %8.3f ms | %8.2fx\n",
-                  case_name, wf.num_params(), "1e_1sweep", cpp_se, jax_se_sweep_ms,
-                  jax_se_sweep_ms / cpp_se);
+      std::printf("  %-26s | %10zu | %-11s | %9.3f ms | %8.3f ms | %8.2fx\n", case_name, wf.num_params(), "1e_1sweep",
+                  cpp_se, jax_se_sweep_ms, jax_se_sweep_ms / cpp_se);
     }
   };
 
@@ -1617,7 +1580,8 @@ void run_speed_benchmarks(bool full_molecules = false) {
     bench_case("C (6e) Psiformer B=256", ps_c, 256, ps_c.num_params(), 34.0200, 751.7000, 0.0);
   }
 
-  if (!full_molecules) return;
+  if (!full_molecules)
+    return;
 
   // 4. CH4 (10e, nspins=[5,5]), batch=256:
   {
@@ -1625,10 +1589,10 @@ void run_speed_benchmarks(bool full_molecules = false) {
     ch4.nspins = {5, 5};
     ch4.atoms = {
         Atom("C", 6, {0.0, 0.0, 0.0}),
-        Atom("H", 1, { 1.1888,  1.1888,  1.1888}),
-        Atom("H", 1, { 1.1888, -1.1888, -1.1888}),
-        Atom("H", 1, {-1.1888,  1.1888, -1.1888}),
-        Atom("H", 1, {-1.1888, -1.1888,  1.1888}),
+        Atom("H", 1, {1.1888, 1.1888, 1.1888}),
+        Atom("H", 1, {1.1888, -1.1888, -1.1888}),
+        Atom("H", 1, {-1.1888, 1.1888, -1.1888}),
+        Atom("H", 1, {-1.1888, -1.1888, 1.1888}),
     };
 
     FermiNetWavefunction fn_ch4(ch4, fn_prod, 807ULL);
@@ -1644,7 +1608,7 @@ void run_speed_benchmarks(bool full_molecules = false) {
     n2.nspins = {7, 7};
     n2.atoms = {
         Atom("N", 7, {0.0, 0.0, -1.037}),
-        Atom("N", 7, {0.0, 0.0,  1.037}),
+        Atom("N", 7, {0.0, 0.0, 1.037}),
     };
 
     FermiNetWavefunction fn_n2(n2, fn_prod, 809ULL);
@@ -1702,8 +1666,7 @@ void run_spinor_bounds_tests() {
     bad_cfg.marginal_spin_max_electrons = kMaxMarginalSpinElectrons + 1;
     bool threw = false;
     try {
-      (void)run_spinor_mcmc_batch(wf, walkers.matrix_view(), spins.matrix_view(),
-                                  bad_cfg, 789ULL, 0ULL, pool, 1);
+      (void)run_spinor_mcmc_batch(wf, walkers.matrix_view(), spins.matrix_view(), bad_cfg, 789ULL, 0ULL, pool, 1);
     } catch (const std::invalid_argument&) {
       threw = true;
     }
@@ -1716,10 +1679,9 @@ void run_spinor_bounds_tests() {
     ok_cfg.steps = 2;
     ok_cfg.marginalize_spins = true;
     ok_cfg.marginal_spin_max_electrons = 8;
-    const auto stats = run_spinor_mcmc_batch(wf, walkers.matrix_view(), spins.matrix_view(),
-                                             ok_cfg, 790ULL, 1ULL, pool, 1);
-    CHECK_TRUE(stats.pmove >= 0.0 && stats.pmove <= 1.0 &&
-               stats.spin_pmove >= 0.0 && stats.spin_pmove <= 1.0);
+    const auto stats =
+        run_spinor_mcmc_batch(wf, walkers.matrix_view(), spins.matrix_view(), ok_cfg, 790ULL, 1ULL, pool, 1);
+    CHECK_TRUE(stats.pmove >= 0.0 && stats.pmove <= 1.0 && stats.spin_pmove >= 0.0 && stats.spin_pmove <= 1.0);
   }
   std::printf("  [PASS] Spinor P0.5a bounds & ne=34 stack safety\n");
 }

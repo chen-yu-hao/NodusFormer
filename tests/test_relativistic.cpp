@@ -41,18 +41,12 @@ void check_true(bool cond, const char* expr, const char* file, int line, const s
   }
 }
 
-void check_close(double actual,
-                 double expected,
-                 double tol,
-                 const char* label,
-                 const char* file,
-                 int line) {
+void check_close(double actual, double expected, double tol, const char* label, const char* file, int line) {
   const double abs_err = std::abs(actual - expected);
   const double scale = std::max(1.0, std::max(std::abs(actual), std::abs(expected)));
   const double err = std::min(abs_err, abs_err / scale);
   if (!(err <= tol) || std::isnan(actual) || std::isnan(expected)) {
-    std::fprintf(stderr,
-                 "[FAIL] %s:%d (%s): actual=%.16e expected=%.16e abs_err=%.3e scaled_err=%.3e (tol=%.1e)\n",
+    std::fprintf(stderr, "[FAIL] %s:%d (%s): actual=%.16e expected=%.16e abs_err=%.3e scaled_err=%.3e (tol=%.1e)\n",
                  file, line, label, actual, expected, abs_err, err, tol);
     ++g_failures;
   }
@@ -74,7 +68,8 @@ class AnalyticHydrogenic2p final : public Wavefunction {
   PsiVal eval_log_psi(ConstMatrixView R, Arena&) const override {
     const double x = R(0, 0), y = R(0, 1), z = R(0, 2);
     const double r = std::sqrt(x * x + y * y + z * z);
-    if (z == 0.0) return PsiVal{0.0, -std::numeric_limits<double>::infinity(), false};
+    if (z == 0.0)
+      return PsiVal{0.0, -std::numeric_limits<double>::infinity(), false};
     return PsiVal{z > 0.0 ? 1.0 : -1.0, std::log(std::abs(z)) - beta_ * r, false};
   }
 
@@ -119,9 +114,7 @@ class AnalyticHydrogenic2p final : public Wavefunction {
       }
       for (int i = 0; i < 3; ++i) {
         for (int j = 0; j < 3; ++j) {
-          const double mij = L[3 * i + 0] * L[3 * j + 0] +
-                             L[3 * i + 1] * L[3 * j + 1] +
-                             L[3 * i + 2] * L[3 * j + 2];
+          const double mij = L[3 * i + 0] * L[3 * j + 0] + L[3 * i + 1] * L[3 * j + 1] + L[3 * i + 2] * L[3 * j + 2];
           lap += mij * H[3 * i + j];
         }
       }
@@ -211,10 +204,8 @@ void test_analytic_and_zora_potentials() {
     const double pts[9] = {0.18, -0.22, 0.31, -0.45, 0.52, 1.85, 0.70, 0.15, -0.40};
     ConstMatrixView R(pts, 3, 3);
 
-    for (auto pkind : {ham::ZoraPotentialKind::kNuclear,
-                       ham::ZoraPotentialKind::kScreened,
-                       ham::ZoraPotentialKind::kAtomicMapa,
-                       ham::ZoraPotentialKind::kAtomicSapa}) {
+    for (auto pkind : {ham::ZoraPotentialKind::kNuclear, ham::ZoraPotentialKind::kScreened,
+                       ham::ZoraPotentialKind::kAtomicMapa, ham::ZoraPotentialKind::kAtomicSapa}) {
       ham::ZoraOptions zo;
       zo.potential = pkind;
       ham::ZoraEvaluator ze(mol, zo);
@@ -300,11 +291,11 @@ void test_scalar_zora_singularity_and_jastrow() {
 
   // Compute explicit Euclidean ZORA kinetic via `eval_k_and_grad` + Euclidean `eval_jet`?
   // Wait: Euclidean `eval_jet` gives `lap_e = sum_i Delta_i ln|Psi|` and `grad_e = nabla_i ln|Psi|`,
-  // and isotropic ZORA kinetic is `-sum_i K_i * (Delta_i ln|Psi| + |nabla_i ln|Psi||^2) - sum_i nabla_i K_i . nabla_i ln|Psi|`!
-  // Note `eval_jet(nullptr)` sums `Delta_i` over ALL electrons, so to compare per-electron `K_i * Delta_i`
-  // we compute per-electron finite-difference Laplacian!
-  // Compute explicit Euclidean ZORA kinetic via `eval_k_and_grad` + 1st-derivative FD of analytical `eval_jet`
-  // gradient (avoids O(eps_mach / h^2) ~ 1e-4 second-difference cancellation!):
+  // and isotropic ZORA kinetic is `-sum_i K_i * (Delta_i ln|Psi| + |nabla_i ln|Psi||^2) - sum_i nabla_i K_i . nabla_i
+  // ln|Psi|`! Note `eval_jet(nullptr)` sums `Delta_i` over ALL electrons, so to compare per-electron `K_i * Delta_i` we
+  // compute per-electron finite-difference Laplacian! Compute explicit Euclidean ZORA kinetic via `eval_k_and_grad` +
+  // 1st-derivative FD of analytical `eval_jet` gradient (avoids O(eps_mach / h^2) ~ 1e-4 second-difference
+  // cancellation!):
   double explicit_t_zora = 0.0;
   double k_i[3]{}, gk_i[9]{}, ge[9]{};
   le_zora.zora().eval_k_and_grad(R.matrix_view(), k_i, gk_i);
@@ -323,15 +314,11 @@ void test_scalar_zora_singularity_and_jastrow() {
       sing_wf->eval_jet(Rm1.matrix_view(), gm1, nullptr, arena, nullptr);
       sing_wf->eval_jet(Rp1.matrix_view(), gp1, nullptr, arena, nullptr);
       sing_wf->eval_jet(Rp2.matrix_view(), gp2, nullptr, arena, nullptr);
-      lap_i += (-gp2[3 * i + d] + 8.0 * gp1[3 * i + d] - 8.0 * gm1[3 * i + d] + gm2[3 * i + d]) /
-               (12.0 * eps);
+      lap_i += (-gp2[3 * i + d] + 8.0 * gp1[3 * i + d] - 8.0 * gm1[3 * i + d] + gm2[3 * i + d]) / (12.0 * eps);
     }
-    const double g2_i = ge[3 * i + 0] * ge[3 * i + 0] +
-                        ge[3 * i + 1] * ge[3 * i + 1] +
-                        ge[3 * i + 2] * ge[3 * i + 2];
-    const double gk_dot_g = gk_i[3 * i + 0] * ge[3 * i + 0] +
-                            gk_i[3 * i + 1] * ge[3 * i + 1] +
-                            gk_i[3 * i + 2] * ge[3 * i + 2];
+    const double g2_i = ge[3 * i + 0] * ge[3 * i + 0] + ge[3 * i + 1] * ge[3 * i + 1] + ge[3 * i + 2] * ge[3 * i + 2];
+    const double gk_dot_g =
+        gk_i[3 * i + 0] * ge[3 * i + 0] + gk_i[3 * i + 1] * ge[3 * i + 1] + gk_i[3 * i + 2] * ge[3 * i + 2];
     explicit_t_zora += -k_i[i] * (lap_i + g2_i) - gk_dot_g;
   }
   CHECK_CLOSE(brk.kinetic_re, explicit_t_zora, 1e-8, "1-pass Cholesky metric ZORA kinetic vs per-electron FD");
@@ -430,8 +417,7 @@ void test_spinor_jet_vjp_and_symmetries() {
         const auto pp1 = wf.eval_jet_with_spins(R_p1.matrix_view(), spins, grp1, gip1, arena, nullptr);
         const auto pp2 = wf.eval_jet_with_spins(R_p2.matrix_view(), spins, grp2, gip2, arena, nullptr);
         const double d_la =
-            (-pp2.psi.log_abs + 8.0 * pp1.psi.log_abs - 8.0 * pm1.psi.log_abs + pm2.psi.log_abs) /
-            (12.0 * hx);
+            (-pp2.psi.log_abs + 8.0 * pp1.psi.log_abs - 8.0 * pm1.psi.log_abs + pm2.psi.log_abs) / (12.0 * hx);
         const double dph_1 = std::remainder(pp1.psi.sign_or_phase - pm1.psi.sign_or_phase, 2.0 * M_PI);
         const double dph_2 = std::remainder(pp2.psi.sign_or_phase - pm2.psi.sign_or_phase, 2.0 * M_PI);
         const double d_ph = (8.0 * dph_1 - dph_2) / (12.0 * hx);
@@ -451,7 +437,8 @@ void test_spinor_jet_vjp_and_symmetries() {
       const std::size_t stride = std::max<std::size_t>(1, P / 40);
       constexpr double hp = 1e-6;
       std::vector<std::size_t> check_indices;
-      for (std::size_t idx = 0; idx < P; idx += stride) check_indices.push_back(idx);
+      for (std::size_t idx = 0; idx < P; idx += stride)
+        check_indices.push_back(idx);
       const std::size_t env_len = sys.num_atoms() * wf.env_meta().n_orb;
       for (std::size_t k = 0; k < env_len; ++k) {
         check_indices.push_back(wf.env_meta().off_pi + k);
@@ -543,7 +530,8 @@ void test_spinor_jet_vjp_and_symmetries() {
     std::array<std::complex<double>, 16> psi0{};
     for (int m = 0; m < 16; ++m) {
       double sv[4];
-      for (int i = 0; i < 4; ++i) sv[i] = ((m >> i) & 1) ? -1.0 : 1.0;
+      for (int i = 0; i < 4; ++i)
+        sv[i] = ((m >> i) & 1) ? -1.0 : 1.0;
       const auto pv = wf_j.eval_log_psi_with_spins(R.matrix_view(), sv, arena);
       psi0[m] = std::isfinite(pv.log_abs) ? std::polar(std::exp(pv.log_abs), pv.sign_or_phase)
                                           : std::complex<double>(0.0, 0.0);
@@ -563,15 +551,14 @@ void test_spinor_jet_vjp_and_symmetries() {
       Tensor<double> R_back({4, 3});
       for (int i = 0; i < 4; ++i) {
         for (int a = 0; a < 3; ++a) {
-          R_back(i, a) = g.R_T[3 * a + 0] * R(i, 0) +
-                         g.R_T[3 * a + 1] * R(i, 1) +
-                         g.R_T[3 * a + 2] * R(i, 2);
+          R_back(i, a) = g.R_T[3 * a + 0] * R(i, 0) + g.R_T[3 * a + 1] * R(i, 1) + g.R_T[3 * a + 2] * R(i, 2);
         }
       }
       std::array<std::complex<double>, 16> psi_back{};
       for (int mp = 0; mp < 16; ++mp) {
         double sv[4];
-        for (int i = 0; i < 4; ++i) sv[i] = ((mp >> i) & 1) ? -1.0 : 1.0;
+        for (int i = 0; i < 4; ++i)
+          sv[i] = ((mp >> i) & 1) ? -1.0 : 1.0;
         const auto pv = wf_j.eval_log_psi_with_spins(R_back.matrix_view(), sv, arena);
         psi_back[mp] = std::isfinite(pv.log_abs) ? std::polar(std::exp(pv.log_abs), pv.sign_or_phase)
                                                  : std::complex<double>(0.0, 0.0);
@@ -591,8 +578,8 @@ void test_spinor_jet_vjp_and_symmetries() {
         CHECK_CLOSE(d_psi.real(), psi0[m].real(), 1e-11, ("SO(3)xSU(2) equivariance re (" + grp + ")").c_str());
         CHECK_CLOSE(d_psi.imag(), psi0[m].imag(), 1e-11, ("SO(3)xSU(2) equivariance im (" + grp + ")").c_str());
       }
-      const auto obs_g = ham::eval_zora_spin_orbit_observable(
-          wf_j, ze_m, R_back.matrix_view(), spins, {0.0, 0.0, 0.0}, arena);
+      const auto obs_g =
+          ham::eval_zora_spin_orbit_observable(wf_j, ze_m, R_back.matrix_view(), spins, {0.0, 0.0, 0.0}, arena);
       orbit_jz_sum += obs_g.jz;
     }
     CHECK_CLOSE(orbit_jz_sum / g_scale, 0.0, 1e-11, ("Exact orbit-averaged <J_z> == 0 under " + grp).c_str());
@@ -659,7 +646,8 @@ void test_zora_so_bp_so_2e_so_ecp_and_trainer() {
 
     const auto el_marg = ham::eval_zora_so_walker_energy(wf, z_marg, R.matrix_view(), dummy_sp, -12.5, arena);
     const auto so_marg = ham::eval_zora_spin_orbit_observable(wf, z_marg, R.matrix_view(), dummy_sp, {0, 0, 0}, arena);
-    const auto bp_marg = ham::eval_bp_so_2e_observable(wf, R.matrix_view(), dummy_sp, 0.25, ham::kSpeedOfLight, true, arena);
+    const auto bp_marg =
+        ham::eval_bp_so_2e_observable(wf, R.matrix_view(), dummy_sp, 0.25, ham::kSpeedOfLight, true, arena);
     CHECK_CLOSE(bp_marg.sso + bp_marg.soo, bp_marg.total, 1e-14, "bp_sso + bp_soo == bp_so_2e");
 
     double w_sum = 0.0;
@@ -775,21 +763,20 @@ void test_p05b_and_noexcept_guards() {
   Arena arena(16ULL << 20);
 
   // P1.2c: ZoraEvaluator 5 allocating methods must not be noexcept
-  static_assert(!noexcept(std::declval<const ham::ZoraEvaluator&>().eval_model_potential_and_grad(
-                    ConstMatrixView{}, nullptr, nullptr)),
+  static_assert(!noexcept(std::declval<const ham::ZoraEvaluator&>().eval_model_potential_and_grad(ConstMatrixView{},
+                                                                                                  nullptr, nullptr)),
                 "ZoraEvaluator::eval_model_potential_and_grad must not be noexcept");
-  static_assert(!noexcept(std::declval<const ham::ZoraEvaluator&>().eval_k_and_grad(
-                    ConstMatrixView{}, nullptr, nullptr)),
-                "ZoraEvaluator::eval_k_and_grad must not be noexcept");
-  static_assert(!noexcept(std::declval<const ham::ZoraEvaluator&>().eval_metric_chol_and_u(
-                    ConstMatrixView{}, nullptr, nullptr)),
-                "ZoraEvaluator::eval_metric_chol_and_u must not be noexcept");
-  static_assert(!noexcept(std::declval<const ham::ZoraEvaluator&>().eval_spin_orbit_field(
-                    ConstMatrixView{}, nullptr)),
+  static_assert(
+      !noexcept(std::declval<const ham::ZoraEvaluator&>().eval_k_and_grad(ConstMatrixView{}, nullptr, nullptr)),
+      "ZoraEvaluator::eval_k_and_grad must not be noexcept");
+  static_assert(
+      !noexcept(std::declval<const ham::ZoraEvaluator&>().eval_metric_chol_and_u(ConstMatrixView{}, nullptr, nullptr)),
+      "ZoraEvaluator::eval_metric_chol_and_u must not be noexcept");
+  static_assert(!noexcept(std::declval<const ham::ZoraEvaluator&>().eval_spin_orbit_field(ConstMatrixView{}, nullptr)),
                 "ZoraEvaluator::eval_spin_orbit_field must not be noexcept");
-  static_assert(!noexcept(std::declval<const ham::ZoraEvaluator&>().eval_scaled_zora_d_ibp(
-                    ConstMatrixView{}, nullptr, nullptr)),
-                "ZoraEvaluator::eval_scaled_zora_d_ibp must not be noexcept");
+  static_assert(
+      !noexcept(std::declval<const ham::ZoraEvaluator&>().eval_scaled_zora_d_ibp(ConstMatrixView{}, nullptr, nullptr)),
+      "ZoraEvaluator::eval_scaled_zora_d_ibp must not be noexcept");
 
   // P0.5b (1): SOECPEvaluator l_max >= kMaxSoEcpL (16) must throw std::invalid_argument,
   // while l_max = 15 succeeds cleanly.
@@ -862,7 +849,11 @@ void test_p05b_and_noexcept_guards() {
       JetEvalResult eval_jet(core::ConstMatrixView, double*, double*, core::Arena&, const double*) const override {
         return {};
       }
-      PsiVal eval_param_grad(core::ConstMatrixView, double*, double*, core::Arena&, KfacBlockAccumulator*) const override {
+      PsiVal eval_param_grad(core::ConstMatrixView,
+                             double*,
+                             double*,
+                             core::Arena&,
+                             KfacBlockAccumulator*) const override {
         return {1.0, 0.0, false};
       }
       std::unique_ptr<SingleElectronState> init_single_electron(core::ConstMatrixView, core::Arena&) const override {
@@ -939,8 +930,7 @@ void test_p05b_and_noexcept_guards() {
     ham::SOECPAtomSpec ecp;
     ecp.symbol = "Ar";
     ecp.l_max = 1;
-    ecp.terms = {ham::SOECPPrimitive{0, false, 2, 1.0, 0.2},
-                 ham::SOECPPrimitive{1, true, 2, 1.0, 0.1}};
+    ecp.terms = {ham::SOECPPrimitive{0, false, 2, 1.0, 0.2}, ham::SOECPPrimitive{1, true, 2, 1.0, 0.1}};
     ham::SOECPOptions sopts;
     sopts.quad_points = 6;
     sopts.random_rotation = false;

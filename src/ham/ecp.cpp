@@ -29,16 +29,22 @@ inline void two_sum_add(double& sum, double& comp, double x) noexcept {
 }
 
 inline double int_pow_pos(double r, double r2, int p) noexcept {
-  if (p <= 0) return 1.0;
-  if (p == 1) return r;
-  if (p == 2) return r2;
-  if (p == 3) return r2 * r;
-  if (p == 4) return r2 * r2;
+  if (p <= 0)
+    return 1.0;
+  if (p == 1)
+    return r;
+  if (p == 2)
+    return r2;
+  if (p == 3)
+    return r2 * r;
+  if (p == 4)
+    return r2 * r2;
   double acc = 1.0;
   double base = r;
   int exp = p;
   while (exp > 0) {
-    if (exp & 1) acc *= base;
+    if (exp & 1)
+      acc *= base;
     base *= base;
     exp >>= 1;
   }
@@ -51,18 +57,8 @@ inline double psi1_over_r_with_e(double r, double r2, double b, double e) noexce
   if (x < 0.25) {
     // sum_{k=0}^{11} (-1)^k / (k+2)! * x^k
     constexpr double c[12] = {
-        1.0 / 2.0,
-        -1.0 / 6.0,
-        1.0 / 24.0,
-        -1.0 / 120.0,
-        1.0 / 720.0,
-        -1.0 / 5040.0,
-        1.0 / 40320.0,
-        -1.0 / 362880.0,
-        1.0 / 3628800.0,
-        -1.0 / 39916800.0,
-        1.0 / 479001600.0,
-        -1.0 / 6227020800.0,
+        1.0 / 2.0,     -1.0 / 6.0,      1.0 / 24.0,      -1.0 / 120.0,      1.0 / 720.0,       -1.0 / 5040.0,
+        1.0 / 40320.0, -1.0 / 362880.0, 1.0 / 3628800.0, -1.0 / 39916800.0, 1.0 / 479001600.0, -1.0 / 6227020800.0,
     };
     double poly = c[11];
     for (int k = 10; k >= 0; --k) {
@@ -79,18 +75,8 @@ inline double r_expm1_negx_with_e(double r, double r2, double b, double e) noexc
   if (x < 0.25) {
     // sum_{k=0}^{11} (-1)^k / (k+1)! * x^k
     constexpr double c[12] = {
-        1.0,
-        -1.0 / 2.0,
-        1.0 / 6.0,
-        -1.0 / 24.0,
-        1.0 / 120.0,
-        -1.0 / 720.0,
-        1.0 / 5040.0,
-        -1.0 / 40320.0,
-        1.0 / 362880.0,
-        -1.0 / 3628800.0,
-        1.0 / 39916800.0,
-        -1.0 / 479001600.0,
+        1.0,          -1.0 / 2.0,     1.0 / 6.0,      -1.0 / 24.0,      1.0 / 120.0,      -1.0 / 720.0,
+        1.0 / 5040.0, -1.0 / 40320.0, 1.0 / 362880.0, -1.0 / 3628800.0, 1.0 / 39916800.0, -1.0 / 479001600.0,
     };
     double poly = c[11];
     for (int k = 10; k >= 0; --k) {
@@ -111,7 +97,8 @@ double solve_primitive_cutoff(double a, double b, int power_n, double v_tol) noe
   if (p > 0) {
     const double r_peak = std::sqrt(static_cast<double>(p) / (2.0 * b));
     const double peak_val = abs_a * std::pow(r_peak, p) * std::exp(-b * r_peak * r_peak);
-    if (peak_val <= v_tol) return 0.0;
+    if (peak_val <= v_tol)
+      return 0.0;
     lo = r_peak;
   } else if (p == 0 && abs_a * std::exp(-b * lo * lo) <= v_tol) {
     return 0.0;
@@ -197,10 +184,10 @@ std::string normalize_rule_key(const std::string& raw) {
 ECPAtomSpec parse_nwchem_ecp_text(const std::string& text, const std::string& symbol) {
   const std::string target_sym = canonical_element_symbol(symbol);
   auto iequals = [](const std::string& a, const std::string& b) -> bool {
-    if (a.size() != b.size()) return false;
+    if (a.size() != b.size())
+      return false;
     for (std::size_t i = 0; i < a.size(); ++i) {
-      if (std::tolower(static_cast<unsigned char>(a[i])) !=
-          std::tolower(static_cast<unsigned char>(b[i]))) {
+      if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) {
         return false;
       }
     }
@@ -208,15 +195,24 @@ ECPAtomSpec parse_nwchem_ecp_text(const std::string& text, const std::string& sy
   };
   auto l_from_label = [](const std::string& tok) -> int {
     std::string u;
-    for (unsigned char c : tok) u.push_back(static_cast<char>(std::toupper(c)));
-    if (u == "UL") return -1;
-    if (u == "S") return 0;
-    if (u == "P") return 1;
-    if (u == "D") return 2;
-    if (u == "F") return 3;
-    if (u == "G") return 4;
-    if (u == "H") return 5;
-    if (u == "I") return 6;
+    for (unsigned char c : tok)
+      u.push_back(static_cast<char>(std::toupper(c)));
+    if (u == "UL")
+      return -1;
+    if (u == "S")
+      return 0;
+    if (u == "P")
+      return 1;
+    if (u == "D")
+      return 2;
+    if (u == "F")
+      return 3;
+    if (u == "G")
+      return 4;
+    if (u == "H")
+      return 5;
+    if (u == "I")
+      return 6;
     return -99;
   };
 
@@ -245,20 +241,26 @@ ECPAtomSpec parse_nwchem_ecp_text(const std::string& text, const std::string& sy
     std::string line;
     while (std::getline(iss, line)) {
       const auto hash_pos = line.find('#');
-      if (hash_pos != std::string::npos) line.erase(hash_pos);
+      if (hash_pos != std::string::npos)
+        line.erase(hash_pos);
       std::istringstream ls(line);
       std::vector<std::string> toks;
       std::string tk;
-      while (ls >> tk) toks.push_back(tk);
-      if (toks.empty()) continue;
+      while (ls >> tk)
+        toks.push_back(tk);
+      if (toks.empty())
+        continue;
 
       std::string t0_up;
-      for (unsigned char c : toks[0]) t0_up.push_back(static_cast<char>(std::toupper(c)));
-      if (t0_up == "ECP" || t0_up == "END") continue;
+      for (unsigned char c : toks[0])
+        t0_up.push_back(static_cast<char>(std::toupper(c)));
+      if (t0_up == "ECP" || t0_up == "END")
+        continue;
 
       if (toks.size() >= 3) {
         std::string t1_up;
-        for (unsigned char c : toks[1]) t1_up.push_back(static_cast<char>(std::toupper(c)));
+        for (unsigned char c : toks[1])
+          t1_up.push_back(static_cast<char>(std::toupper(c)));
         if (t1_up == "NELEC") {
           if (sym_matches(toks[0])) {
             spec.core_electrons = std::stoi(toks[2]);
@@ -297,7 +299,8 @@ ECPAtomSpec parse_nwchem_ecp_text(const std::string& text, const std::string& sy
   auto [ok, spec] = run_pass(/*match_any_single_elem=*/false);
   if (!ok) {
     auto [ok_any, spec_any] = run_pass(/*match_any_single_elem=*/true);
-    if (ok_any) return spec_any;
+    if (ok_any)
+      return spec_any;
     throw std::invalid_argument("Failed to parse NWChem ECP block for element " + symbol);
   }
   return spec;
@@ -356,22 +359,28 @@ void compute_phase_cv_pair(double r,
   assert(n_channels <= 16);
   sph_bessel_j_real(k_norm, n_channels, jl);
 
-  const double cos_rk = std::clamp(
-      r_hat[0] * k_hat[0] + r_hat[1] * k_hat[1] + r_hat[2] * k_hat[2], -1.0, 1.0);
+  const double cos_rk = std::clamp(r_hat[0] * k_hat[0] + r_hat[1] * k_hat[1] + r_hat[2] * k_hat[2], -1.0, 1.0);
   double p_prev2 = 1.0;
   std::complex<double> acc(v_channels[0] * jl[0], 0.0);
   if (n_channels >= 2) {
     double p_prev1 = cos_rk;
     acc += std::complex<double>(0.0, 3.0 * v_channels[1] * jl[1] * p_prev1);
     for (int l = 2; l < n_channels; ++l) {
-      const double p_curr =
-          ((2.0 * l - 1.0) * cos_rk * p_prev1 - (l - 1.0) * p_prev2) / static_cast<double>(l);
+      const double p_curr = ((2.0 * l - 1.0) * cos_rk * p_prev1 - (l - 1.0) * p_prev2) / static_cast<double>(l);
       const double mag = (2.0 * l + 1.0) * v_channels[l] * jl[l] * p_curr;
       switch (l & 3) {
-        case 0: acc += std::complex<double>(mag, 0.0); break;
-        case 1: acc += std::complex<double>(0.0, mag); break;
-        case 2: acc += std::complex<double>(-mag, 0.0); break;
-        case 3: acc += std::complex<double>(0.0, -mag); break;
+        case 0:
+          acc += std::complex<double>(mag, 0.0);
+          break;
+        case 1:
+          acc += std::complex<double>(0.0, mag);
+          break;
+        case 2:
+          acc += std::complex<double>(-mag, 0.0);
+          break;
+        case 3:
+          acc += std::complex<double>(0.0, -mag);
+          break;
       }
       p_prev2 = p_prev1;
       p_prev1 = p_curr;
@@ -420,18 +429,8 @@ double erf_over_r_exact(double r, double r2, double gamma) noexcept {
   const double u = (gamma * gamma) * r2;
   if (u < 0.25) {
     constexpr double c[12] = {
-        1.0,
-        -1.0 / 3.0,
-        1.0 / 10.0,
-        -1.0 / 42.0,
-        1.0 / 216.0,
-        -1.0 / 1320.0,
-        1.0 / 9360.0,
-        -1.0 / 75600.0,
-        1.0 / 685440.0,
-        -1.0 / 6894720.0,
-        1.0 / 76204800.0,
-        -1.0 / 918086400.0,
+        1.0,          -1.0 / 3.0,     1.0 / 10.0,     -1.0 / 42.0,      1.0 / 216.0,      -1.0 / 1320.0,
+        1.0 / 9360.0, -1.0 / 75600.0, 1.0 / 685440.0, -1.0 / 6894720.0, 1.0 / 76204800.0, -1.0 / 918086400.0,
     };
     double poly = c[11];
     for (int k = 10; k >= 0; --k) {
@@ -463,8 +462,10 @@ QuadratureRule get_quadrature_rule(const std::string& name) {
 }
 
 std::string select_core_quad_rule_name(int l_max) {
-  if (l_max <= 2) return "icosahedron-12";
-  if (l_max == 3) return "spherical-24";
+  if (l_max <= 2)
+    return "icosahedron-12";
+  if (l_max == 3)
+    return "spherical-24";
   return "icosahedral-32";
 }
 
@@ -496,7 +497,8 @@ void sample_so3_quaternion(core::PCG64& rng, double R_out[9]) noexcept {
 }
 
 void sph_bessel_j_real(double x, int n_channels, double* j_out) noexcept {
-  if (n_channels <= 0) return;
+  if (n_channels <= 0)
+    return;
   const double ax = std::abs(x);
   if (ax < 1e-8) {
     j_out[0] = 1.0 - (x * x) / 6.0;
@@ -514,7 +516,8 @@ void sph_bessel_j_real(double x, int n_channels, double* j_out) noexcept {
   const double sin_x = std::sin(x);
   const double cos_x = std::cos(x);
   j_out[0] = sin_x / x;
-  if (n_channels == 1) return;
+  if (n_channels == 1)
+    return;
 
   if (ax < 0.5) {
     // Convergent power series for all l = 1 .. n_channels - 1 (zero cancellation for small x!)
@@ -536,7 +539,8 @@ void sph_bessel_j_real(double x, int n_channels, double* j_out) noexcept {
   }
 
   j_out[1] = (sin_x / x - cos_x) / x;
-  if (n_channels == 2) return;
+  if (n_channels == 2)
+    return;
 
   if (ax > static_cast<double>(n_channels)) {
     for (int l = 1; l + 1 < n_channels; ++l) {
@@ -560,7 +564,8 @@ void sph_bessel_j_real(double x, int n_channels, double* j_out) noexcept {
       if (std::abs(f_curr) > 1e100) {
         f_curr *= 1e-100;
         f_next *= 1e-100;
-        for (int k = l - 1; k < n_channels; ++k) raw[k] *= 1e-100;
+        for (int k = l - 1; k < n_channels; ++k)
+          raw[k] *= 1e-100;
       }
     }
     const double scale = j_out[0] / raw[0];
@@ -594,8 +599,7 @@ void eval_legendre_fused_kernel(const double* cos_theta,
     double p_prev1 = x;
     double acc = v0 + v1_3 * x;
     for (int l = 2; l < n_channels; ++l) {
-      const double p_curr =
-          ((2.0 * l - 1.0) * x * p_prev1 - (l - 1.0) * p_prev2) / static_cast<double>(l);
+      const double p_curr = ((2.0 * l - 1.0) * x * p_prev1 - (l - 1.0) * p_prev2) / static_cast<double>(l);
       acc = std::fma((2.0 * l + 1.0) * v_channels[l], p_curr, acc);
       p_prev2 = p_prev1;
       p_prev1 = p_curr;
@@ -605,15 +609,15 @@ void eval_legendre_fused_kernel(const double* cos_theta,
 }
 
 ECPAtomSpec load_ecp_spec(const std::string& ecp_name_or_nwchem, const std::string& symbol) {
-  if (ecp_name_or_nwchem.find('\n') != std::string::npos ||
-      ecp_name_or_nwchem.find("NELEC") != std::string::npos ||
+  if (ecp_name_or_nwchem.find('\n') != std::string::npos || ecp_name_or_nwchem.find("NELEC") != std::string::npos ||
       ecp_name_or_nwchem.find("nelec") != std::string::npos) {
     return parse_nwchem_ecp_text(ecp_name_or_nwchem, symbol);
   }
 
   std::string key;
   for (unsigned char ch : ecp_name_or_nwchem) {
-    if (!std::isspace(ch)) key.push_back(static_cast<char>(std::tolower(ch)));
+    if (!std::isspace(ch))
+      key.push_back(static_cast<char>(std::tolower(ch)));
   }
   const std::string canon_sym = canonical_element_symbol(symbol);
 
@@ -662,11 +666,13 @@ LocalECPTable::LocalECPTable(const SystemSpec& sys,
                              double local_cutoff_tol) {
   const std::size_t na = sys.atoms.size();
   atom_to_entry_.assign(na, -1);
-  if (per_atom_specs.size() != na) return;
+  if (per_atom_specs.size() != na)
+    return;
 
   for (std::size_t ia = 0; ia < na; ++ia) {
     const ECPAtomSpec* sp = per_atom_specs[ia];
-    if (!sp) continue;
+    if (!sp)
+      continue;
 
     std::vector<ECPGaussianTerm> loc_terms;
     for (const auto& t : sp->terms) {
@@ -674,7 +680,8 @@ LocalECPTable::LocalECPTable(const SystemSpec& sys,
         loc_terms.push_back(t);
       }
     }
-    if (loc_terms.empty()) continue;
+    if (loc_terms.empty())
+      continue;
 
     AtomEntry ae;
     ae.atom_idx = ia;
@@ -707,20 +714,27 @@ LocalECPTable::LocalECPTable(const SystemSpec& sys,
         found = &ae.exp_groups.back();
       }
       switch (t.n) {
-        case 0: found->c0 += t.coeff; break;
-        case 1: found->c1 += t.coeff; break;
-        case 2: found->c2 += t.coeff; break;
-        case 3: found->c3 += t.coeff; break;
-        default: found->higher_n.emplace_back(t.n, t.coeff); break;
+        case 0:
+          found->c0 += t.coeff;
+          break;
+        case 1:
+          found->c1 += t.coeff;
+          break;
+        case 2:
+          found->c2 += t.coeff;
+          break;
+        case 3:
+          found->c3 += t.coeff;
+          break;
+        default:
+          found->higher_n.emplace_back(t.n, t.coeff);
+          break;
       }
     }
 
-    ae.z_res = (std::abs(ae.z_eff - sum_c1) <= 1e-13 * std::max(1.0, std::abs(ae.z_eff)))
-                   ? 0.0
-                   : (ae.z_eff - sum_c1);
-    ae.delta_lin = (std::abs(sum_c3 - sum_c1_b1) <= 1e-13 * std::max(1.0, std::abs(sum_c3)))
-                       ? 0.0
-                       : (sum_c3 - sum_c1_b1);
+    ae.z_res = (std::abs(ae.z_eff - sum_c1) <= 1e-13 * std::max(1.0, std::abs(ae.z_eff))) ? 0.0 : (ae.z_eff - sum_c1);
+    ae.delta_lin =
+        (std::abs(sum_c3 - sum_c1_b1) <= 1e-13 * std::max(1.0, std::abs(sum_c3))) ? 0.0 : (sum_c3 - sum_c1_b1);
 
     r_cut_max_ = std::max(r_cut_max_, ae.r_cut);
     atom_to_entry_[ia] = static_cast<int>(entries_.size());
@@ -734,10 +748,14 @@ double LocalECPTable::eval_u_loc_single(std::size_t entry_idx, double r, double 
   double acc = 0.0;
   for (const auto& g : ae.exp_groups) {
     const double e = std::exp(-g.alpha * r2);
-    if (g.c2 != 0.0) acc += g.c2 * e;
-    if (g.c1 != 0.0) acc += g.c1 * e / r_safe;
-    if (g.c3 != 0.0) acc += g.c3 * r * e;
-    if (g.c0 != 0.0) acc += g.c0 * e / (r_safe * r_safe);
+    if (g.c2 != 0.0)
+      acc += g.c2 * e;
+    if (g.c1 != 0.0)
+      acc += g.c1 * e / r_safe;
+    if (g.c3 != 0.0)
+      acc += g.c3 * r * e;
+    if (g.c0 != 0.0)
+      acc += g.c0 * e / (r_safe * r_safe);
     for (const auto& [n_p, cn] : g.higher_n) {
       acc += cn * int_pow_pos(r, r2, n_p - 2) * e;
     }
@@ -745,9 +763,7 @@ double LocalECPTable::eval_u_loc_single(std::size_t entry_idx, double r, double 
   return acc;
 }
 
-double LocalECPTable::eval_coulomb_plus_local_single(std::size_t entry_idx,
-                                                     double r,
-                                                     double r2) const noexcept {
+double LocalECPTable::eval_coulomb_plus_local_single(std::size_t entry_idx, double r, double r2) const noexcept {
   const AtomEntry& ae = entries_[entry_idx];
   const double r_safe = std::max(r, 1e-12);
   double acc = 0.0;
@@ -778,8 +794,7 @@ double LocalECPTable::eval_coulomb_plus_local_single(std::size_t entry_idx,
   return acc;
 }
 
-double LocalECPTable::eval_obc_total_with_coulomb(const SystemSpec& sys,
-                                                  core::ConstMatrixView R) const noexcept {
+double LocalECPTable::eval_obc_total_with_coulomb(const SystemSpec& sys, core::ConstMatrixView R) const noexcept {
   const std::size_t ne = sys.num_electrons();
   const std::size_t na = sys.atoms.size();
   assert(R.size() == ne * 3);
@@ -803,7 +818,8 @@ double LocalECPTable::eval_obc_total_with_coulomb(const SystemSpec& sys,
       }
     } else {
       const double z_eff = sys.atoms[ia].charge;
-      if (z_eff == 0.0) continue;
+      if (z_eff == 0.0)
+        continue;
       for (std::size_t ie = 0; ie < ne; ++ie) {
         const double* re = R_ne_x_3.row_ptr(ie);
         const double dx = re[0] - ac[0];
@@ -819,7 +835,8 @@ double LocalECPTable::eval_obc_total_with_coulomb(const SystemSpec& sys,
 
 CoreLocalEwaldHook LocalECPTable::make_ewald_hook() const {
   CoreLocalEwaldHook hk;
-  if (!active()) return hk;
+  if (!active())
+    return hk;
   hk.r_cut_max = r_cut_max_;
   hk.atom_indices.reserve(entries_.size());
   for (const auto& ae : entries_) {
@@ -829,8 +846,7 @@ CoreLocalEwaldHook LocalECPTable::make_ewald_hook() const {
   hk.eval_common = [copy_self](std::size_t loc_i, double r, double r2, double gamma) -> double {
     // -Z_eff * erfc(gamma * r) / r + U_loc(r) = (-Z_eff / r + U_loc(r)) + Z_eff * erf(gamma * r) / r
     const double z_eff = copy_self.entries()[loc_i].z_eff;
-    return copy_self.eval_coulomb_plus_local_single(loc_i, r, r2) +
-           z_eff * erf_over_r_exact(r, r2, gamma);
+    return copy_self.eval_coulomb_plus_local_single(loc_i, r, r2) + z_eff * erf_over_r_exact(r, r2, gamma);
   };
   hk.eval_local_only = [copy_self](std::size_t loc_i, double r, double r2) -> double {
     return copy_self.eval_u_loc_single(loc_i, r, r2);
@@ -847,11 +863,13 @@ NonlocalECPTable::NonlocalECPTable(const SystemSpec& sys,
                                    const PPOptions& opts)
     : sys_(sys), opts_(opts) {
   const std::size_t na = sys_.atoms.size();
-  if (per_atom_specs.size() != na) return;
+  if (per_atom_specs.size() != na)
+    return;
 
   for (std::size_t ia = 0; ia < na; ++ia) {
     const ECPAtomSpec* sp = per_atom_specs[ia];
-    if (!sp) continue;
+    if (!sp)
+      continue;
 
     int l_max = -1;
     for (const auto& t : sp->terms) {
@@ -859,10 +877,10 @@ NonlocalECPTable::NonlocalECPTable(const SystemSpec& sys,
         l_max = std::max(l_max, t.l);
       }
     }
-    if (l_max < 0) continue;
+    if (l_max < 0)
+      continue;
     if (l_max >= 16) {
-      throw std::invalid_argument(
-          "NonlocalECPTable: l_max >= 16 exceeds fixed channel capacity");
+      throw std::invalid_argument("NonlocalECPTable: l_max >= 16 exceeds fixed channel capacity");
     }
 
     AtomChannelEntry ace;
@@ -881,9 +899,9 @@ NonlocalECPTable::NonlocalECPTable(const SystemSpec& sys,
     const double cut_tol = (opts_.cutoff_tol > 0.0) ? opts_.cutoff_tol : 1e-14;
     for (int l = 0; l < ace.n_channels; ++l) {
       const auto& ch = ace.channel_terms[static_cast<std::size_t>(l)];
-      if (ch.empty()) continue;
-      const double eff_tol =
-          cut_tol / (static_cast<double>(2 * l + 1) * static_cast<double>(ch.size()));
+      if (ch.empty())
+        continue;
+      const double eff_tol = cut_tol / (static_cast<double>(2 * l + 1) * static_cast<double>(ch.size()));
       for (const auto& t : ch) {
         ace.r_cut = std::max(ace.r_cut, solve_primitive_cutoff(t.coeff, t.alpha, t.n, eff_tol));
       }
@@ -893,17 +911,20 @@ NonlocalECPTable::NonlocalECPTable(const SystemSpec& sys,
     atoms_.push_back(std::move(ace));
   }
 
-  if (atoms_.empty()) return;
+  if (atoms_.empty())
+    return;
 
   // Build deduplicated quadrature rules
   std::string qspec = opts_.quad_rule;
-  for (auto& ch : qspec) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  for (auto& ch : qspec)
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
   const bool is_auto = (qspec == "auto");
 
   auto get_or_add_rule = [&](const std::string& nm) -> std::size_t {
     QuadratureRule r = get_quadrature_rule(nm);
     for (std::size_t i = 0; i < rules_.size(); ++i) {
-      if (rules_[i].name == r.name) return i;
+      if (rules_[i].name == r.name)
+        return i;
     }
     rules_.push_back(std::move(r));
     return rules_.size() - 1;
@@ -911,8 +932,7 @@ NonlocalECPTable::NonlocalECPTable(const SystemSpec& sys,
 
   atom_core_rule_idx_.resize(atoms_.size());
   for (std::size_t k = 0; k < atoms_.size(); ++k) {
-    const std::string rname =
-        is_auto ? select_core_quad_rule_name(atoms_[k].l_max) : opts_.quad_rule;
+    const std::string rname = is_auto ? select_core_quad_rule_name(atoms_[k].l_max) : opts_.quad_rule;
     atom_core_rule_idx_[k] = get_or_add_rule(rname);
   }
   if (opts_.adaptive_quad) {
@@ -924,7 +944,8 @@ NonlocalECPTable::NonlocalECPTable(const SystemSpec& sys,
   if (pbc_enabled_) {
     lll_reduce_basis(sys_.pbc.lattice.data(), A_lll_.data(), nullptr, inv_A_lll_.data(), 0.75);
     double max_rc = 0.0;
-    for (const auto& a : atoms_) max_rc = std::max(max_rc, a.r_cut);
+    for (const auto& a : atoms_)
+      max_rc = std::max(max_rc, a.r_cut);
     pbc_shifts_ = compute_pbc_lattice_shifts(A_lll_.data(), max_rc, true);
   } else {
     pbc_shifts_.push_back({0.0, 0.0, 0.0});
@@ -942,11 +963,21 @@ void NonlocalECPTable::eval_radial_channels(std::size_t nl_atom_idx,
     for (const auto& t : ace.channel_terms[static_cast<std::size_t>(l)]) {
       const double e = std::exp(-t.alpha * r2);
       switch (t.n) {
-        case 0: sum += t.coeff * e / (r_safe * r_safe); break;
-        case 1: sum += t.coeff * e / r_safe; break;
-        case 2: sum += t.coeff * e; break;
-        case 3: sum += t.coeff * r * e; break;
-        default: sum += t.coeff * int_pow_pos(r, r2, t.n - 2) * e; break;
+        case 0:
+          sum += t.coeff * e / (r_safe * r_safe);
+          break;
+        case 1:
+          sum += t.coeff * e / r_safe;
+          break;
+        case 2:
+          sum += t.coeff * e;
+          break;
+        case 3:
+          sum += t.coeff * r * e;
+          break;
+        default:
+          sum += t.coeff * int_pow_pos(r, r2, t.n - 2) * e;
+          break;
       }
     }
     v_out[l] = sum;
@@ -960,7 +991,8 @@ std::complex<double> NonlocalECPTable::eval_walker(const Wavefunction& wf,
                                                    const PsiVal* denom_psi,
                                                    const double* grad_phase,
                                                    const double* fixed_so3_rotations) const {
-  if (!active()) return {0.0, 0.0};
+  if (!active())
+    return {0.0, 0.0};
 
   const std::size_t ne = sys_.num_electrons();
   assert(R.size() == ne * 3);
@@ -980,8 +1012,7 @@ std::complex<double> NonlocalECPTable::eval_walker(const Wavefunction& wf,
   }
 
   const bool valid_denom =
-      is_complex ? std::isfinite(denom.log_abs)
-                 : (std::isfinite(denom.log_abs) && denom.sign_or_phase != 0.0);
+      is_complex ? std::isfinite(denom.log_abs) : (std::isfinite(denom.log_abs) && denom.sign_or_phase != 0.0);
   if (!valid_denom) {
     return {0.0, 0.0};
   }
@@ -1094,7 +1125,8 @@ std::complex<double> NonlocalECPTable::eval_walker(const Wavefunction& wf,
   // Evaluate compacted pairs grouped by electron `ie` so all quadrature points across multiple
   // active atoms for the same electron batch into ONE `ratios_single_electron_batch` call!
   std::size_t max_nq = 0;
-  for (const auto& rl : rules_) max_nq = std::max(max_nq, rl.num_points());
+  for (const auto& rl : rules_)
+    max_nq = std::max(max_nq, rl.num_points());
 
   core::MatrixView<double> r_trial_fallback;
   if (!use_se) {
@@ -1116,8 +1148,7 @@ std::complex<double> NonlocalECPTable::eval_walker(const Wavefunction& wf,
     }
 
     core::ArenaScope e_scope(arena);
-    core::MatrixView<double> cand_pos =
-        core::make_arena_matrix<double>(arena, total_q_for_elec, 3, false);
+    core::MatrixView<double> cand_pos = core::make_arena_matrix<double>(arena, total_q_for_elec, 3, false);
     double* all_dirs = arena.alloc<double>(total_q_for_elec * 3);
     PsiVal* all_ratios = arena.alloc<PsiVal>(total_q_for_elec);
 
@@ -1171,8 +1202,7 @@ std::complex<double> NonlocalECPTable::eval_walker(const Wavefunction& wf,
 
     double* cos_th = arena.alloc<double>(max_nq);
     double* k_cq = arena.alloc<double>(max_nq);
-    std::complex<double>* cv_nodes =
-        allow_phase_cv ? arena.alloc<std::complex<double>>(max_nq) : nullptr;
+    std::complex<double>* cv_nodes = allow_phase_cv ? arena.alloc<std::complex<double>>(max_nq) : nullptr;
 
     q_off = 0;
     for (std::size_t p = k; p < k_end; ++p) {
@@ -1197,28 +1227,24 @@ std::complex<double> NonlocalECPTable::eval_walker(const Wavefunction& wf,
         cos_th[q] = std::clamp(r_hat[0] * dq[0] + r_hat[1] * dq[1] + r_hat[2] * dq[2], -1.0, 1.0);
       }
 
-      eval_legendre_fused_kernel(
-          cos_th, nq, v_ch, ace.n_channels, rule.weights.data(), k_cq);
+      eval_legendre_fused_kernel(cos_th, nq, v_ch, ace.n_channels, rule.weights.data(), k_cq);
 
-      const bool centered =
-          opts_.use_expm1_centering && (allow_phase_cv || rule.degree >= ace.n_channels - 1);
+      const bool centered = opts_.use_expm1_centering && (allow_phase_cv || rule.degree >= ace.n_channels - 1);
 
       if (allow_phase_cv) {
         std::complex<double> exact_cv(0.0, 0.0);
-        compute_phase_cv_pair(ap.r, r_hat, dirs_p, nq, v_ch, ace.n_channels,
-                              grad_phase + 3 * ie, centered, exact_cv, cv_nodes);
+        compute_phase_cv_pair(ap.r, r_hat, dirs_p, nq, v_ch, ace.n_channels, grad_phase + 3 * ie, centered, exact_cv,
+                              cv_nodes);
         std::complex<double> weighted(0.0, 0.0);
         for (std::size_t q = 0; q < nq; ++q) {
-          const auto rt = ratio_term_from_psi_ratio(
-              ratios_p[q], is_complex, centered, opts_.log_ratio_clip);
+          const auto rt = ratio_term_from_psi_ratio(ratios_p[q], is_complex, centered, opts_.log_ratio_clip);
           weighted += k_cq[q] * (rt - cv_nodes[q]);
         }
         total += exact_cv + weighted;
       } else {
         std::complex<double> weighted(0.0, 0.0);
         for (std::size_t q = 0; q < nq; ++q) {
-          const auto rt = ratio_term_from_psi_ratio(
-              ratios_p[q], is_complex, centered, opts_.log_ratio_clip);
+          const auto rt = ratio_term_from_psi_ratio(ratios_p[q], is_complex, centered, opts_.log_ratio_clip);
           weighted += k_cq[q] * rt;
         }
         if (centered) {
@@ -1247,7 +1273,8 @@ void NonlocalECPTable::eval_walker_states(const Wavefunction& wf,
   for (std::size_t s = 0; s < S; ++s) {
     vnl_per_state_out[s] = {0.0, 0.0};
   }
-  if (!active() || S == 0) return;
+  if (!active() || S == 0)
+    return;
 
   if (S == 1) {
     const double* gp = grad_phase_s_x_d.empty() ? nullptr : grad_phase_s_x_d.row_ptr(0);
@@ -1299,7 +1326,8 @@ void NonlocalECPTable::eval_walker_states(const Wavefunction& wf,
         const double dy = dy0 + pbc_shifts_[im][1];
         const double dz = dz0 + pbc_shifts_[im][2];
         const double r2 = dx * dx + dy * dy + dz * dz;
-        if (opts_.cutoff_tol > 0.0 && r2 > ace.r_cut * ace.r_cut) continue;
+        if (opts_.cutoff_tol > 0.0 && r2 > ace.r_cut * ace.r_cut)
+          continue;
 
         const double r = std::sqrt(r2);
         eval_radial_channels(ia_nl, r, r2, v_ch);
@@ -1307,7 +1335,8 @@ void NonlocalECPTable::eval_walker_states(const Wavefunction& wf,
         for (int l = 0; l < ace.n_channels; ++l) {
           w_pair += static_cast<double>(2 * l + 1) * std::abs(v_ch[l]);
         }
-        if (opts_.cutoff_tol > 0.0 && !(w_pair > opts_.cutoff_tol)) continue;
+        if (opts_.cutoff_tol > 0.0 && !(w_pair > opts_.cutoff_tol))
+          continue;
 
         std::size_t r_idx = atom_core_rule_idx_[ia_nl];
         if (opts_.adaptive_quad && w_pair <= std::max(opts_.adaptive_v_threshold, opts_.cutoff_tol)) {
@@ -1343,8 +1372,7 @@ void NonlocalECPTable::eval_walker_states(const Wavefunction& wf,
           dirs[3 * q + 0] = dir_x;
           dirs[3 * q + 1] = dir_y;
           dirs[3 * q + 2] = dir_z;
-          cos_th[q] = std::clamp(
-              r_hat[0] * dir_x + r_hat[1] * dir_y + r_hat[2] * dir_z, -1.0, 1.0);
+          cos_th[q] = std::clamp(r_hat[0] * dir_x + r_hat[1] * dir_y + r_hat[2] * dir_z, -1.0, 1.0);
 
           double* tr = r_trial.row_ptr(ie);
           tr[0] = re[0] + (r * dir_x - dx);
@@ -1357,38 +1385,35 @@ void NonlocalECPTable::eval_walker_states(const Wavefunction& wf,
         }
         std::memcpy(r_trial.row_ptr(ie), re, 3 * sizeof(double));
 
-        eval_legendre_fused_kernel(
-            cos_th, nq, v_ch, ace.n_channels, rule.weights.data(), k_cq);
-        const bool centered =
-            opts_.use_expm1_centering && (allow_phase_cv || rule.degree >= ace.n_channels - 1);
+        eval_legendre_fused_kernel(cos_th, nq, v_ch, ace.n_channels, rule.weights.data(), k_cq);
+        const bool centered = opts_.use_expm1_centering && (allow_phase_cv || rule.degree >= ace.n_channels - 1);
 
-        std::complex<double>* cv_nodes =
-            allow_phase_cv ? arena.alloc<std::complex<double>>(nq) : nullptr;
+        std::complex<double>* cv_nodes = allow_phase_cv ? arena.alloc<std::complex<double>>(nq) : nullptr;
         for (std::size_t s = 0; s < S; ++s) {
-          const bool ok_s =
-              is_complex ? std::isfinite(denoms[s].log_abs)
-                         : (std::isfinite(denoms[s].log_abs) && denoms[s].sign_or_phase != 0.0);
-          if (!ok_s) continue;
+          const bool ok_s = is_complex ? std::isfinite(denoms[s].log_abs)
+                                       : (std::isfinite(denoms[s].log_abs) && denoms[s].sign_or_phase != 0.0);
+          if (!ok_s)
+            continue;
           if (allow_phase_cv) {
             std::complex<double> exact_cv(0.0, 0.0);
-            compute_phase_cv_pair(r, r_hat, dirs, nq, v_ch, ace.n_channels,
-                                  grad_phase_s_x_d.row_ptr(s) + 3 * ie, centered,
-                                  exact_cv, cv_nodes);
+            compute_phase_cv_pair(r, r_hat, dirs, nq, v_ch, ace.n_channels, grad_phase_s_x_d.row_ptr(s) + 3 * ie,
+                                  centered, exact_cv, cv_nodes);
             std::complex<double> weighted(0.0, 0.0);
             for (std::size_t q = 0; q < nq; ++q) {
-              const auto rt = ratio_term_from_psi_ratio(
-                  ratios_s_x_nq[s * nq + q], is_complex, centered, opts_.log_ratio_clip);
+              const auto rt =
+                  ratio_term_from_psi_ratio(ratios_s_x_nq[s * nq + q], is_complex, centered, opts_.log_ratio_clip);
               weighted += k_cq[q] * (rt - cv_nodes[q]);
             }
             vnl_per_state_out[s] += exact_cv + weighted;
           } else {
             std::complex<double> weighted(0.0, 0.0);
             for (std::size_t q = 0; q < nq; ++q) {
-              const auto rt = ratio_term_from_psi_ratio(
-                  ratios_s_x_nq[s * nq + q], is_complex, centered, opts_.log_ratio_clip);
+              const auto rt =
+                  ratio_term_from_psi_ratio(ratios_s_x_nq[s * nq + q], is_complex, centered, opts_.log_ratio_clip);
               weighted += k_cq[q] * rt;
             }
-            if (centered) weighted += std::complex<double>(v_ch[0], 0.0);
+            if (centered)
+              weighted += std::complex<double>(v_ch[0], 0.0);
             vnl_per_state_out[s] += weighted;
           }
         }

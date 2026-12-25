@@ -31,10 +31,10 @@ enum class NystromDiagReg {
 
 struct GramConfig {
   GramMode mode = GramMode::Auto;
-  std::size_t jacobian_chunk_size = 0;            ///< `0` -> full batch in Dense/Sharded; auto-chunk in Streaming
-  std::size_t streaming_max_bytes = 1500000000ULL;///< `1.5 GB` threshold for `GramMode::Auto`
-  std::size_t sharded_num_shards = 4;             ///< Column shards / tiles for `GramMode::Sharded`
-  std::size_t sharded_tile_bytes = 536870912ULL;  ///< `512 MiB` column tile cap
+  std::size_t jacobian_chunk_size = 0;              ///< `0` -> full batch in Dense/Sharded; auto-chunk in Streaming
+  std::size_t streaming_max_bytes = 1500000000ULL;  ///< `1.5 GB` threshold for `GramMode::Auto`
+  std::size_t sharded_num_shards = 4;               ///< Column shards / tiles for `GramMode::Sharded`
+  std::size_t sharded_tile_bytes = 536870912ULL;    ///< `512 MiB` column tile cap
   std::size_t nystrom_rank = 256;
   NystromDiagReg nystrom_diagonal_reg = NystromDiagReg::TailMean;
   SolverType solver = SolverType::Cholesky;
@@ -93,11 +93,8 @@ class WalkerScoreProvider {
 /// Zero-overhead `WalkerScoreProvider` backed by pre-computed `[B, P]` Jacobian matrices.
 class MatrixScoreProvider final : public WalkerScoreProvider {
  public:
-  MatrixScoreProvider(core::ConstMatrixView O_re,
-                      core::ConstMatrixView O_im = {}) noexcept
-      : O_re_(O_re),
-        O_im_(O_im),
-        complex_(!O_im.empty()) {}
+  MatrixScoreProvider(core::ConstMatrixView O_re, core::ConstMatrixView O_im = {}) noexcept
+      : O_re_(O_re), O_im_(O_im), complex_(!O_im.empty()) {}
 
   std::size_t num_walkers() const noexcept override { return O_re_.rows(); }
   std::size_t num_params() const noexcept override { return O_re_.cols(); }
@@ -130,11 +127,7 @@ class WavefunctionScoreProvider final : public WalkerScoreProvider {
                             std::uint64_t seed = 0,
                             std::uint64_t step = 0,
                             int num_threads = 0) noexcept
-      : wf_(wf),
-        positions_(positions),
-        seed_(seed),
-        step_(step),
-        num_threads_(num_threads) {}
+      : wf_(wf), positions_(positions), seed_(seed), step_(step), num_threads_(num_threads) {}
 
   std::size_t num_walkers() const noexcept override { return positions_.rows(); }
   std::size_t num_params() const noexcept override { return wf_.num_params(); }
@@ -180,31 +173,31 @@ struct GramWorkspace {
   double gram_trace = 0.0;
   double gram_trace_mean = 0.0;
 
-  std::vector<double> weights;      ///< `[B]` normalized walker probabilities `p_i`
-  std::vector<double> mu_re;        ///< `[P]` weighted mean score `sum_i p_i O_re[i]`
-  std::vector<double> mu_im;        ///< `[P]` (complex only)
-  std::vector<double> batch_diag;   ///< `[P]` `diag(O_bar^T O_bar)`
-  DiagPrecondVectors precond;       ///< `D_t`, `D_t^{-1}`, `D_t^{-1/2}`
+  std::vector<double> weights;     ///< `[B]` normalized walker probabilities `p_i`
+  std::vector<double> mu_re;       ///< `[P]` weighted mean score `sum_i p_i O_re[i]`
+  std::vector<double> mu_im;       ///< `[P]` (complex only)
+  std::vector<double> batch_diag;  ///< `[P]` `diag(O_bar^T O_bar)`
+  DiagPrecondVectors precond;      ///< `D_t`, `D_t^{-1}`, `D_t^{-1/2}`
 
-  core::Tensor<double> O_tilde;     ///< `[M, P]` cached only in `Dense` / `Sharded` modes
-  core::Tensor<double> G_c;         ///< `[M, M]` centered dual Gram (`Dense` / `Sharded` / `Streaming`)
-  SpdFactor spd_factor;             ///< Factored `G_c + lam I` (`Dense` / `Sharded` / `Streaming`)
-  GaugeLockCache gauge_cache;       ///< Rank-1/2 SMW gauge lock cache
+  core::Tensor<double> O_tilde;  ///< `[M, P]` cached only in `Dense` / `Sharded` modes
+  core::Tensor<double> G_c;      ///< `[M, M]` centered dual Gram (`Dense` / `Sharded` / `Streaming`)
+  SpdFactor spd_factor;          ///< Factored `G_c + lam I` (`Dense` / `Sharded` / `Streaming`)
+  GaugeLockCache gauge_cache;    ///< Rank-1/2 SMW gauge lock cache
 
   // Nyström state (`resolved_mode == GramMode::Nystrom`):
-  core::Tensor<double> nys_C;       ///< `[M, R_tot]` cross-Gram
-  core::Tensor<double> nys_U;       ///< `[M, r_kept]` orthonormal approximate eigenvectors
-  std::vector<double> nys_eigs;     ///< `[r_kept]` `s_k^2`
+  core::Tensor<double> nys_C;    ///< `[M, R_tot]` cross-Gram
+  core::Tensor<double> nys_U;    ///< `[M, r_kept]` orthonormal approximate eigenvectors
+  std::vector<double> nys_eigs;  ///< `[r_kept]` `s_k^2`
   double nys_lam_perp = 1.0e-3;
   NystromDiagReg nys_reg = NystromDiagReg::TailMean;
 
   // Outputs of primary Kaczmarz velocity solve:
-  std::vector<double> dual_c;       ///< `[M]` dual coefficients `c`
-  std::vector<double> phi;          ///< `[P]` new Kaczmarz velocity `phi_t`
-  std::vector<double> o_bar_phi;    ///< `[M]` exact `O_bar * phi_t`
-  double fs_norm_sq = 0.0;          ///< `||O_bar * phi_t||_2^2`
-  double precond_norm_sq = 0.0;     ///< `phi_t^T D_t phi_t`
-  double phi_norm_sq = 0.0;         ///< `||phi_t||_2^2`
+  std::vector<double> dual_c;     ///< `[M]` dual coefficients `c`
+  std::vector<double> phi;        ///< `[P]` new Kaczmarz velocity `phi_t`
+  std::vector<double> o_bar_phi;  ///< `[M]` exact `O_bar * phi_t`
+  double fs_norm_sq = 0.0;        ///< `||O_bar * phi_t||_2^2`
+  double precond_norm_sq = 0.0;   ///< `phi_t^T D_t phi_t`
+  double phi_norm_sq = 0.0;       ///< `||phi_t||_2^2`
   double gauge_alpha_norm_sq = 0.0;
 
   const WalkerScoreProvider* provider = nullptr;

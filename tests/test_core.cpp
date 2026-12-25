@@ -26,12 +26,12 @@
 using namespace ferminet::core;
 
 #if defined(__has_feature)
-#  if __has_feature(address_sanitizer)
-#    define FERMINET_TEST_HAS_ASAN 1
-#  endif
+#if __has_feature(address_sanitizer)
+#define FERMINET_TEST_HAS_ASAN 1
+#endif
 #endif
 #if defined(__SANITIZE_ADDRESS__)
-#  define FERMINET_TEST_HAS_ASAN 1
+#define FERMINET_TEST_HAS_ASAN 1
 #endif
 #if defined(FERMINET_TEST_HAS_ASAN)
 extern "C" const char* __asan_default_options() {
@@ -50,18 +50,12 @@ void check_true(bool cond, const char* expr, const char* file, int line, const s
   }
 }
 
-void check_close(double actual,
-                 double expected,
-                 double tol,
-                 const char* label,
-                 const char* file,
-                 int line) {
+void check_close(double actual, double expected, double tol, const char* label, const char* file, int line) {
   const double abs_err = std::abs(actual - expected);
   const double scale = std::max(1.0, std::max(std::abs(actual), std::abs(expected)));
   const double err = std::min(abs_err, abs_err / scale);
   if (!(err <= tol) || std::isnan(actual) || std::isnan(expected)) {
-    std::fprintf(stderr,
-                 "[FAIL] %s:%d (%s): actual=%.15e expected=%.15e abs_err=%.3e scaled_err=%.3e (tol=%.1e)\n",
+    std::fprintf(stderr, "[FAIL] %s:%d (%s): actual=%.15e expected=%.15e abs_err=%.3e scaled_err=%.3e (tol=%.1e)\n",
                  file, line, label, actual, expected, abs_err, err, tol);
     ++g_failures;
   }
@@ -123,15 +117,14 @@ struct FDErrorSummary {
 
 /// Verify ANY `Jet`-producing closure `eval_fn(r, out_jet)` against 5-point O(h^4) central
 /// finite differences for EVERY coordinate `d = 0..D-1` and EVERY output feature `m = 0..M-1`!
-FDErrorSummary verify_jet_against_central_fd(
-    const char* name,
-    const std::vector<double>& r0,
-    std::size_t T,
-    std::size_t C,
-    const std::function<void(const double*, jet::JetView<double>)>& eval_fn,
-    double tol = 1e-9,
-    double h_grad = 5e-4,
-    double h_lap = 6e-3) {
+FDErrorSummary verify_jet_against_central_fd(const char* name,
+                                             const std::vector<double>& r0,
+                                             std::size_t T,
+                                             std::size_t C,
+                                             const std::function<void(const double*, jet::JetView<double>)>& eval_fn,
+                                             double tol = 1e-9,
+                                             double h_grad = 5e-4,
+                                             double h_lap = 6e-3) {
   const std::size_t D = r0.size();
   const std::size_t M = T * C;
 
@@ -150,18 +143,38 @@ FDErrorSummary verify_jet_against_central_fd(
 
   for (std::size_t d = 0; d < D; ++d) {
     // 5-point O(h^4) central 1st derivative at h_grad = 5e-4 (~1e-12 accuracy):
-    r[d] = r0[d] + h_grad;       eval_fn(r.data(), tmp); std::copy(tmp.val_ptr(), tmp.val_ptr() + M, gp1.begin());
-    r[d] = r0[d] - h_grad;       eval_fn(r.data(), tmp); std::copy(tmp.val_ptr(), tmp.val_ptr() + M, gm1.begin());
-    r[d] = r0[d] + 2.0 * h_grad; eval_fn(r.data(), tmp); std::copy(tmp.val_ptr(), tmp.val_ptr() + M, gp2.begin());
-    r[d] = r0[d] - 2.0 * h_grad; eval_fn(r.data(), tmp); std::copy(tmp.val_ptr(), tmp.val_ptr() + M, gm2.begin());
+    r[d] = r0[d] + h_grad;
+    eval_fn(r.data(), tmp);
+    std::copy(tmp.val_ptr(), tmp.val_ptr() + M, gp1.begin());
+    r[d] = r0[d] - h_grad;
+    eval_fn(r.data(), tmp);
+    std::copy(tmp.val_ptr(), tmp.val_ptr() + M, gm1.begin());
+    r[d] = r0[d] + 2.0 * h_grad;
+    eval_fn(r.data(), tmp);
+    std::copy(tmp.val_ptr(), tmp.val_ptr() + M, gp2.begin());
+    r[d] = r0[d] - 2.0 * h_grad;
+    eval_fn(r.data(), tmp);
+    std::copy(tmp.val_ptr(), tmp.val_ptr() + M, gm2.begin());
 
     // 7-point O(h^6) central 2nd derivative at h_lap = 6e-3 (~1e-12 accuracy, zero roundoff blowup!):
-    r[d] = r0[d] + h_lap;       eval_fn(r.data(), tmp); std::copy(tmp.val_ptr(), tmp.val_ptr() + M, lp1.begin());
-    r[d] = r0[d] - h_lap;       eval_fn(r.data(), tmp); std::copy(tmp.val_ptr(), tmp.val_ptr() + M, lm1.begin());
-    r[d] = r0[d] + 2.0 * h_lap; eval_fn(r.data(), tmp); std::copy(tmp.val_ptr(), tmp.val_ptr() + M, lp2.begin());
-    r[d] = r0[d] - 2.0 * h_lap; eval_fn(r.data(), tmp); std::copy(tmp.val_ptr(), tmp.val_ptr() + M, lm2.begin());
-    r[d] = r0[d] + 3.0 * h_lap; eval_fn(r.data(), tmp); std::copy(tmp.val_ptr(), tmp.val_ptr() + M, lp3.begin());
-    r[d] = r0[d] - 3.0 * h_lap; eval_fn(r.data(), tmp); std::copy(tmp.val_ptr(), tmp.val_ptr() + M, lm3.begin());
+    r[d] = r0[d] + h_lap;
+    eval_fn(r.data(), tmp);
+    std::copy(tmp.val_ptr(), tmp.val_ptr() + M, lp1.begin());
+    r[d] = r0[d] - h_lap;
+    eval_fn(r.data(), tmp);
+    std::copy(tmp.val_ptr(), tmp.val_ptr() + M, lm1.begin());
+    r[d] = r0[d] + 2.0 * h_lap;
+    eval_fn(r.data(), tmp);
+    std::copy(tmp.val_ptr(), tmp.val_ptr() + M, lp2.begin());
+    r[d] = r0[d] - 2.0 * h_lap;
+    eval_fn(r.data(), tmp);
+    std::copy(tmp.val_ptr(), tmp.val_ptr() + M, lm2.begin());
+    r[d] = r0[d] + 3.0 * h_lap;
+    eval_fn(r.data(), tmp);
+    std::copy(tmp.val_ptr(), tmp.val_ptr() + M, lp3.begin());
+    r[d] = r0[d] - 3.0 * h_lap;
+    eval_fn(r.data(), tmp);
+    std::copy(tmp.val_ptr(), tmp.val_ptr() + M, lm3.begin());
 
     r[d] = r0[d];
 
@@ -170,10 +183,9 @@ FDErrorSummary verify_jet_against_central_fd(
     for (std::size_t m = 0; m < M; ++m) {
       const double g_fd = (-gp2[m] + 8.0 * gp1[m] - 8.0 * gm1[m] + gm2[m]) / (12.0 * h_grad);
       // 7-point O(h^6) stencil: (2*f(+-3h) - 27*f(+-2h) + 270*f(+-h) - 490*f(0)) / (180*h^2)
-      const double d2_fd = (2.0 * (lp3[m] + lm3[m])
-                          - 27.0 * (lp2[m] + lm2[m])
-                          + 270.0 * (lp1[m] + lm1[m])
-                          - 490.0 * f0[m]) * (inv_h2 / 180.0);
+      const double d2_fd =
+          (2.0 * (lp3[m] + lm3[m]) - 27.0 * (lp2[m] + lm2[m]) + 270.0 * (lp1[m] + lm1[m]) - 490.0 * f0[m]) *
+          (inv_h2 / 180.0);
       fd_lap[m] += d2_fd;
 
       const double scale = std::max(1.0, std::max(std::abs(g_exact[m]), std::abs(g_fd)));
@@ -189,8 +201,8 @@ FDErrorSummary verify_jet_against_central_fd(
     CHECK_CLOSE(lap_exact[m], fd_lap[m], tol, (std::string(name) + "::lap").c_str());
   }
 
-  std::printf("  [PASS] %-34s | max_grad_err = %.2e | max_lap_err = %.2e\n",
-              name, summary.max_grad_err, summary.max_lap_err);
+  std::printf("  [PASS] %-34s | max_grad_err = %.2e | max_lap_err = %.2e\n", name, summary.max_grad_err,
+              summary.max_lap_err);
   return summary;
 }
 
@@ -245,20 +257,21 @@ void test_linalg() {
     Tensor<double> A({5, 7}), B({9, 7}), C({5, 9});
     rng.fill_normal(A.data(), A.size());
     rng.fill_normal(B.data(), B.size());
-    linalg::gemm(A.matrix_view(), B.matrix_view(), C.matrix_view(),
-                 1.5, 0.0, linalg::Transpose::kNoTrans, linalg::Transpose::kTrans);
+    linalg::gemm(A.matrix_view(), B.matrix_view(), C.matrix_view(), 1.5, 0.0, linalg::Transpose::kNoTrans,
+                 linalg::Transpose::kTrans);
     for (std::size_t i = 0; i < 5; ++i) {
       for (std::size_t j = 0; j < 9; ++j) {
         double ref = 0.0;
-        for (std::size_t k = 0; k < 7; ++k) ref += 1.5 * A(i, k) * B(j, k);
+        for (std::size_t k = 0; k < 7; ++k)
+          ref += 1.5 * A(i, k) * B(j, k);
         CHECK_CLOSE(C(i, j), ref, 1e-13, "dgemm NT");
       }
     }
   }
 
   // 2b. slogdet & slogdet_and_inv across N = 1, 2, 3, 4, 8, 17, 36 + extreme underflow scaling!
-  for (std::size_t N : {std::size_t(1), std::size_t(2), std::size_t(3), std::size_t(4),
-                        std::size_t(8), std::size_t(17), std::size_t(36)}) {
+  for (std::size_t N : {std::size_t(1), std::size_t(2), std::size_t(3), std::size_t(4), std::size_t(8), std::size_t(17),
+                        std::size_t(36)}) {
     Tensor<double> A({N, N}), B({N, N}), AB({N, N}), A_inv({N, N}), I_chk({N, N});
     for (std::size_t i = 0; i < N * N; ++i) {
       A[i] = rng.normal();
@@ -293,8 +306,10 @@ void test_linalg() {
   {
     Tensor<double> A_tiny({2, 2}), A_tiny_inv({2, 2});
     const double s = 1e-200;
-    A_tiny(0, 0) = 3.0 * s; A_tiny(0, 1) = 1.0 * s;
-    A_tiny(1, 0) = 2.0 * s; A_tiny(1, 1) = 5.0 * s;
+    A_tiny(0, 0) = 3.0 * s;
+    A_tiny(0, 1) = 1.0 * s;
+    A_tiny(1, 0) = 2.0 * s;
+    A_tiny(1, 1) = 5.0 * s;
     const auto sd = linalg::slogdet_and_inv(A_tiny.matrix_view(), A_tiny_inv.matrix_view());
     CHECK_CLOSE(sd.sign, 1.0, 1e-15, "2x2 tiny sign");
     CHECK_CLOSE(sd.logabsdet, std::log(13.0) + 2.0 * std::log(s), 1e-12, "2x2 tiny logabsdet");
@@ -305,7 +320,8 @@ void test_linalg() {
   for (std::size_t N : {std::size_t(1), std::size_t(2), std::size_t(7), std::size_t(16)}) {
     Tensor<double> A({N, N}), A_inv({N, N});
     rng.fill_normal(A.data(), N * N);
-    for (std::size_t i = 0; i < N; ++i) A(i, i) += 2.5;
+    for (std::size_t i = 0; i < N; ++i)
+      A(i, i) += 2.5;
     auto sd0 = linalg::slogdet_and_inv(A.matrix_view(), A_inv.matrix_view(), &arena);
 
     // Chained single-electron row replacements:
@@ -321,7 +337,8 @@ void test_linalg() {
       const double r_upd = linalg::sherman_morrison_row_update(A_inv.matrix_view(), r_idx, new_row.data());
       CHECK_CLOSE(r_fast, r_upd, 1e-13, "SM row ratio vs update");
 
-      for (std::size_t j = 0; j < N; ++j) A(r_idx, j) = new_row[j];
+      for (std::size_t j = 0; j < N; ++j)
+        A(r_idx, j) = new_row[j];
       running_sign *= (r_upd >= 0.0 ? 1.0 : -1.0);
       running_logdet += std::log(std::abs(r_upd));
 
@@ -342,7 +359,8 @@ void test_linalg() {
     const double rc1 = linalg::sherman_morrison_col_ratio(A_inv.matrix_view(), c_idx, new_col.data());
     const double rc2 = linalg::sherman_morrison_col_update(A_inv.matrix_view(), c_idx, new_col.data());
     CHECK_CLOSE(rc1, rc2, 1e-13, "SM col ratio vs update");
-    for (std::size_t i = 0; i < N; ++i) A(i, c_idx) = new_col[i];
+    for (std::size_t i = 0; i < N; ++i)
+      A(i, c_idx) = new_col[i];
 
     std::vector<double> u(N), v(N);
     rng.fill_normal(u.data(), N, 0.0, 0.3);
@@ -368,13 +386,13 @@ void test_linalg() {
     Tensor<double> O({Nw, Np}), G({Nw, Nw}), B({Nw, 4}), X({Nw, 4}), Res({Nw, 4});
     rng.fill_normal(O.data(), O.size(), 0.0, 0.2);
     rng.fill_normal(B.data(), B.size());
-    linalg::gemm(O.matrix_view(), O.matrix_view(), G.matrix_view(),
-                 1.0, 0.0, linalg::Transpose::kNoTrans, linalg::Transpose::kTrans);
+    linalg::gemm(O.matrix_view(), O.matrix_view(), G.matrix_view(), 1.0, 0.0, linalg::Transpose::kNoTrans,
+                 linalg::Transpose::kTrans);
 
-    const int info = linalg::cholesky_solve(G.matrix_view(), B.matrix_view(), X.matrix_view(),
-                                            damping, &arena);
+    const int info = linalg::cholesky_solve(G.matrix_view(), B.matrix_view(), X.matrix_view(), damping, &arena);
     CHECK_TRUE(info == 0);
-    for (std::size_t i = 0; i < Nw; ++i) G(i, i) += damping;
+    for (std::size_t i = 0; i < Nw; ++i)
+      G(i, i) += damping;
     linalg::gemm(G.matrix_view(), X.matrix_view(), Res.matrix_view());
     for (std::size_t i = 0; i < B.size(); ++i) {
       CHECK_CLOSE(Res[i], B[i], 1e-11, "Cholesky multi-RHS residual");
@@ -403,10 +421,11 @@ void test_linalg() {
       }
     }
     CHECK_TRUE(linalg::eigh_symmetric(Sym.matrix_view(), w.data(), V.matrix_view(), &arena) == 0);
-    for (std::size_t i = 1; i < N; ++i) CHECK_TRUE(w[i] >= w[i - 1]);
+    for (std::size_t i = 1; i < N; ++i)
+      CHECK_TRUE(w[i] >= w[i - 1]);
     linalg::gemm(Sym.matrix_view(), V.matrix_view(), AV.matrix_view());
-    linalg::gemm(V.matrix_view(), V.matrix_view(), VtV.matrix_view(),
-                 1.0, 0.0, linalg::Transpose::kTrans, linalg::Transpose::kNoTrans);
+    linalg::gemm(V.matrix_view(), V.matrix_view(), VtV.matrix_view(), 1.0, 0.0, linalg::Transpose::kTrans,
+                 linalg::Transpose::kNoTrans);
     for (std::size_t i = 0; i < N; ++i) {
       for (std::size_t k = 0; k < N; ++k) {
         CHECK_CLOSE(AV(i, k), V(i, k) * w[k], 1e-12, "dsyevd A*V == V*diag(w)");
@@ -414,16 +433,18 @@ void test_linalg() {
       }
     }
 
-    for (auto [rows, cols] : {std::pair<std::size_t, std::size_t>{24, 10},
-                              std::pair<std::size_t, std::size_t>{10, 24}}) {
+    for (auto [rows, cols] :
+         {std::pair<std::size_t, std::size_t>{24, 10}, std::pair<std::size_t, std::size_t>{10, 24}}) {
       const std::size_t K = std::min(rows, cols);
       Tensor<double> A({rows, cols}), U({rows, K}), Vt({K, cols}), US({rows, K}), Rec({rows, cols});
       std::vector<double> S(K);
       rng.fill_normal(A.data(), A.size());
       CHECK_TRUE(linalg::svd_thin(A.matrix_view(), U.matrix_view(), S.data(), Vt.matrix_view(), &arena) == 0);
-      for (std::size_t k = 1; k < K; ++k) CHECK_TRUE(S[k] <= S[k - 1]);
+      for (std::size_t k = 1; k < K; ++k)
+        CHECK_TRUE(S[k] <= S[k - 1]);
       for (std::size_t i = 0; i < rows; ++i) {
-        for (std::size_t k = 0; k < K; ++k) US(i, k) = U(i, k) * S[k];
+        for (std::size_t k = 0; k < K; ++k)
+          US(i, k) = U(i, k) * S[k];
       }
       linalg::gemm(US.matrix_view(), Vt.matrix_view(), Rec.matrix_view());
       for (std::size_t i = 0; i < A.size(); ++i) {
@@ -466,62 +487,55 @@ void test_jets_finite_difference() {
     rng.fill_normal(b.data(), b.size(), 0.0, 0.3);
 
     verify_jet_against_central_fd("linear_jet [T=5, 12->9]", r0, T, C_out,
-        [&](const double* r, jet::JetView<double> out) {
-          jet::Jet<double> x(D, T, C, false);
-          build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, x);
-          jet::linear_jet(x, W.matrix_view(), b.data(), out);
-        });
+                                  [&](const double* r, jet::JetView<double> out) {
+                                    jet::Jet<double> x(D, T, C, false);
+                                    build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, x);
+                                    jet::linear_jet(x, W.matrix_view(), b.data(), out);
+                                  });
   }
 
   // 3b. Elementwise AVX-512 nonlinearities (including in-place aliasing!)
-  verify_jet_against_central_fd("tanh_jet (in-place)", r0, T, C,
-      [&](const double* r, jet::JetView<double> out) {
-        build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, out);
-        jet::tanh_jet(out, out);
-      });
+  verify_jet_against_central_fd("tanh_jet (in-place)", r0, T, C, [&](const double* r, jet::JetView<double> out) {
+    build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, out);
+    jet::tanh_jet(out, out);
+  });
 
-  verify_jet_against_central_fd("silu_jet (in-place)", r0, T, C,
-      [&](const double* r, jet::JetView<double> out) {
-        build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, out);
-        jet::silu_jet(out, out);
-      });
+  verify_jet_against_central_fd("silu_jet (in-place)", r0, T, C, [&](const double* r, jet::JetView<double> out) {
+    build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, out);
+    jet::silu_jet(out, out);
+  });
 
-  verify_jet_against_central_fd("gelu_jet", r0, T, C,
-      [&](const double* r, jet::JetView<double> out) {
-        jet::Jet<double> x(D, T, C, false);
-        build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, x);
-        jet::gelu_jet(x, out);
-      });
+  verify_jet_against_central_fd("gelu_jet", r0, T, C, [&](const double* r, jet::JetView<double> out) {
+    jet::Jet<double> x(D, T, C, false);
+    build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, x);
+    jet::gelu_jet(x, out);
+  });
 
-  verify_jet_against_central_fd("softplus_jet", r0, T, C,
-      [&](const double* r, jet::JetView<double> out) {
-        jet::Jet<double> x(D, T, C, false);
-        build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, x);
-        jet::softplus_jet(x, out);
-      });
+  verify_jet_against_central_fd("softplus_jet", r0, T, C, [&](const double* r, jet::JetView<double> out) {
+    jet::Jet<double> x(D, T, C, false);
+    build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, x);
+    jet::softplus_jet(x, out);
+  });
 
-  verify_jet_against_central_fd("exp_jet", r0, T, C,
-      [&](const double* r, jet::JetView<double> out) {
-        jet::Jet<double> x(D, T, C, false);
-        build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, x);
-        jet::exp_jet(x, out);
-      });
+  verify_jet_against_central_fd("exp_jet", r0, T, C, [&](const double* r, jet::JetView<double> out) {
+    jet::Jet<double> x(D, T, C, false);
+    build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, x);
+    jet::exp_jet(x, out);
+  });
 
-  verify_jet_against_central_fd("log_jet", r0, T, C,
-      [&](const double* r, jet::JetView<double> out) {
-        jet::Jet<double> x(D, T, C, false);
-        build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, x, 3.5);
-        jet::log_jet(x, out);
-      });
+  verify_jet_against_central_fd("log_jet", r0, T, C, [&](const double* r, jet::JetView<double> out) {
+    jet::Jet<double> x(D, T, C, false);
+    build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, x, 3.5);
+    jet::log_jet(x, out);
+  });
 
   // 3c. `mul_jet`, `matmul_jet`, `l2_norm_3d_jet`
-  verify_jet_against_central_fd("mul_jet", r0, T, C,
-      [&](const double* r, jet::JetView<double> out) {
-        jet::Jet<double> a(D, T, C, false), b(D, T, C, false);
-        build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, a);
-        build_curved_input_jet(r, D, T, C, W_curve_b, b_curve_b, b);
-        jet::mul_jet(a, b, out);
-      });
+  verify_jet_against_central_fd("mul_jet", r0, T, C, [&](const double* r, jet::JetView<double> out) {
+    jet::Jet<double> a(D, T, C, false), b(D, T, C, false);
+    build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, a);
+    build_curved_input_jet(r, D, T, C, W_curve_b, b_curve_b, b);
+    jet::mul_jet(a, b, out);
+  });
 
   {
     const std::size_t M_a = 4, K_ab = 6, N_b = 5;
@@ -532,13 +546,12 @@ void test_jets_finite_difference() {
     rng.fill_normal(ba.data(), ba.size(), 0.0, 0.2);
     rng.fill_normal(bb.data(), bb.size(), 0.0, 0.2);
 
-    verify_jet_against_central_fd("matmul_jet (A * B^T)", r0, M_a, N_b,
-        [&](const double* r, jet::JetView<double> out) {
-          jet::Jet<double> A(D, M_a, K_ab, false), B(D, N_b, K_ab, false);
-          build_curved_input_jet(r, D, M_a, K_ab, Wa, ba, A);
-          build_curved_input_jet(r, D, N_b, K_ab, Wb, bb, B);
-          jet::matmul_jet(A, B, linalg::Transpose::kTrans, 0.7, out, &arena);
-        });
+    verify_jet_against_central_fd("matmul_jet (A * B^T)", r0, M_a, N_b, [&](const double* r, jet::JetView<double> out) {
+      jet::Jet<double> A(D, M_a, K_ab, false), B(D, N_b, K_ab, false);
+      build_curved_input_jet(r, D, M_a, K_ab, Wa, ba, A);
+      build_curved_input_jet(r, D, N_b, K_ab, Wb, bb, B);
+      jet::matmul_jet(A, B, linalg::Transpose::kTrans, 0.7, out, &arena);
+    });
   }
 
   {
@@ -546,12 +559,11 @@ void test_jets_finite_difference() {
     std::vector<double> b3(Ne * 3);
     rng.fill_normal(W3.data(), W3.size(), 0.0, 0.3);
     rng.fill_normal(b3.data(), b3.size(), 0.8, 0.2);
-    verify_jet_against_central_fd("l2_norm_3d_jet", r0, Ne, 1,
-        [&](const double* r, jet::JetView<double> out) {
-          jet::Jet<double> v3(D, Ne, 3, false);
-          build_curved_input_jet(r, D, Ne, 3, W3, b3, v3, 1.5);
-          jet::l2_norm_3d_jet(v3, out);
-        });
+    verify_jet_against_central_fd("l2_norm_3d_jet", r0, Ne, 1, [&](const double* r, jet::JetView<double> out) {
+      jet::Jet<double> v3(D, Ne, 3, false);
+      build_curved_input_jet(r, D, Ne, 3, W3, b3, v3, 1.5);
+      jet::l2_norm_3d_jet(v3, out);
+    });
   }
 
   // 3d. `layernorm_jet` & `softmax_jet`
@@ -560,18 +572,17 @@ void test_jets_finite_difference() {
     rng.fill_normal(gamma.data(), C, 1.0, 0.25);
     rng.fill_normal(beta.data(), C, 0.0, 0.2);
     verify_jet_against_central_fd("layernorm_jet [T=5, C=12]", r0, T, C,
-        [&](const double* r, jet::JetView<double> out) {
-          jet::Jet<double> x(D, T, C, false);
-          build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, x);
-          jet::layernorm_jet(x, gamma.data(), beta.data(), 1e-5, out);
-        });
+                                  [&](const double* r, jet::JetView<double> out) {
+                                    jet::Jet<double> x(D, T, C, false);
+                                    build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, x);
+                                    jet::layernorm_jet(x, gamma.data(), beta.data(), 1e-5, out);
+                                  });
 
-    verify_jet_against_central_fd("softmax_jet [T=5, K=12]", r0, T, C,
-        [&](const double* r, jet::JetView<double> out) {
-          jet::Jet<double> x(D, T, C, false);
-          build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, x);
-          jet::softmax_jet(x, out);
-        });
+    verify_jet_against_central_fd("softmax_jet [T=5, K=12]", r0, T, C, [&](const double* r, jet::JetView<double> out) {
+      jet::Jet<double> x(D, T, C, false);
+      build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, x);
+      jet::softmax_jet(x, out);
+    });
   }
 
   // 3e. `attention_jet` (Multi-Head Self-Attention for Psiformer!)
@@ -587,13 +598,12 @@ void test_jets_finite_difference() {
     rng.fill_normal(Wout.data(), Wout.size(), 0.0, 0.35);
 
     verify_jet_against_central_fd("attention_jet [T=5, H=3, d=4]", r0, T, out_c,
-        [&](const double* r, jet::JetView<double> out) {
-          jet::Jet<double> x(D, T, C, false);
-          build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, x);
-          jet::attention_jet(x, x, x,
-                             Wq.matrix_view(), Wk.matrix_view(), Wv.matrix_view(), Wout.matrix_view(),
-                             H, dh, out, &arena);
-        });
+                                  [&](const double* r, jet::JetView<double> out) {
+                                    jet::Jet<double> x(D, T, C, false);
+                                    build_curved_input_jet(r, D, T, C, W_curve_a, b_curve_a, x);
+                                    jet::attention_jet(x, x, x, Wq.matrix_view(), Wk.matrix_view(), Wv.matrix_view(),
+                                                       Wout.matrix_view(), H, dh, out, &arena);
+                                  });
   }
 
   // 3f. `slater_slogdet_jet` across N = 1, 2, 4, 7 + Reverse-Mode Parameter VJP `A_bar = A^{-T}`!
@@ -602,19 +612,20 @@ void test_jets_finite_difference() {
     std::vector<double> b_orb(N_orb * N_orb);
     rng.fill_normal(W_orb.data(), W_orb.size(), 0.0, 0.25);
     rng.fill_normal(b_orb.data(), b_orb.size(), 0.0, 0.2);
-    for (std::size_t i = 0; i < N_orb; ++i) b_orb[i * N_orb + i] += 2.2;  // keep away from nodal 0
+    for (std::size_t i = 0; i < N_orb; ++i)
+      b_orb[i * N_orb + i] += 2.2;  // keep away from nodal 0
 
     const std::string label = "slater_slogdet_jet [N=" + std::to_string(N_orb) + "]";
-    verify_jet_against_central_fd(label.c_str(), r0, 1, 1,
-        [&](const double* r, jet::JetView<double> out) {
-          jet::Jet<double> A_jet(D, 1, N_orb * N_orb, false);
-          build_curved_input_jet(r, D, 1, N_orb * N_orb, W_orb, b_orb, A_jet);
-          jet::SlaterSlogdetJetOutput sd;
-          jet::slater_slogdet_jet(A_jet, N_orb, sd, &arena);
-          out.val_ptr()[0] = sd.logabsdet;
-          for (std::size_t d = 0; d < D; ++d) out.grad_ptr(d)[0] = sd.grad[d];
-          out.lap_ptr()[0] = sd.lap;
-        });
+    verify_jet_against_central_fd(label.c_str(), r0, 1, 1, [&](const double* r, jet::JetView<double> out) {
+      jet::Jet<double> A_jet(D, 1, N_orb * N_orb, false);
+      build_curved_input_jet(r, D, 1, N_orb * N_orb, W_orb, b_orb, A_jet);
+      jet::SlaterSlogdetJetOutput sd;
+      jet::slater_slogdet_jet(A_jet, N_orb, sd, &arena);
+      out.val_ptr()[0] = sd.logabsdet;
+      for (std::size_t d = 0; d < D; ++d)
+        out.grad_ptr(d)[0] = sd.grad[d];
+      out.lap_ptr()[0] = sd.lap;
+    });
 
     // Also verify reverse-mode VJP `grad_A_bar = d(ln|det A|)/dA == A^{-T}` to < 1e-11!
     jet::Jet<double> A_jet(D, 1, N_orb * N_orb, false);
@@ -628,10 +639,14 @@ void test_jets_finite_difference() {
     for (std::size_t i = 0; i < N_orb; ++i) {
       for (std::size_t j = 0; j < N_orb; ++j) {
         const double orig = A_mat(i, j);
-        A_mat(i, j) = orig + eps_p;       const double lp1 = linalg::slogdet(A_mat.matrix_view(), &arena).logabsdet;
-        A_mat(i, j) = orig - eps_p;       const double lm1 = linalg::slogdet(A_mat.matrix_view(), &arena).logabsdet;
-        A_mat(i, j) = orig + 2.0 * eps_p; const double lp2 = linalg::slogdet(A_mat.matrix_view(), &arena).logabsdet;
-        A_mat(i, j) = orig - 2.0 * eps_p; const double lm2 = linalg::slogdet(A_mat.matrix_view(), &arena).logabsdet;
+        A_mat(i, j) = orig + eps_p;
+        const double lp1 = linalg::slogdet(A_mat.matrix_view(), &arena).logabsdet;
+        A_mat(i, j) = orig - eps_p;
+        const double lm1 = linalg::slogdet(A_mat.matrix_view(), &arena).logabsdet;
+        A_mat(i, j) = orig + 2.0 * eps_p;
+        const double lp2 = linalg::slogdet(A_mat.matrix_view(), &arena).logabsdet;
+        A_mat(i, j) = orig - 2.0 * eps_p;
+        const double lm2 = linalg::slogdet(A_mat.matrix_view(), &arena).logabsdet;
         A_mat(i, j) = orig;
         const double fd_vjp = (-lp2 + 8.0 * lp1 - 8.0 * lm1 + lm2) / (12.0 * eps_p);
         CHECK_CLOSE(sd0.grad_A_bar(i, j), fd_vjp, 1e-11, "slater_slogdet_jet VJP A_bar");
@@ -652,23 +667,25 @@ void test_jets_finite_difference() {
       b_dets[k].resize(N_orb * N_orb);
       rng.fill_normal(W_dets[k].data(), W_dets[k].size(), 0.0, 0.25);
       rng.fill_normal(b_dets[k].data(), b_dets[k].size(), 0.0, 0.2);
-      for (std::size_t i = 0; i < N_orb; ++i) b_dets[k][i * N_orb + i] += 2.0 + 0.2 * k;
+      for (std::size_t i = 0; i < N_orb; ++i)
+        b_dets[k][i * N_orb + i] += 2.0 + 0.2 * k;
     }
 
     verify_jet_against_central_fd("logdet_matmul_jet [K=4 dets]", r0, 1, 1,
-        [&](const double* r, jet::JetView<double> out) {
-          std::vector<jet::SlaterSlogdetJetOutput> dets(K_det);
-          for (std::size_t k = 0; k < K_det; ++k) {
-            jet::Jet<double> Ak(D, 1, N_orb * N_orb, false);
-            build_curved_input_jet(r, D, 1, N_orb * N_orb, W_dets[k], b_dets[k], Ak);
-            jet::slater_slogdet_jet(Ak, N_orb, dets[k], &arena);
-          }
-          jet::SlaterSlogdetJetOutput total;
-          jet::logdet_matmul_jet(dets.data(), K_det, det_weights.data(), total);
-          out.val_ptr()[0] = total.logabsdet;
-          for (std::size_t d = 0; d < D; ++d) out.grad_ptr(d)[0] = total.grad[d];
-          out.lap_ptr()[0] = total.lap;
-        });
+                                  [&](const double* r, jet::JetView<double> out) {
+                                    std::vector<jet::SlaterSlogdetJetOutput> dets(K_det);
+                                    for (std::size_t k = 0; k < K_det; ++k) {
+                                      jet::Jet<double> Ak(D, 1, N_orb * N_orb, false);
+                                      build_curved_input_jet(r, D, 1, N_orb * N_orb, W_dets[k], b_dets[k], Ak);
+                                      jet::slater_slogdet_jet(Ak, N_orb, dets[k], &arena);
+                                    }
+                                    jet::SlaterSlogdetJetOutput total;
+                                    jet::logdet_matmul_jet(dets.data(), K_det, det_weights.data(), total);
+                                    out.val_ptr()[0] = total.logabsdet;
+                                    for (std::size_t d = 0; d < D; ++d)
+                                      out.grad_ptr(d)[0] = total.grad[d];
+                                    out.lap_ptr()[0] = total.lap;
+                                  });
   }
 
   // 3h. End-to-End Composed Mini-Psiformer Wavefunction Pipeline (`log|Psi(r)|`)!
@@ -688,63 +705,61 @@ void test_jets_finite_difference() {
     rng.fill_normal(ln2_g.data(), embed, 1.0, 0.1);
 
     // Ensure non-zero electron-nucleus distances at r0:
-    std::vector<double> r_mol = {
-        0.7, -0.3, 0.4,
-       -0.6,  0.8, 0.2,
-        0.3,  0.5, -0.9,
-       -0.5, -0.7, -0.4
-    };
+    std::vector<double> r_mol = {0.7, -0.3, 0.4, -0.6, 0.8, 0.2, 0.3, 0.5, -0.9, -0.5, -0.7, -0.4};
 
     verify_jet_against_central_fd("End-to-End Mini-Psiformer log|Psi|", r_mol, 1, 1,
-        [&](const double* r, jet::JetView<double> out) {
-          ArenaScope s(arena);
-          // 1. Coordinate jet [Ne, 3] + electron-origin distance [Ne, 1] -> concat [Ne, 4]
-          jet::JetView<double> r_jet = jet::make_arena_jet(arena, D, 1, D, true);
-          jet::seed_coordinates_jet(r, D, r_jet);
-          jet::JetView<double> r_tok = r_jet.reshape_tokens(Ne, 3);
-          jet::JetView<double> r_norm = jet::make_arena_jet(arena, D, Ne, 1, false);
-          jet::l2_norm_3d_jet(r_tok, r_norm);
+                                  [&](const double* r, jet::JetView<double> out) {
+                                    ArenaScope s(arena);
+                                    // 1. Coordinate jet [Ne, 3] + electron-origin distance [Ne, 1] -> concat [Ne, 4]
+                                    jet::JetView<double> r_jet = jet::make_arena_jet(arena, D, 1, D, true);
+                                    jet::seed_coordinates_jet(r, D, r_jet);
+                                    jet::JetView<double> r_tok = r_jet.reshape_tokens(Ne, 3);
+                                    jet::JetView<double> r_norm = jet::make_arena_jet(arena, D, Ne, 1, false);
+                                    jet::l2_norm_3d_jet(r_tok, r_norm);
 
-          jet::ConstJetView feats_in[2] = {r_tok, r_norm};
-          jet::JetView<double> feats = jet::make_arena_jet(arena, D, Ne, 4, false);
-          jet::concat_channels_jet(feats_in, 2, feats);
+                                    jet::ConstJetView feats_in[2] = {r_tok, r_norm};
+                                    jet::JetView<double> feats = jet::make_arena_jet(arena, D, Ne, 4, false);
+                                    jet::concat_channels_jet(feats_in, 2, feats);
 
-          // 2. Input embedding + SiLU
-          jet::JetView<double> h = jet::make_arena_jet(arena, D, Ne, embed, false);
-          jet::linear_jet(feats, W_in.matrix_view(), b_in.data(), h);
-          jet::silu_jet(h, h);
+                                    // 2. Input embedding + SiLU
+                                    jet::JetView<double> h = jet::make_arena_jet(arena, D, Ne, embed, false);
+                                    jet::linear_jet(feats, W_in.matrix_view(), b_in.data(), h);
+                                    jet::silu_jet(h, h);
 
-          // 3. Self-attention + residual + LayerNorm
-          jet::JetView<double> attn = jet::make_arena_jet(arena, D, Ne, embed, false);
-          jet::attention_jet(h, h, h, Wq.matrix_view(), Wk.matrix_view(), Wv.matrix_view(),
-                             Wout.matrix_view(), H, dh, attn, &arena);
-          jet::axpy_jet(1.0, attn, h);
-          jet::JetView<double> h_ln1 = jet::make_arena_jet(arena, D, Ne, embed, false);
-          jet::layernorm_jet(h, ln1_g.data(), ln1_b.data(), 1e-5, h_ln1);
+                                    // 3. Self-attention + residual + LayerNorm
+                                    jet::JetView<double> attn = jet::make_arena_jet(arena, D, Ne, embed, false);
+                                    jet::attention_jet(h, h, h, Wq.matrix_view(), Wk.matrix_view(), Wv.matrix_view(),
+                                                       Wout.matrix_view(), H, dh, attn, &arena);
+                                    jet::axpy_jet(1.0, attn, h);
+                                    jet::JetView<double> h_ln1 = jet::make_arena_jet(arena, D, Ne, embed, false);
+                                    jet::layernorm_jet(h, ln1_g.data(), ln1_b.data(), 1e-5, h_ln1);
 
-          // 4. MLP (Linear -> tanh -> Linear -> tanh) + residual + LayerNorm
-          jet::JetView<double> mlp1 = jet::make_arena_jet(arena, D, Ne, 24, false);
-          jet::JetView<double> mlp2 = jet::make_arena_jet(arena, D, Ne, embed, false);
-          jet::linear_jet(h_ln1, W_mlp1.matrix_view(), b_mlp1.data(), mlp1);
-          jet::tanh_jet(mlp1, mlp1);
-          jet::linear_jet(mlp1, W_mlp2.matrix_view(), b_mlp2.data(), mlp2);
-          jet::tanh_jet(mlp2, mlp2);
-          jet::axpy_jet(1.0, mlp2, h_ln1);
-          jet::JetView<double> h_ln2 = jet::make_arena_jet(arena, D, Ne, embed, false);
-          jet::layernorm_jet(h_ln1, ln2_g.data(), ln2_b.data(), 1e-5, h_ln2);
+                                    // 4. MLP (Linear -> tanh -> Linear -> tanh) + residual + LayerNorm
+                                    jet::JetView<double> mlp1 = jet::make_arena_jet(arena, D, Ne, 24, false);
+                                    jet::JetView<double> mlp2 = jet::make_arena_jet(arena, D, Ne, embed, false);
+                                    jet::linear_jet(h_ln1, W_mlp1.matrix_view(), b_mlp1.data(), mlp1);
+                                    jet::tanh_jet(mlp1, mlp1);
+                                    jet::linear_jet(mlp1, W_mlp2.matrix_view(), b_mlp2.data(), mlp2);
+                                    jet::tanh_jet(mlp2, mlp2);
+                                    jet::axpy_jet(1.0, mlp2, h_ln1);
+                                    jet::JetView<double> h_ln2 = jet::make_arena_jet(arena, D, Ne, embed, false);
+                                    jet::layernorm_jet(h_ln1, ln2_g.data(), ln2_b.data(), 1e-5, h_ln2);
 
-          // 5. Orbital head + isotropic exponential envelope exp(-0.5 * |r_i|) -> Slater slogdet!
-          jet::JetView<double> orb = jet::make_arena_jet(arena, D, Ne, Ne, false);
-          jet::linear_jet(h_ln2, W_orb.matrix_view(), b_orb.data(), orb);
-          // Add diagonal bias for strong conditioning:
-          for (std::size_t i = 0; i < Ne; ++i) orb.val_matrix()(i, i) += 1.5;
+                                    // 5. Orbital head + isotropic exponential envelope exp(-0.5 * |r_i|) -> Slater
+                                    // slogdet!
+                                    jet::JetView<double> orb = jet::make_arena_jet(arena, D, Ne, Ne, false);
+                                    jet::linear_jet(h_ln2, W_orb.matrix_view(), b_orb.data(), orb);
+                                    // Add diagonal bias for strong conditioning:
+                                    for (std::size_t i = 0; i < Ne; ++i)
+                                      orb.val_matrix()(i, i) += 1.5;
 
-          jet::SlaterSlogdetJetOutput sd;
-          jet::slater_slogdet_jet(orb.reshape_tokens(1, Ne * Ne), Ne, sd, &arena);
-          out.val_ptr()[0] = sd.logabsdet;
-          for (std::size_t d = 0; d < D; ++d) out.grad_ptr(d)[0] = sd.grad[d];
-          out.lap_ptr()[0] = sd.lap;
-        });
+                                    jet::SlaterSlogdetJetOutput sd;
+                                    jet::slater_slogdet_jet(orb.reshape_tokens(1, Ne * Ne), Ne, sd, &arena);
+                                    out.val_ptr()[0] = sd.logabsdet;
+                                    for (std::size_t d = 0; d < D; ++d)
+                                      out.grad_ptr(d)[0] = sd.grad[d];
+                                    out.lap_ptr()[0] = sd.lap;
+                                  });
   }
 }
 
@@ -796,8 +811,8 @@ void test_rng_and_parallel() {
     r1.random_so3(R);
     Tensor<double> Rm({3, 3}), RtR({3, 3});
     std::copy(R, R + 9, Rm.data());
-    linalg::gemm(Rm.matrix_view(), Rm.matrix_view(), RtR.matrix_view(),
-                 1.0, 0.0, linalg::Transpose::kTrans, linalg::Transpose::kNoTrans);
+    linalg::gemm(Rm.matrix_view(), Rm.matrix_view(), RtR.matrix_view(), 1.0, 0.0, linalg::Transpose::kTrans,
+                 linalg::Transpose::kNoTrans);
     for (std::size_t i = 0; i < 3; ++i) {
       for (std::size_t j = 0; j < 3; ++j) {
         CHECK_CLOSE(RtR(i, j), (i == j) ? 1.0 : 0.0, 1e-14, "SO(3) orthogonality");
@@ -813,19 +828,19 @@ void test_rng_and_parallel() {
     MatrixView<double> A = make_arena_matrix<double>(arena, 6, 6, false);
     MatrixView<double> A_inv = make_arena_matrix<double>(arena, 6, 6, false);
     rng.fill_normal(A.data(), 36);
-    for (std::size_t i = 0; i < 6; ++i) A(i, i) += 3.0 + 0.01 * static_cast<double>(w);
+    for (std::size_t i = 0; i < 6; ++i)
+      A(i, i) += 3.0 + 0.01 * static_cast<double>(w);
     const auto sd = linalg::slogdet_and_inv(A, A_inv, &arena);
     return sd.logabsdet;
   };
   auto sum_op = [](double a, double b) { return a + b; };
 
-  const double sum_1t = parallel_reduce_walkers<double>(
-      num_walkers, 2026ULL, 5ULL, 0.0, walker_job, sum_op, global_arena_pool(), 1);
-  const double sum_8t = parallel_reduce_walkers<double>(
-      num_walkers, 2026ULL, 5ULL, 0.0, walker_job, sum_op, global_arena_pool(), 8);
-  const double sum_max = parallel_reduce_walkers<double>(
-      num_walkers, 2026ULL, 5ULL, 0.0, walker_job, sum_op, global_arena_pool(),
-      std::min(56, max_threads()));
+  const double sum_1t =
+      parallel_reduce_walkers<double>(num_walkers, 2026ULL, 5ULL, 0.0, walker_job, sum_op, global_arena_pool(), 1);
+  const double sum_8t =
+      parallel_reduce_walkers<double>(num_walkers, 2026ULL, 5ULL, 0.0, walker_job, sum_op, global_arena_pool(), 8);
+  const double sum_max = parallel_reduce_walkers<double>(num_walkers, 2026ULL, 5ULL, 0.0, walker_job, sum_op,
+                                                         global_arena_pool(), std::min(56, max_threads()));
 
   CHECK_TRUE(sum_1t == sum_8t);
   CHECK_TRUE(sum_1t == sum_max);
@@ -848,10 +863,14 @@ double verify_vjp_vector_fd(const char* name,
   double max_err = 0.0;
   for (std::size_t i = 0; i < vec.size(); ++i) {
     const double orig = vec[i];
-    vec[i] = orig + h;       const double fp1 = scalar_loss_fn();
-    vec[i] = orig - h;       const double fm1 = scalar_loss_fn();
-    vec[i] = orig + 2.0 * h; const double fp2 = scalar_loss_fn();
-    vec[i] = orig - 2.0 * h; const double fm2 = scalar_loss_fn();
+    vec[i] = orig + h;
+    const double fp1 = scalar_loss_fn();
+    vec[i] = orig - h;
+    const double fm1 = scalar_loss_fn();
+    vec[i] = orig + 2.0 * h;
+    const double fp2 = scalar_loss_fn();
+    vec[i] = orig - 2.0 * h;
+    const double fm2 = scalar_loss_fn();
     vec[i] = orig;
 
     const double g_fd = (-fp2 + 8.0 * fp1 - 8.0 * fm1 + fm2) / (12.0 * h);
@@ -884,8 +903,7 @@ class TestKfacCollector final : public ferminet::KfacBlockAccumulator {
                         bool has_bias,
                         ConstMatrixView dY_re,
                         ConstMatrixView dY_im) override {
-    vjp::accumulate_kronecker_stats(X, has_bias, dY_re, dY_im,
-                                    A[block_idx].matrix_view(), G[block_idx].matrix_view(),
+    vjp::accumulate_kronecker_stats(X, has_bias, dY_re, dY_im, A[block_idx].matrix_view(), G[block_idx].matrix_view(),
                                     1.0, 2.0);
   }
 
@@ -951,18 +969,12 @@ class MockNeuralSlaterWavefunction final : public ferminet::Wavefunction {
   std::size_t num_params() const noexcept override { return theta_.size(); }
   const std::vector<ferminet::ParamBlockMeta>& param_blocks() const noexcept override { return blocks_; }
 
-  void get_params(double* out) const override {
-    std::copy(theta_.begin(), theta_.end(), out);
-  }
-  void set_params(const double* in) override {
-    std::copy(in, in + theta_.size(), theta_.begin());
-  }
+  void get_params(double* out) const override { std::copy(theta_.begin(), theta_.end(), out); }
+  void set_params(const double* in) override { std::copy(in, in + theta_.size(), theta_.begin()); }
 
   ConstMatrixView w1() const noexcept { return ConstMatrixView(theta_.data(), 3, hidden_); }
   const double* b1() const noexcept { return theta_.data() + 3 * hidden_; }
-  ConstMatrixView w2() const noexcept {
-    return ConstMatrixView(theta_.data() + 3 * hidden_ + hidden_, hidden_, ne_);
-  }
+  ConstMatrixView w2() const noexcept { return ConstMatrixView(theta_.data() + 3 * hidden_ + hidden_, hidden_, ne_); }
 
   ferminet::PsiVal eval_log_psi(ConstMatrixView R, Arena& arena) const override {
     ArenaScope scope(arena);
@@ -976,7 +988,8 @@ class MockNeuralSlaterWavefunction final : public ferminet::Wavefunction {
       }
     }
     linalg::gemm(h, w2(), A);
-    for (std::size_t i = 0; i < ne_; ++i) A(i, i) += 2.0;
+    for (std::size_t i = 0; i < ne_; ++i)
+      A(i, i) += 2.0;
     const auto sd = linalg::slogdet(A, &arena);
     return ferminet::PsiVal{sd.sign, sd.logabsdet, false};
   }
@@ -1012,7 +1025,8 @@ class MockNeuralSlaterWavefunction final : public ferminet::Wavefunction {
 
     jet::JetView<double> orb_jet = jet::make_arena_jet(arena, D, ne_, ne_, false);
     jet::linear_jet(h_jet, w2(), nullptr, orb_jet);
-    for (std::size_t i = 0; i < ne_; ++i) orb_jet.val_matrix()(i, i) += 2.0;
+    for (std::size_t i = 0; i < ne_; ++i)
+      orb_jet.val_matrix()(i, i) += 2.0;
 
     jet::SlaterSlogdetJetOutput sd;
     jet::slater_slogdet_jet(orb_jet.reshape_tokens(1, ne_ * ne_), ne_, sd, &arena);
@@ -1042,7 +1056,8 @@ class MockNeuralSlaterWavefunction final : public ferminet::Wavefunction {
       }
     }
     linalg::gemm(h, w2(), A);
-    for (std::size_t i = 0; i < ne_; ++i) A(i, i) += 2.0;
+    for (std::size_t i = 0; i < ne_; ++i)
+      A(i, i) += 2.0;
 
     std::memset(dtheta_log_abs_out, 0, theta_.size() * sizeof(double));
     MatrixView<double> dW1(dtheta_log_abs_out, 3, hidden_);
@@ -1088,16 +1103,12 @@ void test_vjp_and_shared_interfaces() {
 
     Tensor<double> dX({T, Ci}), dW({Ci, Co});
     std::vector<double> db(Co, 0.0);
-    vjp::linear_vjp(ConstMatrixView(x_vec.data(), T, Ci),
-                    ConstMatrixView(w_vec.data(), Ci, Co),
-                    ConstMatrixView(dy_vec.data(), T, Co),
-                    dX.matrix_view(), dW.matrix_view(), db.data(),
-                    false, false);
+    vjp::linear_vjp(ConstMatrixView(x_vec.data(), T, Ci), ConstMatrixView(w_vec.data(), Ci, Co),
+                    ConstMatrixView(dy_vec.data(), T, Co), dX.matrix_view(), dW.matrix_view(), db.data(), false, false);
 
     auto loss_fn = [&]() {
       Tensor<double> Y({T, Co});
-      linalg::gemm(ConstMatrixView(x_vec.data(), T, Ci),
-                   ConstMatrixView(w_vec.data(), Ci, Co), Y.matrix_view());
+      linalg::gemm(ConstMatrixView(x_vec.data(), T, Ci), ConstMatrixView(w_vec.data(), Ci, Co), Y.matrix_view());
       double L = 0.0;
       for (std::size_t t = 0; t < T; ++t) {
         for (std::size_t c = 0; c < Co; ++c) {
@@ -1118,21 +1129,25 @@ void test_vjp_and_shared_interfaces() {
     std::vector<double> x(N), dy(N), dx(N), dx2(N), y_tanh(N);
     rng.fill_normal(x.data(), N, 0.0, 0.9);
     rng.fill_normal(dy.data(), N, 0.0, 0.7);
-    for (std::size_t i = 0; i < N; ++i) y_tanh[i] = std::tanh(x[i]);
+    for (std::size_t i = 0; i < N; ++i)
+      y_tanh[i] = std::tanh(x[i]);
 
     vjp::tanh_vjp(x.data(), dy.data(), dx.data(), N);
     vjp::tanh_vjp_from_output(y_tanh.data(), dy.data(), dx2.data(), N);
-    for (std::size_t i = 0; i < N; ++i) CHECK_CLOSE(dx[i], dx2[i], 1e-15, "tanh_vjp vs output");
+    for (std::size_t i = 0; i < N; ++i)
+      CHECK_CLOSE(dx[i], dx2[i], 1e-15, "tanh_vjp vs output");
     const double e_tanh = verify_vjp_vector_fd("tanh_vjp", x, dx.data(), [&]() {
       double s = 0.0;
-      for (std::size_t i = 0; i < N; ++i) s += dy[i] * std::tanh(x[i]);
+      for (std::size_t i = 0; i < N; ++i)
+        s += dy[i] * std::tanh(x[i]);
       return s;
     });
 
     vjp::silu_vjp(x.data(), dy.data(), dx.data(), N);
     const double e_silu = verify_vjp_vector_fd("silu_vjp", x, dx.data(), [&]() {
       double s = 0.0;
-      for (std::size_t i = 0; i < N; ++i) s += dy[i] * (x[i] / (1.0 + std::exp(-x[i])));
+      for (std::size_t i = 0; i < N; ++i)
+        s += dy[i] * (x[i] / (1.0 + std::exp(-x[i])));
       return s;
     });
 
@@ -1157,12 +1172,13 @@ void test_vjp_and_shared_interfaces() {
     vjp::exp_vjp(x.data(), dy.data(), dx.data(), N);
     const double e_exp = verify_vjp_vector_fd("exp_vjp", x, dx.data(), [&]() {
       double s = 0.0;
-      for (std::size_t i = 0; i < N; ++i) s += dy[i] * std::exp(x[i]);
+      for (std::size_t i = 0; i < N; ++i)
+        s += dy[i] * std::exp(x[i]);
       return s;
     });
 
-    std::printf("  [PASS] elementwise VJPs (tanh=%.2e, silu=%.2e, gelu=%.2e, softplus=%.2e, exp=%.2e)\n",
-                e_tanh, e_silu, e_gelu, e_sp, e_exp);
+    std::printf("  [PASS] elementwise VJPs (tanh=%.2e, silu=%.2e, gelu=%.2e, softplus=%.2e, exp=%.2e)\n", e_tanh,
+                e_silu, e_gelu, e_sp, e_exp);
   }
 
   // 5c. `layernorm_vjp` & `softmax_vjp`
@@ -1175,9 +1191,8 @@ void test_vjp_and_shared_interfaces() {
     rng.fill_normal(dy.data(), dy.size(), 0.0, 0.5);
 
     Tensor<double> dX({T, C});
-    vjp::layernorm_vjp(ConstMatrixView(x.data(), T, C), gamma.data(), 1e-5,
-                       ConstMatrixView(dy.data(), T, C), dX.matrix_view(),
-                       dgamma.data(), dbeta.data(), false, false);
+    vjp::layernorm_vjp(ConstMatrixView(x.data(), T, C), gamma.data(), 1e-5, ConstMatrixView(dy.data(), T, C),
+                       dX.matrix_view(), dgamma.data(), dbeta.data(), false, false);
 
     auto ln_loss = [&]() {
       jet::Jet<double> in_j(1, T, C, true), out_j(1, T, C, true);
@@ -1190,16 +1205,14 @@ void test_vjp_and_shared_interfaces() {
     const double elb = verify_vjp_vector_fd("layernorm_vjp::dbeta", beta, dbeta.data(), ln_loss);
 
     Tensor<double> dS({T, C});
-    vjp::softmax_vjp(ConstMatrixView(x.data(), T, C),
-                     ConstMatrixView(dy.data(), T, C), dS.matrix_view(), false);
+    vjp::softmax_vjp(ConstMatrixView(x.data(), T, C), ConstMatrixView(dy.data(), T, C), dS.matrix_view(), false);
     const double esm = verify_vjp_vector_fd("softmax_vjp::dS", x, dS.data(), [&]() {
       jet::Jet<double> in_j(1, T, C, true), out_j(1, T, C, true);
       std::copy(x.begin(), x.end(), in_j.val_ptr());
       jet::softmax_jet(in_j, out_j);
       return linalg::dot(T * C, dy.data(), out_j.val_ptr());
     });
-    std::printf("  [PASS] layernorm_vjp (dX=%.2e, dgamma=%.2e, dbeta=%.2e) & softmax_vjp (%.2e)\n",
-                elx, elg, elb, esm);
+    std::printf("  [PASS] layernorm_vjp (dX=%.2e, dgamma=%.2e, dbeta=%.2e) & softmax_vjp (%.2e)\n", elx, elg, elb, esm);
   }
 
   // 5d. `attention_vjp` (Self-Attention with aliased `dX` + all 4 weight matrices `W_q, W_k, W_v, W_out`)
@@ -1207,30 +1220,24 @@ void test_vjp_and_shared_interfaces() {
     const std::size_t T = 5, C = 8, H = 2, dh = 4, Co = 6;
     const std::size_t qkv_d = H * dh;
     std::vector<double> x(T * C), wq(C * qkv_d), wk(C * qkv_d), wv(C * qkv_d), wout(qkv_d * Co), dout(T * Co);
-    for (auto* v : {&x, &wq, &wk, &wv, &wout, &dout}) rng.fill_normal(v->data(), v->size(), 0.0, 0.4);
+    for (auto* v : {&x, &wq, &wk, &wv, &wout, &dout})
+      rng.fill_normal(v->data(), v->size(), 0.0, 0.4);
 
     Tensor<double> dX({T, C}), dWq({C, qkv_d}), dWk({C, qkv_d}), dWv({C, qkv_d}), dWout({qkv_d, Co});
     ConstMatrixView Xv(x.data(), T, C);
-    vjp::attention_vjp(Xv, Xv, Xv,
-                       ConstMatrixView(wq.data(), C, qkv_d),
-                       ConstMatrixView(wk.data(), C, qkv_d),
-                       ConstMatrixView(wv.data(), C, qkv_d),
-                       ConstMatrixView(wout.data(), qkv_d, Co),
-                       ConstMatrixView(dout.data(), T, Co),
-                       H, dh,
-                       dX.matrix_view(), dX.matrix_view(), dX.matrix_view(),  // aliased self-attention!
-                       dWq.matrix_view(), dWk.matrix_view(), dWv.matrix_view(), dWout.matrix_view(),
-                       &arena, false, false);
+    vjp::attention_vjp(Xv, Xv, Xv, ConstMatrixView(wq.data(), C, qkv_d), ConstMatrixView(wk.data(), C, qkv_d),
+                       ConstMatrixView(wv.data(), C, qkv_d), ConstMatrixView(wout.data(), qkv_d, Co),
+                       ConstMatrixView(dout.data(), T, Co), H, dh, dX.matrix_view(), dX.matrix_view(),
+                       dX.matrix_view(),  // aliased self-attention!
+                       dWq.matrix_view(), dWk.matrix_view(), dWv.matrix_view(), dWout.matrix_view(), &arena, false,
+                       false);
 
     auto attn_loss = [&]() {
       jet::Jet<double> in_j(1, T, C, true), out_j(1, T, Co, true);
       std::copy(x.begin(), x.end(), in_j.val_ptr());
-      jet::attention_jet(in_j, in_j, in_j,
-                         ConstMatrixView(wq.data(), C, qkv_d),
-                         ConstMatrixView(wk.data(), C, qkv_d),
-                         ConstMatrixView(wv.data(), C, qkv_d),
-                         ConstMatrixView(wout.data(), qkv_d, Co),
-                         H, dh, out_j, &arena);
+      jet::attention_jet(in_j, in_j, in_j, ConstMatrixView(wq.data(), C, qkv_d), ConstMatrixView(wk.data(), C, qkv_d),
+                         ConstMatrixView(wv.data(), C, qkv_d), ConstMatrixView(wout.data(), qkv_d, Co), H, dh, out_j,
+                         &arena);
       return linalg::dot(T * Co, dout.data(), out_j.val_ptr());
     };
     const double eax = verify_vjp_vector_fd("attention_vjp::dX(self)", x, dX.data(), attn_loss);
@@ -1238,8 +1245,8 @@ void test_vjp_and_shared_interfaces() {
     const double eak = verify_vjp_vector_fd("attention_vjp::dWk", wk, dWk.data(), attn_loss);
     const double eav = verify_vjp_vector_fd("attention_vjp::dWv", wv, dWv.data(), attn_loss);
     const double eao = verify_vjp_vector_fd("attention_vjp::dWout", wout, dWout.data(), attn_loss);
-    std::printf("  [PASS] attention_vjp self-attention (dX=%.2e, dWq=%.2e, dWk=%.2e, dWv=%.2e, dWo=%.2e)\n",
-                eax, eaq, eak, eav, eao);
+    std::printf("  [PASS] attention_vjp self-attention (dX=%.2e, dWq=%.2e, dWk=%.2e, dWv=%.2e, dWo=%.2e)\n", eax, eaq,
+                eak, eav, eao);
   }
 
   // 5e. `slater_slogdet_vjp` & `logdet_matmul_vjp`
@@ -1247,7 +1254,8 @@ void test_vjp_and_shared_interfaces() {
     const std::size_t N = 5;
     std::vector<double> a_vec(N * N);
     rng.fill_normal(a_vec.data(), N * N, 0.0, 0.4);
-    for (std::size_t i = 0; i < N; ++i) a_vec[i * N + i] += 2.2;
+    for (std::size_t i = 0; i < N; ++i)
+      a_vec[i * N + i] += 2.2;
 
     Tensor<double> dA({N, N});
     vjp::slater_slogdet_vjp(ConstMatrixView(a_vec.data(), N, N), -1.75, dA.matrix_view(), &arena, false);
@@ -1259,32 +1267,26 @@ void test_vjp_and_shared_interfaces() {
     std::vector<double> logdets = {1.2, 0.8, 1.5, 0.4};
     std::vector<double> weights = {0.7, 0.5, 0.9, -0.3};
     std::vector<double> dl(4, 0.0), dw(4, 0.0);
-    vjp::logdet_matmul_vjp(signs.data(), logdets.data(), 4, weights.data(), 2.3,
-                           dl.data(), dw.data(), false);
+    vjp::logdet_matmul_vjp(signs.data(), logdets.data(), 4, weights.data(), 2.3, dl.data(), dw.data(), false);
     auto ldm_loss = [&]() {
       double d_unused[4];
-      const auto r = vjp::logdet_matmul_vjp(signs.data(), logdets.data(), 4, weights.data(),
-                                            1.0, d_unused, nullptr, false);
+      const auto r =
+          vjp::logdet_matmul_vjp(signs.data(), logdets.data(), 4, weights.data(), 1.0, d_unused, nullptr, false);
       return 2.3 * r.logabsdet;
     };
     const double eldl = verify_vjp_vector_fd("logdet_matmul_vjp::d_logdet", logdets, dl.data(), ldm_loss);
     const double eldw = verify_vjp_vector_fd("logdet_matmul_vjp::d_weights", weights, dw.data(), ldm_loss);
-    std::printf("  [PASS] slater_slogdet_vjp (%.2e) & logdet_matmul_vjp (dl=%.2e, dw=%.2e)\n",
-                esd, eldl, eldw);
+    std::printf("  [PASS] slater_slogdet_vjp (%.2e) & logdet_matmul_vjp (dl=%.2e, dw=%.2e)\n", esd, eldl, eldw);
   }
 
   // 5f. `SystemSpec`, `LatticeSpec`, & End-to-End `ferminet::Wavefunction` Interface Verification
   {
-    const double lat[9] = {
-        4.2, 0.5, 0.1,
-        0.2, 3.9, -0.3,
-       -0.1, 0.4, 4.5
-    };
+    const double lat[9] = {4.2, 0.5, 0.1, 0.2, 3.9, -0.3, -0.1, 0.4, 4.5};
     const auto pbc = ferminet::LatticeSpec::from_lattice(lat);
     CHECK_TRUE(pbc.enabled && pbc.volume > 50.0);
     Tensor<double> prod({3, 3});
-    linalg::gemm(ConstMatrixView(pbc.lattice.data(), 3, 3),
-                 ConstMatrixView(pbc.inv_lattice.data(), 3, 3), prod.matrix_view());
+    linalg::gemm(ConstMatrixView(pbc.lattice.data(), 3, 3), ConstMatrixView(pbc.inv_lattice.data(), 3, 3),
+                 prod.matrix_view());
     for (std::size_t i = 0; i < 3; ++i) {
       for (std::size_t j = 0; j < 3; ++j) {
         CHECK_CLOSE(prod(i, j), (i == j) ? 1.0 : 0.0, 1e-14, "Lattice * inv_lattice == I");
@@ -1292,8 +1294,7 @@ void test_vjp_and_shared_interfaces() {
     }
 
     ferminet::SystemSpec sys;
-    sys.atoms = {ferminet::Atom("Li", 3, {0.0, 0.0, 0.0}),
-                 ferminet::Atom("H",  1, {0.0, 0.0, 3.015})};
+    sys.atoms = {ferminet::Atom("Li", 3, {0.0, 0.0, 0.0}), ferminet::Atom("H", 1, {0.0, 0.0, 3.015})};
     const int fails_before = g_failures;
     sys.nspins = {2, 2};
     CHECK_TRUE(sys.num_electrons() == 4 && sys.coord_dim() == 12 && sys.num_atoms() == 2);
@@ -1314,8 +1315,11 @@ void test_vjp_and_shared_interfaces() {
     for (std::size_t e = 0; e < 4; ++e) {
       double* Le = L_blocks.data() + 9 * e;
       Le[0] = 0.8 + 0.05 * e;
-      Le[3] = 0.12; Le[4] = 0.75;
-      Le[6] = -0.08; Le[7] = 0.10; Le[8] = 0.90;
+      Le[3] = 0.12;
+      Le[4] = 0.75;
+      Le[6] = -0.08;
+      Le[7] = 0.10;
+      Le[8] = 0.90;
     }
     std::vector<double> g_tilde(12, 0.0);
     const auto ph_jet = wf.eval_jet(R.matrix_view(), g_tilde.data(), nullptr, arena, L_blocks.data());
@@ -1327,15 +1331,16 @@ void test_vjp_and_shared_interfaces() {
       for (std::size_t b = 0; b < 3; ++b) {
         auto eval_shift = [&](double step) {
           Tensor<double> Rs = R;
-          for (std::size_t a = 0; a < 3; ++a) Rs(e, a) += Le[3 * a + b] * step;
+          for (std::size_t a = 0; a < 3; ++a)
+            Rs(e, a) += Le[3 * a + b] * step;
           return wf.eval_log_psi(Rs.matrix_view(), arena).log_abs;
         };
         const double fp1 = eval_shift(+h_y), fm1 = eval_shift(-h_y);
         const double fp2 = eval_shift(+2.0 * h_y), fm2 = eval_shift(-2.0 * h_y);
         fd_ph_lap += (-fp2 + 16.0 * fp1 - 30.0 * p0.log_abs + 16.0 * fm1 - fm2) / (12.0 * h_y * h_y);
 
-        const double g_fd_y = (eval_shift(+2e-4) * 8.0 - eval_shift(-2e-4) * 8.0
-                              - eval_shift(+4e-4) + eval_shift(-4e-4)) / (12.0 * 2e-4);
+        const double g_fd_y =
+            (eval_shift(+2e-4) * 8.0 - eval_shift(-2e-4) * 8.0 - eval_shift(+4e-4) + eval_shift(-4e-4)) / (12.0 * 2e-4);
         CHECK_CLOSE(g_tilde[3 * e + b], g_fd_y, 1e-11, "Wavefunction PH L^T * grad");
       }
     }
@@ -1350,11 +1355,10 @@ void test_vjp_and_shared_interfaces() {
     const auto pg_psi = wf.eval_param_grad(R.matrix_view(), dtheta.data(), nullptr, arena, &kfac_col);
     CHECK_CLOSE(pg_psi.log_abs, p0.log_abs, 1e-14, "eval_param_grad primal");
 
-    const double ep_err = verify_vjp_vector_fd("Wavefunction::eval_param_grad", theta, dtheta.data(),
-        [&]() {
-          wf.set_params(theta.data());
-          return wf.eval_log_psi(R.matrix_view(), arena).log_abs;
-        });
+    const double ep_err = verify_vjp_vector_fd("Wavefunction::eval_param_grad", theta, dtheta.data(), [&]() {
+      wf.set_params(theta.data());
+      return wf.eval_log_psi(R.matrix_view(), arena).log_abs;
+    });
     wf.set_params(theta.data());
 
     // Check KFAC A[0] bottom-right bias entry == 1.0 (factor 1 on A) and G[1] > 0 (factor 2 on G):
@@ -1366,12 +1370,13 @@ void test_vjp_and_shared_interfaces() {
     const double new_r1[3] = {0.25, -0.4, 0.6};
     const auto r_se = wf.ratio_single_electron(*se_state, 1, new_r1, arena);
     wf.accept_single_electron(*se_state, 1, new_r1, arena);
-    CHECK_CLOSE(se_state->current_psi.log_abs - p0.log_abs, r_se.log_abs, 1e-14,
-                "SingleElectron ratio vs accept");
+    CHECK_CLOSE(se_state->current_psi.log_abs - p0.log_abs, r_se.log_abs, 1e-14, "SingleElectron ratio vs accept");
 
     if (g_failures == fails_before) {
-      std::printf("  [PASS] Wavefunction eval_param_grad (err=%.2e), KFAC (1,2) collector, "
-                  "1-pass Cholesky PH, & single-electron hooks\n", ep_err);
+      std::printf(
+          "  [PASS] Wavefunction eval_param_grad (err=%.2e), KFAC (1,2) collector, "
+          "1-pass Cholesky PH, & single-electron hooks\n",
+          ep_err);
     }
   }
 }
@@ -1393,7 +1398,8 @@ void run_microbenchmarks() {
 
   Tensor<double> W({C, C}), Wq({C, C}), Wk({C, C}), Wv({C, C}), Wout({C, C});
   std::vector<double> bias(C);
-  for (auto* m : {&W, &Wq, &Wk, &Wv, &Wout}) rng.fill_normal(m->data(), m->size(), 0.0, 0.1);
+  for (auto* m : {&W, &Wq, &Wk, &Wv, &Wout})
+    rng.fill_normal(m->data(), m->size(), 0.0, 0.1);
   rng.fill_normal(bias.data(), C, 0.0, 0.1);
 
   jet::Jet<double> x(D, Ne, C, false), y(D, Ne, C, false);
@@ -1405,8 +1411,8 @@ void run_microbenchmarks() {
     for (int i = 0; i < 20; ++i) {
       jet::linear_jet(x, W.matrix_view(), bias.data(), y);
       jet::silu_jet(y, y);
-      jet::attention_jet(x, x, x, Wq.matrix_view(), Wk.matrix_view(), Wv.matrix_view(),
-                         Wout.matrix_view(), H, dh, y, &arena);
+      jet::attention_jet(x, x, x, Wq.matrix_view(), Wk.matrix_view(), Wv.matrix_view(), Wout.matrix_view(), H, dh, y,
+                         &arena);
     }
 
     constexpr int kIters = 500;
@@ -1416,8 +1422,7 @@ void run_microbenchmarks() {
     }
     double us_linear = std::chrono::duration<double, std::micro>(Clock::now() - t0).count() / kIters;
     const double gflops_linear =
-        (2.0 * static_cast<double>((D + 2) * Ne) * static_cast<double>(C) * static_cast<double>(C))
-        / (us_linear * 1e3);
+        (2.0 * static_cast<double>((D + 2) * Ne) * static_cast<double>(C) * static_cast<double>(C)) / (us_linear * 1e3);
 
     t0 = Clock::now();
     for (int i = 0; i < kIters; ++i) {
@@ -1428,14 +1433,15 @@ void run_microbenchmarks() {
     constexpr int kAttnIters = 200;
     t0 = Clock::now();
     for (int i = 0; i < kAttnIters; ++i) {
-      jet::attention_jet(x, x, x, Wq.matrix_view(), Wk.matrix_view(), Wv.matrix_view(),
-                         Wout.matrix_view(), H, dh, y, &arena);
+      jet::attention_jet(x, x, x, Wq.matrix_view(), Wk.matrix_view(), Wv.matrix_view(), Wout.matrix_view(), H, dh, y,
+                         &arena);
     }
     double us_attn = std::chrono::duration<double, std::micro>(Clock::now() - t0).count() / kAttnIters;
 
     jet::Jet<double> A_jet(42, 1, 7 * 7, false);  // N2 spin channel: D=42, N=7
     rng.fill_normal(A_jet.data(), A_jet.view().total_size(), 0.0, 0.2);
-    for (std::size_t i = 0; i < 7; ++i) A_jet.val_ptr()[i * 7 + i] += 2.5;
+    for (std::size_t i = 0; i < 7; ++i)
+      A_jet.val_ptr()[i * 7 + i] += 2.5;
     jet::SlaterSlogdetJetOutput sd_out;
     sd_out.grad.resize({42});
     sd_out.grad_A_bar.resize({7, 7});
@@ -1445,8 +1451,8 @@ void run_microbenchmarks() {
     }
     double us_slogdet = std::chrono::duration<double, std::micro>(Clock::now() - t0).count() / 2000.0;
 
-    std::printf("  [1-core] linear_jet (D=30, T=10, 256->256): %7.2f us  (%.1f GFLOP/s single core!)\n",
-                us_linear, gflops_linear);
+    std::printf("  [1-core] linear_jet (D=30, T=10, 256->256): %7.2f us  (%.1f GFLOP/s single core!)\n", us_linear,
+                gflops_linear);
     std::printf("  [1-core] silu_jet   (D=30, M=2560, AVX512): %7.2f us\n", us_silu);
     std::printf("  [1-core] attention_jet (Psiformer 4x64):    %7.2f us\n", us_attn);
     std::printf("  [1-core] slater_slogdet_jet (N2 D=42, N=7): %7.2f us\n", us_slogdet);
@@ -1467,8 +1473,8 @@ void run_microbenchmarks() {
           std::copy(x.data(), x.data() + x.view().total_size(), h.data());
           jet::JetView<double> tmp = jet::make_arena_jet(w_arena, D, Ne, C, false);
           for (int layer = 0; layer < 2; ++layer) {
-            jet::attention_jet(h, h, h, Wq.matrix_view(), Wk.matrix_view(), Wv.matrix_view(),
-                               Wout.matrix_view(), H, dh, tmp, &w_arena);
+            jet::attention_jet(h, h, h, Wq.matrix_view(), Wk.matrix_view(), Wv.matrix_view(), Wout.matrix_view(), H, dh,
+                               tmp, &w_arena);
             jet::axpy_jet(1.0, tmp, h);
             jet::linear_jet(h, W.matrix_view(), bias.data(), tmp);
             jet::tanh_jet(tmp, tmp);
@@ -1476,7 +1482,8 @@ void run_microbenchmarks() {
           }
           jet::JetView<double> orb = jet::make_arena_jet(w_arena, D, Ne, Ne, false);
           jet::linear_jet(h, W_orb.matrix_view(), nullptr, orb);
-          for (std::size_t i = 0; i < Ne; ++i) orb.val_matrix()(i, i) += 2.0;
+          for (std::size_t i = 0; i < Ne; ++i)
+            orb.val_matrix()(i, i) += 2.0;
           jet::SlaterSlogdetJetOutput sd;
           jet::slater_slogdet_jet(orb.reshape_tokens(1, Ne * Ne), Ne, sd, &w_arena);
           walker_out[w] = sd.lap;
@@ -1490,12 +1497,12 @@ void run_microbenchmarks() {
   for (int it = 0; it < kBatchIters; ++it) {
     run_batch(bench_threads);
   }
-  const double ms_batch =
-      std::chrono::duration<double, std::milli>(Clock::now() - tb0).count() / kBatchIters;
+  const double ms_batch = std::chrono::duration<double, std::milli>(Clock::now() - tb0).count() / kBatchIters;
   const double walkers_per_sec = (static_cast<double>(n_walkers) * 1000.0) / ms_batch;
-  std::printf("  [%d-core] 256-walker CH4 (10e) 2-layer Psiformer + Slater Forward-Laplacian: "
-              "%.2f ms/batch (%.0f walkers/sec!)\n",
-              bench_threads, ms_batch, walkers_per_sec);
+  std::printf(
+      "  [%d-core] 256-walker CH4 (10e) 2-layer Psiformer + Slater Forward-Laplacian: "
+      "%.2f ms/batch (%.0f walkers/sec!)\n",
+      bench_threads, ms_batch, walkers_per_sec);
 }
 
 void test_tensor_safety_and_noexcept_contracts() {
@@ -1523,8 +1530,8 @@ void test_tensor_safety_and_noexcept_contracts() {
       threw_elem_ovf = true;
     }
     CHECK_TRUE(threw_elem_ovf);
-    CHECK_TRUE(t.rank() == 2 && t.dim(0) == 3 && t.dim(1) == 4 && t.size() == 12 &&
-               t.data() == orig_ptr && t(1, 2) == 7.25);
+    CHECK_TRUE(t.rank() == 2 && t.dim(0) == 3 && t.dim(1) == 4 && t.size() == 12 && t.data() == orig_ptr &&
+               t(1, 2) == 7.25);
 
     // 2. Byte-size overflow (element count fits in size_t, byte count overflows size_t)
     bool threw_byte_ovf = false;
@@ -1535,14 +1542,13 @@ void test_tensor_safety_and_noexcept_contracts() {
       threw_byte_ovf = true;
     }
     CHECK_TRUE(threw_byte_ovf);
-    CHECK_TRUE(t.rank() == 2 && t.dim(0) == 3 && t.dim(1) == 4 && t.size() == 12 &&
-               t.data() == orig_ptr && t(1, 2) == 7.25);
+    CHECK_TRUE(t.rank() == 2 && t.dim(0) == 3 && t.dim(1) == 4 && t.size() == 12 && t.data() == orig_ptr &&
+               t(1, 2) == 7.25);
 
     // 3. OOM during aligned_malloc: must throw bad_alloc and leave prior buffer valid (no double-free)
     bool threw_oom = false;
     try {
-      const std::size_t huge_elems =
-          (std::numeric_limits<std::size_t>::max() - 128) / sizeof(double);
+      const std::size_t huge_elems = (std::numeric_limits<std::size_t>::max() - 128) / sizeof(double);
       t.resize({huge_elems});
     } catch (const std::bad_alloc&) {
       threw_oom = true;
@@ -1550,13 +1556,12 @@ void test_tensor_safety_and_noexcept_contracts() {
       threw_oom = true;
     }
     CHECK_TRUE(threw_oom);
-    CHECK_TRUE(t.rank() == 2 && t.dim(0) == 3 && t.dim(1) == 4 && t.size() == 12 &&
-               t.data() == orig_ptr && t(1, 2) == 7.25);
+    CHECK_TRUE(t.rank() == 2 && t.dim(0) == 3 && t.dim(1) == 4 && t.size() == 12 && t.data() == orig_ptr &&
+               t(1, 2) == 7.25);
   }
 
   // P1.2c: Compile-time noexcept removal checks for allocating jet/vjp ops
-  static_assert(!noexcept(jet::l2_norm_3d_jet(std::declval<jet::ConstJetView>(),
-                                              std::declval<jet::JetView<double>>())),
+  static_assert(!noexcept(jet::l2_norm_3d_jet(std::declval<jet::ConstJetView>(), std::declval<jet::JetView<double>>())),
                 "l2_norm_3d_jet must not be noexcept");
   static_assert(!noexcept(jet::layernorm_jet(std::declval<jet::ConstJetView>(), nullptr, nullptr, 1e-5,
                                              std::declval<jet::JetView<double>>())),
@@ -1564,19 +1569,15 @@ void test_tensor_safety_and_noexcept_contracts() {
   static_assert(!noexcept(jet::rmsnorm_jet(std::declval<jet::ConstJetView>(), nullptr, 1e-5,
                                            std::declval<jet::JetView<double>>())),
                 "rmsnorm_jet must not be noexcept");
-  static_assert(!noexcept(jet::softmax_jet(std::declval<jet::ConstJetView>(),
-                                           std::declval<jet::JetView<double>>())),
+  static_assert(!noexcept(jet::softmax_jet(std::declval<jet::ConstJetView>(), std::declval<jet::JetView<double>>())),
                 "softmax_jet must not be noexcept");
   static_assert(!noexcept(vjp::layernorm_vjp(std::declval<ConstMatrixView>(), nullptr, 1e-5,
-                                             std::declval<ConstMatrixView>(),
-                                             std::declval<MatrixView<double>>())),
+                                             std::declval<ConstMatrixView>(), std::declval<MatrixView<double>>())),
                 "layernorm_vjp must not be noexcept");
   static_assert(!noexcept(vjp::rmsnorm_vjp(std::declval<ConstMatrixView>(), nullptr, 1e-5,
-                                           std::declval<ConstMatrixView>(),
-                                           std::declval<MatrixView<double>>())),
+                                           std::declval<ConstMatrixView>(), std::declval<MatrixView<double>>())),
                 "rmsnorm_vjp must not be noexcept");
-  static_assert(!noexcept(vjp::softmax_vjp(std::declval<ConstMatrixView>(),
-                                           std::declval<ConstMatrixView>(),
+  static_assert(!noexcept(vjp::softmax_vjp(std::declval<ConstMatrixView>(), std::declval<ConstMatrixView>(),
                                            std::declval<MatrixView<double>>())),
                 "softmax_vjp must not be noexcept");
 

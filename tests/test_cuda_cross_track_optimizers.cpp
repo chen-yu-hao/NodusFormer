@@ -27,12 +27,12 @@ using namespace ferminet::cuda::opt;
 
 int g_fail = 0;
 
-#define CHECK(cond, msg)                                                                   \
-  do {                                                                                     \
-    if (!(cond)) {                                                                         \
-      std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));               \
-      ++g_fail;                                                                            \
-    }                                                                                      \
+#define CHECK(cond, msg)                                                     \
+  do {                                                                       \
+    if (!(cond)) {                                                           \
+      std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); \
+      ++g_fail;                                                              \
+    }                                                                        \
   } while (0)
 
 int pick_gpu_id() {
@@ -106,23 +106,20 @@ void test_interaction_A_homotopy_sgdr_deferral(int gpu_id) {
       min_deformed_energy = std::min(min_deformed_energy, st.energy);
       CHECK(!trainer.sgdr_has_best(),
             "SGDR must NOT record a best-basin snapshot while homotopy is deformed (t < T_hom)");
-      CHECK(trainer.sgdr_restores_count() == 0,
-            "SGDR must NOT restore from a deformed snapshot while t < T_hom");
+      CHECK(trainer.sgdr_restores_count() == 0, "SGDR must NOT restore from a deformed snapshot while t < T_hom");
     } else if (t == 10) {
       CHECK(std::abs(trainer.landscape_telemetry().last_vee_scale - 1.0) < 1e-12 &&
                 std::abs(trainer.landscape_telemetry().last_vee_soft_eps) < 1e-12,
             "Homotopy must reach exact (s=1, eps=0) at t == T_hom");
-      CHECK(!trainer.sgdr_has_best(),
-            "SGDR eval warmup (2 exact steps) must count fresh from t >= T_hom");
+      CHECK(!trainer.sgdr_has_best(), "SGDR eval warmup (2 exact steps) must count fresh from t >= T_hom");
     } else if (t == 11) {
-      CHECK(trainer.sgdr_has_best(),
-            "SGDR must record exact-Hamiltonian best basin once t >= T_hom + warmup - 1");
+      CHECK(trainer.sgdr_has_best(), "SGDR must record exact-Hamiltonian best basin once t >= T_hom + warmup - 1");
     }
   }
   CHECK(trainer.sgdr_has_best() && std::isfinite(trainer.sgdr_best_ema_energy()),
         "SGDR best EMA energy must be finite after exact-Hamiltonian phase");
-  std::printf("  -> min deformed E=%.4f Ha | exact SGDR best EMA E=%.4f Ha (deferred cleanly)\n",
-              min_deformed_energy, trainer.sgdr_best_ema_energy());
+  std::printf("  -> min deformed E=%.4f Ha | exact SGDR best EMA E=%.4f Ha (deferred cleanly)\n", min_deformed_energy,
+              trainer.sgdr_best_ema_energy());
 }
 
 // -----------------------------------------------------------------------------
@@ -139,11 +136,13 @@ void test_interaction_B_is_weights_plus_ek_ps_clip(CudaContext& ctx, int gpu_id)
     h_p[b] = std::exp(-0.08 * static_cast<double>(b));
     p_sum += h_p[b];
   }
-  for (double& pb : h_p) pb /= p_sum;
+  for (double& pb : h_p)
+    pb /= p_sum;
   h_el[0] = 50.0;  // Extreme energy outlier on highest-weight walker 0!
 
   double exact_mean = 0.0;
-  for (std::size_t b = 0; b < B; ++b) exact_mean += h_p[b] * h_el[b];
+  for (std::size_t b = 0; b < B; ++b)
+    exact_mean += h_p[b] * h_el[b];
   double exact_var = 0.0;
   for (std::size_t b = 0; b < B; ++b) {
     const double d = h_el[b] - exact_mean;
@@ -156,8 +155,8 @@ void test_interaction_B_is_weights_plus_ek_ps_clip(CudaContext& ctx, int gpu_id)
   d_w_out.resize(B, false, ctx.stream());
 
   double got_mean = 0.0, got_var = 0.0;
-  const double ess = compute_ps_clip_energy_weights_gpu<double>(
-      ctx, B, d_el.data(), /*c_e=*/3.0, d_w_out.data(), &got_mean, &got_var, d_p.data());
+  const double ess = compute_ps_clip_energy_weights_gpu<double>(ctx, B, d_el.data(), /*c_e=*/3.0, d_w_out.data(),
+                                                                &got_mean, &got_var, d_p.data());
   std::vector<double> h_w(B, 0.0);
   d_w_out.download(h_w.data(), B, ctx.stream());
   ctx.synchronize();
@@ -180,7 +179,8 @@ void test_interaction_B_is_weights_plus_ek_ps_clip(CudaContext& ctx, int gpu_id)
     std::sort(sorted_e.begin(), sorted_e.end());
     const double med = 0.5 * (sorted_e[B / 2 - 1] + sorted_e[B / 2]);
     double tv = 0.0;
-    for (std::size_t b = 0; b < B; ++b) tv += h_p[b] * std::abs(h_el[b] - med);
+    for (std::size_t b = 0; b < B; ++b)
+      tv += h_p[b] * std::abs(h_el[b] - med);
     const double tau_sq = (3.0 * tv) * (3.0 * tv);
     std::vector<double> expected(B, 0.0);
     double z = 0.0;
@@ -199,18 +199,18 @@ void test_interaction_B_is_weights_plus_ek_ps_clip(CudaContext& ctx, int gpu_id)
   // Non-outlier walkers 5 and 10 both have w_E == 1.0 -> ratio w_total[5]/w_total[10] == p[5]/p[10]:
   const double r_got = h_w[5] / h_w[10];
   const double r_exp = h_p[5] / h_p[10];
-  CHECK(std::abs(r_got - r_exp) < 1e-11,
-        "Non-outlier composed weights must preserve exact p_b importance ratio");
+  CHECK(std::abs(r_got - r_exp) < 1e-11, "Non-outlier composed weights must preserve exact p_b importance ratio");
 
   // Exact zero-variance eigenstate check (constant E_L under non-uniform p_b):
   std::vector<double> h_const(B, -2.9037);
   d_el.upload(h_const.data(), B, ctx.stream());
-  compute_ps_clip_energy_weights_gpu<double>(
-      ctx, B, d_el.data(), /*c_e=*/3.0, d_w_out.data(), &got_mean, &got_var, d_p.data());
+  compute_ps_clip_energy_weights_gpu<double>(ctx, B, d_el.data(), /*c_e=*/3.0, d_w_out.data(), &got_mean, &got_var,
+                                             d_p.data());
   d_w_out.download(h_w.data(), B, ctx.stream());
   ctx.synchronize();
   double max_p_diff = 0.0;
-  for (std::size_t b = 0; b < B; ++b) max_p_diff = std::max(max_p_diff, std::abs(h_w[b] - h_p[b]));
+  for (std::size_t b = 0; b < B; ++b)
+    max_p_diff = std::max(max_p_diff, std::abs(h_w[b] - h_p[b]));
   CHECK(max_p_diff < 1e-13 && std::abs(got_var) < 1e-14,
         "Constant E_L must leave p_b weights exact (zero-variance preserved)");
 
@@ -238,8 +238,8 @@ void test_interaction_B_is_weights_plus_ek_ps_clip(CudaContext& ctx, int gpu_id)
     CHECK(st.finite && std::isfinite(st.energy) && std::isfinite(st.variance),
           "EK-SPRING + tempered + OP-NP + PS-Clip must stay finite");
   }
-  std::printf("  -> composed ratio err=%.2e | eigenstate err=%.2e | 6-step trainer OK\n",
-              std::abs(r_got - r_exp), max_p_diff);
+  std::printf("  -> composed ratio err=%.2e | eigenstate err=%.2e | 6-step trainer OK\n", std::abs(r_got - r_exp),
+              max_p_diff);
 }
 
 // -----------------------------------------------------------------------------
@@ -268,14 +268,14 @@ void test_interaction_C_landscape_plus_second_order(int gpu_id) {
     CHECK(ess_base < 0.65, "Test fixture must have tempered ESS_base < 0.65");
     std::vector<double> w_out;
     double ess_small = 0.0, ess_huge = 0.0;
-    const bool ok_small = compute_correlated_stage1_host(
-        B, lp0.data(), lp_small.data(), p_base.data(), /*ess_min=*/0.70, w_out, ess_small);
-    const bool ok_huge = compute_correlated_stage1_host(
-        B, lp0.data(), lp_huge.data(), p_base.data(), /*ess_min=*/0.70, w_out, ess_huge);
+    const bool ok_small = compute_correlated_stage1_host(B, lp0.data(), lp_small.data(), p_base.data(),
+                                                         /*ess_min=*/0.70, w_out, ess_small);
+    const bool ok_huge =
+        compute_correlated_stage1_host(B, lp0.data(), lp_huge.data(), p_base.data(), /*ess_min=*/0.70, w_out, ess_huge);
     CHECK(ok_small, "Small step under tempered p_base must survive Stage-1 relative ESS gate");
     CHECK(!ok_huge, "Huge step under tempered p_base must still be pruned in Stage 1");
-    std::printf("  -> tempered ESS_base=%.3f: small step ESS=%.3f (pass), huge ESS=%.3f (pruned)\n",
-                ess_base, ess_small, ess_huge);
+    std::printf("  -> tempered ESS_base=%.3f: small step ESS=%.3f (pass), huge ESS=%.3f (pruned)\n", ess_base,
+                ess_small, ess_huge);
   }
 
   // C2: Trainer integration on BOTH spring and ekspring with tempered + OP-NP + CS-LM-TR + SLM:
@@ -337,14 +337,19 @@ void test_interactions_D_E_candidates_and_full_combo(CudaContext& ctx, int gpu_i
     std::normal_distribution<double> nd(0.0, 1.0);
 
     std::vector<double> h_params(P), h_O(B * P), h_el(B), h_eps(B), h_w(B, 1.0 / B);
-    for (double& x : h_params) x = 0.1 * nd(rng);
-    for (double& x : h_O) x = nd(rng);
-    for (double& x : h_el) x = -2.9 + 0.1 * nd(rng);
+    for (double& x : h_params)
+      x = 0.1 * nd(rng);
+    for (double& x : h_O)
+      x = nd(rng);
+    for (double& x : h_el)
+      x = -2.9 + 0.1 * nd(rng);
     // Inject extreme score & energy outlier on walker 0:
-    for (std::size_t j = 0; j < P; ++j) h_O[j] *= 50.0;
+    for (std::size_t j = 0; j < P; ++j)
+      h_O[j] *= 50.0;
     h_el[0] = 40.0;
     double mean_e = 0.0;
-    for (double e : h_el) mean_e += e / static_cast<double>(B);
+    for (double e : h_el)
+      mean_e += e / static_cast<double>(B);
     for (std::size_t b = 0; b < B; ++b) {
       h_eps[b] = (h_el[b] - mean_e) / std::sqrt(static_cast<double>(B));
     }
@@ -387,8 +392,8 @@ void test_interactions_D_E_candidates_and_full_combo(CudaContext& ctx, int gpu_i
 
     // Run 1 regular step so `d_phi_` and `prime_mu_` are active:
     d_O_copy.upload(h_O.data(), B * P, ctx.stream());
-    opt.step_from_centered_energy_inplace(ctx, d_params.data(), d_O_copy.matrix_view(B, P),
-                                          d_eps.data(), mean_e, 1.0, d_w.data(), d_el.data());
+    opt.step_from_centered_energy_inplace(ctx, d_params.data(), d_O_copy.matrix_view(B, P), d_eps.data(), mean_e, 1.0,
+                                          d_w.data(), d_el.data());
     const double prime_mu_before = opt.download_state(ctx).prime_mu;
 
     const std::vector<SecondOrderCandidateSpec> specs = {
@@ -407,41 +412,38 @@ void test_interactions_D_E_candidates_and_full_combo(CudaContext& ctx, int gpu_i
     double* p2_ptrs[3] = {d_p2.data(), d_p2.data() + P, d_p2.data() + 2 * P};
 
     d_O_copy.upload(h_O.data(), B * P, ctx.stream());
-    const auto c1 = opt.prepare_and_generate_candidates_inplace(
-        ctx, d_params.data(), d_O_copy.matrix_view(B, P), d_eps.data(), mean_e, 1.0, d_w.data(),
-        specs, d1_ptrs, p1_ptrs, nullptr, nullptr, d_el.data());
+    const auto c1 = opt.prepare_and_generate_candidates_inplace(ctx, d_params.data(), d_O_copy.matrix_view(B, P),
+                                                                d_eps.data(), mean_e, 1.0, d_w.data(), specs, d1_ptrs,
+                                                                p1_ptrs, nullptr, nullptr, d_el.data());
     // Reject must preserve `prime_mu` and EMA bit-for-bit:
     opt.reject_step(ctx, /*rollback_ema=*/true, /*advance_step=*/false);
-    CHECK(opt.download_state(ctx).prime_mu == prime_mu_before,
-          "SPRING reject_step must preserve prime_mu bit-for-bit");
+    CHECK(opt.download_state(ctx).prime_mu == prime_mu_before, "SPRING reject_step must preserve prime_mu bit-for-bit");
 
     // Re-run with identical inputs: MUST be bit-for-bit deterministic (ZERO FS-SGLD noise!):
     d_O_copy.upload(h_O.data(), B * P, ctx.stream());
-    const auto c2 = opt.prepare_and_generate_candidates_inplace(
-        ctx, d_params.data(), d_O_copy.matrix_view(B, P), d_eps.data(), mean_e, 1.0, d_w.data(),
-        specs, d2_ptrs, p2_ptrs, nullptr, nullptr, d_el.data());
+    const auto c2 = opt.prepare_and_generate_candidates_inplace(ctx, d_params.data(), d_O_copy.matrix_view(B, P),
+                                                                d_eps.data(), mean_e, 1.0, d_w.data(), specs, d2_ptrs,
+                                                                p2_ptrs, nullptr, nullptr, d_el.data());
     std::vector<double> h_d1(3 * P), h_d2(3 * P);
     d_d1.download(h_d1.data(), 3 * P, ctx.stream());
     d_d2.download(h_d2.data(), 3 * P, ctx.stream());
     ctx.synchronize();
     double max_diff = 0.0;
-    for (std::size_t i = 0; i < 3 * P; ++i) max_diff = std::max(max_diff, std::abs(h_d1[i] - h_d2[i]));
-    CHECK(max_diff == 0.0,
-          "SPRING prepare_and_generate_candidates must be deterministic (zero FS-SGLD noise)");
+    for (std::size_t i = 0; i < 3 * P; ++i)
+      max_diff = std::max(max_diff, std::abs(h_d1[i] - h_d2[i]));
+    CHECK(max_diff == 0.0, "SPRING prepare_and_generate_candidates must be deterministic (zero FS-SGLD noise)");
     CHECK(c1[1].valid && c2[1].valid, "SPRING PS-Clip+PRIME-SR candidates must be valid");
     CHECK(c1[1].stats.ps_clip_ess_ratio < 0.999,
           "SPRING candidates must engage PS-Clip on extreme score/energy outlier");
-    CHECK(c1[1].stats.prime_d_eff > 0.0,
-          "SPRING candidates must compute PRIME-SR adaptive momentum");
-    CHECK(c1[2].stats.momentum == 0.0,
-          "Pure SLM basis candidate with include_momentum=false must keep mu=0");
+    CHECK(c1[1].stats.prime_d_eff > 0.0, "SPRING candidates must compute PRIME-SR adaptive momentum");
+    CHECK(c1[2].stats.momentum == 0.0, "Pure SLM basis candidate with include_momentum=false must keep mu=0");
 
     // Commit must update `prime_mu`:
     opt.commit_candidate(ctx, d_params.data(), d2_ptrs[1], p2_ptrs[1]);
     CHECK(std::abs(opt.download_state(ctx).prime_mu - c2[1].stats.momentum) < 1e-14,
           "SPRING commit_candidate must commit pending PRIME-SR momentum");
-    std::printf("  -> SPRING candidates: det_diff=%.1e, ps_ess=%.3f, prime_mu=%.4f (PASS)\n",
-                max_diff, c1[1].stats.ps_clip_ess_ratio, c2[1].stats.momentum);
+    std::printf("  -> SPRING candidates: det_diff=%.1e, ps_ess=%.3f, prime_mu=%.4f (PASS)\n", max_diff,
+                c1[1].stats.ps_clip_ess_ratio, c2[1].stats.momentum);
   }
 
   // D+E on GpuEkSpringOptimizer<double>:
@@ -452,12 +454,17 @@ void test_interactions_D_E_candidates_and_full_combo(CudaContext& ctx, int gpu_i
     std::normal_distribution<double> nd(0.0, 1.0);
 
     std::vector<double> h_params(P), h_grad(P), h_O_sub(r * P), h_el_sub(r);
-    for (double& x : h_params) x = 0.1 * nd(rng);
-    for (double& x : h_grad) x = 0.05 * nd(rng);
-    for (double& x : h_O_sub) x = nd(rng);
-    for (double& x : h_el_sub) x = -2.9 + 0.1 * nd(rng);
+    for (double& x : h_params)
+      x = 0.1 * nd(rng);
+    for (double& x : h_grad)
+      x = 0.05 * nd(rng);
+    for (double& x : h_O_sub)
+      x = nd(rng);
+    for (double& x : h_el_sub)
+      x = -2.9 + 0.1 * nd(rng);
     // Inject extreme score & energy outlier on subsample row 0:
-    for (std::size_t j = 0; j < P; ++j) h_O_sub[j] *= 60.0;
+    for (std::size_t j = 0; j < P; ++j)
+      h_O_sub[j] *= 60.0;
     h_el_sub[0] = 35.0;
 
     auto fcfg = make_tiny_he_cfg("ekspring", 64);
@@ -504,8 +511,8 @@ void test_interactions_D_E_candidates_and_full_combo(CudaContext& ctx, int gpu_i
     // Run 1 regular step so velocity & prime_mu_ are initialized:
     EkSpringStepHooks<double> hooks{};
     hooks.d_sub_local_energy = d_el_sub.data();
-    ek_opt.step_from_subsample(ctx, d_params.data(), d_grad.data(), d_O_sub.matrix_view(r, P),
-                               kfac_in, 64, -2.9, 1.0, false, {}, 0, {}, {}, hooks);
+    ek_opt.step_from_subsample(ctx, d_params.data(), d_grad.data(), d_O_sub.matrix_view(r, P), kfac_in, 64, -2.9, 1.0,
+                               false, {}, 0, {}, {}, hooks);
     const double prime_mu_before = ek_opt.download_state(ctx).prime_mu;
 
     const std::vector<SecondOrderCandidateSpec> specs = {
@@ -523,37 +530,35 @@ void test_interactions_D_E_candidates_and_full_combo(CudaContext& ctx, int gpu_i
     double* v1_ptrs[3] = {d_v1.data(), d_v1.data() + P, d_v1.data() + 2 * P};
     double* v2_ptrs[3] = {d_v2.data(), d_v2.data() + P, d_v2.data() + 2 * P};
 
-    const auto c1 = ek_opt.prepare_and_generate_candidates(
-        ctx, d_params.data(), d_grad.data(), d_O_sub.matrix_view(r, P), {}, 64, -2.9, 1.0, specs,
-        d1_ptrs, v1_ptrs, nullptr, d_el_sub.data());
+    const auto c1 =
+        ek_opt.prepare_and_generate_candidates(ctx, d_params.data(), d_grad.data(), d_O_sub.matrix_view(r, P), {}, 64,
+                                               -2.9, 1.0, specs, d1_ptrs, v1_ptrs, nullptr, d_el_sub.data());
     ek_opt.reject_step(ctx, /*advance_step=*/false);
     CHECK(ek_opt.download_state(ctx).prime_mu == prime_mu_before,
           "EK-SPRING reject_step must preserve prime_mu bit-for-bit");
 
-    const auto c2 = ek_opt.prepare_and_generate_candidates(
-        ctx, d_params.data(), d_grad.data(), d_O_sub.matrix_view(r, P), {}, 64, -2.9, 1.0, specs,
-        d2_ptrs, v2_ptrs, nullptr, d_el_sub.data());
+    const auto c2 =
+        ek_opt.prepare_and_generate_candidates(ctx, d_params.data(), d_grad.data(), d_O_sub.matrix_view(r, P), {}, 64,
+                                               -2.9, 1.0, specs, d2_ptrs, v2_ptrs, nullptr, d_el_sub.data());
     std::vector<double> h_d1(3 * P), h_d2(3 * P);
     d_d1.download(h_d1.data(), 3 * P, ctx.stream());
     d_d2.download(h_d2.data(), 3 * P, ctx.stream());
     ctx.synchronize();
     double max_diff = 0.0;
-    for (std::size_t i = 0; i < 3 * P; ++i) max_diff = std::max(max_diff, std::abs(h_d1[i] - h_d2[i]));
-    CHECK(max_diff == 0.0,
-          "EK-SPRING prepare_and_generate_candidates must be deterministic (zero FS-SGLD noise)");
+    for (std::size_t i = 0; i < 3 * P; ++i)
+      max_diff = std::max(max_diff, std::abs(h_d1[i] - h_d2[i]));
+    CHECK(max_diff == 0.0, "EK-SPRING prepare_and_generate_candidates must be deterministic (zero FS-SGLD noise)");
     CHECK(c1[1].valid && c2[1].valid, "EK-SPRING PS-Clip+PRIME-SR candidates must be valid");
     CHECK(c1[1].stats.ps_clip_ess_ratio < 0.999,
           "EK-SPRING candidates must engage PS-Clip on extreme subsample outlier");
-    CHECK(c1[1].stats.prime_d_eff > 0.0,
-          "EK-SPRING candidates must compute PRIME-SR adaptive momentum");
-    CHECK(c1[2].stats.momentum == 0.0,
-          "EK-SPRING pure SLM basis candidate with include_momentum=false must keep mu=0");
+    CHECK(c1[1].stats.prime_d_eff > 0.0, "EK-SPRING candidates must compute PRIME-SR adaptive momentum");
+    CHECK(c1[2].stats.momentum == 0.0, "EK-SPRING pure SLM basis candidate with include_momentum=false must keep mu=0");
 
     ek_opt.commit_candidate(ctx, d_params.data(), d2_ptrs[1], v2_ptrs[1]);
     CHECK(std::abs(ek_opt.download_state(ctx).prime_mu - c2[1].stats.momentum) < 1e-14,
           "EK-SPRING commit_candidate must commit pending PRIME-SR momentum");
-    std::printf("  -> EK-SPRING candidates: det_diff=%.1e, ps_ess=%.3f, prime_mu=%.4f (PASS)\n",
-                max_diff, c1[1].stats.ps_clip_ess_ratio, c2[1].stats.momentum);
+    std::printf("  -> EK-SPRING candidates: det_diff=%.1e, ps_ess=%.3f, prime_mu=%.4f (PASS)\n", max_diff,
+                c1[1].stats.ps_clip_ess_ratio, c2[1].stats.momentum);
   }
 
   // Full 3-track combined end-to-end trainer smoke on BOTH `spring` and `ekspring` (FP32):
@@ -593,8 +598,7 @@ void test_interactions_D_E_candidates_and_full_combo(CudaContext& ctx, int gpu_i
     // Verify full 3-track JSON round-trip!
     const auto cfg_rt = ferminet::opt::FermiNetConfig::from_json(cfg.to_json());
     cfg_rt.validate();
-    CHECK(cfg_rt.optim.robust.ps_clip && cfg_rt.optim.landscape.homotopy &&
-              cfg_rt.optim.second_order.slm,
+    CHECK(cfg_rt.optim.robust.ps_clip && cfg_rt.optim.landscape.homotopy && cfg_rt.optim.second_order.slm,
           "Combined 3-track JSON round-trip must preserve all flags");
 
     GpuTrainerOptions opts{};
@@ -619,11 +623,10 @@ void test_interactions_D_E_candidates_and_full_combo(CudaContext& ctx, int gpu_i
     const auto* so = trainer.second_order_state();
     CHECK(so != nullptr && so->cs_steps > 0 && so->slm_steps > 0,
           "Full 3-track combo must execute both CS-LM-TR and SLM");
-    CHECK(trainer.sgdr_has_best(),
-          "Full 3-track combo must track SGDR best basin once exact Hamiltonian resumes");
-    std::printf("  -> Full 3-track FP32 combo on %s: cs=%lld slm=%lld sgdr_best=%.4f Ha (PASS)\n",
-                opt_name.c_str(), static_cast<long long>(so->cs_steps),
-                static_cast<long long>(so->slm_steps), trainer.sgdr_best_ema_energy());
+    CHECK(trainer.sgdr_has_best(), "Full 3-track combo must track SGDR best basin once exact Hamiltonian resumes");
+    std::printf("  -> Full 3-track FP32 combo on %s: cs=%lld slm=%lld sgdr_best=%.4f Ha (PASS)\n", opt_name.c_str(),
+                static_cast<long long>(so->cs_steps), static_cast<long long>(so->slm_steps),
+                trainer.sgdr_best_ema_energy());
   }
 }
 

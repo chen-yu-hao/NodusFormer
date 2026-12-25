@@ -29,8 +29,8 @@ inline void cublas_getrf_batched(CudaContext& ctx,
                                  int* d_pivots,
                                  int* d_infos,
                                  int batch_size) {
-  FERMINET_CUBLAS_CHECK(cublasSgetrfBatched(
-      ctx.cublas(), n, const_cast<float**>(d_a_ptrs), lda, d_pivots, d_infos, batch_size));
+  FERMINET_CUBLAS_CHECK(
+      cublasSgetrfBatched(ctx.cublas(), n, const_cast<float**>(d_a_ptrs), lda, d_pivots, d_infos, batch_size));
 }
 
 inline void cublas_getrf_batched(CudaContext& ctx,
@@ -40,8 +40,8 @@ inline void cublas_getrf_batched(CudaContext& ctx,
                                  int* d_pivots,
                                  int* d_infos,
                                  int batch_size) {
-  FERMINET_CUBLAS_CHECK(cublasDgetrfBatched(
-      ctx.cublas(), n, const_cast<double**>(d_a_ptrs), lda, d_pivots, d_infos, batch_size));
+  FERMINET_CUBLAS_CHECK(
+      cublasDgetrfBatched(ctx.cublas(), n, const_cast<double**>(d_a_ptrs), lda, d_pivots, d_infos, batch_size));
 }
 
 inline void cublas_getri_batched(CudaContext& ctx,
@@ -53,9 +53,8 @@ inline void cublas_getri_batched(CudaContext& ctx,
                                  int ldc,
                                  int* d_infos,
                                  int batch_size) {
-  FERMINET_CUBLAS_CHECK(cublasSgetriBatched(
-      ctx.cublas(), n, d_a_ptrs, lda, d_pivots, const_cast<float**>(d_c_ptrs), ldc, d_infos,
-      batch_size));
+  FERMINET_CUBLAS_CHECK(cublasSgetriBatched(ctx.cublas(), n, d_a_ptrs, lda, d_pivots, const_cast<float**>(d_c_ptrs),
+                                            ldc, d_infos, batch_size));
 }
 
 inline void cublas_getri_batched(CudaContext& ctx,
@@ -67,9 +66,8 @@ inline void cublas_getri_batched(CudaContext& ctx,
                                  int ldc,
                                  int* d_infos,
                                  int batch_size) {
-  FERMINET_CUBLAS_CHECK(cublasDgetriBatched(
-      ctx.cublas(), n, d_a_ptrs, lda, d_pivots, const_cast<double**>(d_c_ptrs), ldc, d_infos,
-      batch_size));
+  FERMINET_CUBLAS_CHECK(cublasDgetriBatched(ctx.cublas(), n, d_a_ptrs, lda, d_pivots, const_cast<double**>(d_c_ptrs),
+                                            ldc, d_infos, batch_size));
 }
 
 inline void cublas_gemm_batched_tt(CudaContext& ctx,
@@ -85,9 +83,8 @@ inline void cublas_gemm_batched_tt(CudaContext& ctx,
                                    int batch_size) {
   const float alpha = 1.0f;
   const float beta = 0.0f;
-  FERMINET_CUBLAS_CHECK(cublasSgemmBatched(ctx.cublas(), CUBLAS_OP_T, CUBLAS_OP_T, m, n, k, &alpha,
-                                           d_a_ptrs, lda, d_b_ptrs, ldb, &beta,
-                                           const_cast<float**>(d_c_ptrs), ldc, batch_size));
+  FERMINET_CUBLAS_CHECK(cublasSgemmBatched(ctx.cublas(), CUBLAS_OP_T, CUBLAS_OP_T, m, n, k, &alpha, d_a_ptrs, lda,
+                                           d_b_ptrs, ldb, &beta, const_cast<float**>(d_c_ptrs), ldc, batch_size));
 }
 
 inline void cublas_gemm_batched_tt(CudaContext& ctx,
@@ -103,9 +100,8 @@ inline void cublas_gemm_batched_tt(CudaContext& ctx,
                                    int batch_size) {
   const double alpha = 1.0;
   const double beta = 0.0;
-  FERMINET_CUBLAS_CHECK(cublasDgemmBatched(ctx.cublas(), CUBLAS_OP_T, CUBLAS_OP_T, m, n, k, &alpha,
-                                           d_a_ptrs, lda, d_b_ptrs, ldb, &beta,
-                                           const_cast<double**>(d_c_ptrs), ldc, batch_size));
+  FERMINET_CUBLAS_CHECK(cublasDgemmBatched(ctx.cublas(), CUBLAS_OP_T, CUBLAS_OP_T, m, n, k, &alpha, d_a_ptrs, lda,
+                                           d_b_ptrs, ldb, &beta, const_cast<double**>(d_c_ptrs), ldc, batch_size));
 }
 
 // =============================================================================
@@ -184,11 +180,13 @@ __device__ __forceinline__ void warp_slogdet_and_inv_dev(int N,
     if constexpr (PivotPolicy == MinPivotPolicy::kClampFloor) {
       if (fabs(piv) < min_pivot) {
         piv = (piv < 0.0) ? -min_pivot : min_pivot;
-        if (lane == 0) s_A[p * N + p] = piv;
+        if (lane == 0)
+          s_A[p * N + p] = piv;
         __syncwarp();
       }
     }
-    if (piv < 0.0) sign = -sign;
+    if (piv < 0.0)
+      sign = -sign;
     logabs += log(fabs(piv));
     const double inv_piv = 1.0 / piv;
     __syncwarp();
@@ -218,7 +216,8 @@ __device__ __forceinline__ void warp_slogdet_and_inv_dev(int N,
 
   if (inv_out != nullptr) {
     if (singular) {
-      for (int idx = lane; idx < NN; idx += 32) inv_out[idx] = T(0);
+      for (int idx = lane; idx < NN; idx += 32)
+        inv_out[idx] = T(0);
     } else if constexpr (TransposeOut) {
       for (int idx = lane; idx < NN; idx += 32) {
         const int i = idx / N;
@@ -302,11 +301,13 @@ __device__ __forceinline__ void block_slogdet_and_inv_dev(int N,
         s_logabs = -INFINITY;
       } else {
         s_piv_row = smem_idx[0];
-        if (s_piv_row != p) s_sign = -s_sign;
+        if (s_piv_row != p)
+          s_sign = -s_sign;
       }
     }
     __syncthreads();
-    if (s_singular) break;
+    if (s_singular)
+      break;
 
     const int piv_row = s_piv_row;
     if (piv_row != p) {
@@ -329,7 +330,8 @@ __device__ __forceinline__ void block_slogdet_and_inv_dev(int N,
           w_A[p * N + p] = piv;
         }
       }
-      if (piv < 0.0) s_sign = -s_sign;
+      if (piv < 0.0)
+        s_sign = -s_sign;
       s_logabs += log(fabs(piv));
       s_inv_piv = 1.0 / piv;
     }
@@ -361,7 +363,8 @@ __device__ __forceinline__ void block_slogdet_and_inv_dev(int N,
 
   if (inv_out != nullptr) {
     if (s_singular) {
-      for (int idx = tid; idx < NN; idx += bdim) inv_out[idx] = T(0);
+      for (int idx = tid; idx < NN; idx += bdim)
+        inv_out[idx] = T(0);
     } else if constexpr (TransposeOut) {
       for (int idx = tid; idx < NN; idx += bdim) {
         const int i = idx / N;

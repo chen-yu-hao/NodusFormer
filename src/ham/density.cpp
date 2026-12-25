@@ -9,8 +9,7 @@
 
 namespace ferminet::ham {
 
-DensityMatrixEvaluator::DensityMatrixEvaluator(ScfSpec scf_spec)
-    : scf_wf_(std::move(scf_spec)) {}
+DensityMatrixEvaluator::DensityMatrixEvaluator(ScfSpec scf_spec) : scf_wf_(std::move(scf_spec)) {}
 
 double DensityMatrixEvaluator::eval_hf_prob(const double r_prime[3], core::Arena& arena) const {
   const auto& sp = scf_wf_.spec();
@@ -21,9 +20,11 @@ double DensityMatrixEvaluator::eval_hf_prob(const double r_prime[3], core::Arena
   const core::ConstMatrixView R1(r_prime, 1, 3);
   if (sp.restricted || sp.mo_coeff_beta.empty()) {
     const std::size_t n_occ = na + nb;
-    if (n_occ == 0) return 0.0;
+    if (n_occ == 0)
+      return 0.0;
     const std::size_t nmo = sp.mo_coeff_alpha.dim(1);
-    if (nmo == 0) return 0.0;
+    if (nmo == 0)
+      return 0.0;
     core::MatrixView<double> mos = core::make_arena_matrix<double>(arena, 1, nmo, false);
     scf_wf_.eval_mos(R1, 0, mos, arena);
     double sum_sq = 0.0;
@@ -39,7 +40,8 @@ double DensityMatrixEvaluator::eval_hf_prob(const double r_prime[3], core::Arena
   }
 
   const std::size_t n_occ = na + nb;
-  if (n_occ == 0) return 0.0;
+  if (n_occ == 0)
+    return 0.0;
   double sum_sq = 0.0;
   if (na > 0) {
     const std::size_t nmo_a = sp.mo_coeff_alpha.dim(1);
@@ -83,9 +85,7 @@ DensityState DensityMatrixEvaluator::init_state(core::ConstMatrixView walker_pos
     const auto pick = static_cast<std::size_t>(init_rng.bounded_u64(total_elec_pts));
     const std::size_t bw = pick / ne;
     const std::size_t ie = pick % ne;
-    std::memcpy(st.positions.matrix_view().row_ptr(w),
-                walker_positions.row_ptr(bw) + 3 * ie,
-                3 * sizeof(double));
+    std::memcpy(st.positions.matrix_view().row_ptr(w), walker_positions.row_ptr(bw) + 3 * ie, 3 * sizeof(double));
   }
 
   core::parallel_for_walkers(
@@ -108,7 +108,8 @@ void DensityMatrixEvaluator::update_state(DensityState& state,
                                           core::ThreadArenaPool& pool,
                                           int num_threads) const {
   const std::size_t B = state.positions.dim(0);
-  if (B == 0 || mcmc_steps == 0) return;
+  if (B == 0 || mcmc_steps == 0)
+    return;
 
   const double width = state.move_width;
   std::vector<std::size_t> accepted_per_walker(B, 0);
@@ -144,7 +145,8 @@ void DensityMatrixEvaluator::update_state(DensityState& state,
       pool, num_threads);
 
   std::size_t total_acc = 0;
-  for (std::size_t a : accepted_per_walker) total_acc += a;
+  for (std::size_t a : accepted_per_walker)
+    total_acc += a;
   state.last_pmove = static_cast<double>(total_acc) / static_cast<double>(B * mcmc_steps);
   ++state.step;
 
@@ -174,7 +176,8 @@ void DensityMatrixEvaluator::eval_one_rdm_batch(const Wavefunction& wf,
   const std::size_t n_ch = num_spin_channels();
   const std::size_t n_orb = num_mo_alpha();
   rho_out.resize({n_ch, n_orb, n_orb}, true);
-  if (B == 0 || ne == 0 || n_orb == 0) return;
+  if (B == 0 || ne == 0 || n_orb == 0)
+    return;
 
   const std::size_t mat_elems = n_ch * n_orb * n_orb;
   core::Tensor<double> per_walker_rho({B, mat_elems}, true);
@@ -233,8 +236,7 @@ void DensityMatrixEvaluator::eval_one_rdm_batch(const Wavefunction& wf,
             frac = std::exp(ratio_val.log_abs) * std::cos(ratio_val.sign_or_phase);
           }
 
-          const double weight =
-              (frac / p_hf) * static_cast<double>(spin_counts[ch]) * chan_mult;
+          const double weight = (frac / p_hf) * static_cast<double>(spin_counts[ch]) * chan_mult;
 
           scf_wf_.eval_mos(core::ConstMatrixView(Rw.row_ptr(ie), 1, 3), spin_id, phi_i, arena);
           scf_wf_.eval_mos(core::ConstMatrixView(r_prime, 1, 3), spin_id, phi_j, arena);

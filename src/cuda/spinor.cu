@@ -29,14 +29,12 @@ __device__ __forceinline__ double warp_max_sp(double v) {
 template <typename SrcT, typename DstT>
 __global__ void cast_arr_sp_kernel(const SrcT* src, DstT* dst, std::size_t n) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx < n) dst[idx] = static_cast<DstT>(src[idx]);
+  if (idx < n)
+    dst[idx] = static_cast<DstT>(src[idx]);
 }
 
 template <typename T>
-__global__ void broadcast_spins_kernel(const double* canon_spins,
-                                       std::size_t B,
-                                       std::size_t ne,
-                                       double* spins_out) {
+__global__ void broadcast_spins_kernel(const double* canon_spins, std::size_t B, std::size_t ne, double* spins_out) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx < B * ne) {
     spins_out[idx] = canon_spins[idx % ne];
@@ -49,16 +47,17 @@ __global__ void broadcast_spins_kernel(const double* canon_spins,
 
 template <typename T, typename SingAtomT>
 __global__ void eval_nuc_singularity_wrapper_accum_kernel(std::size_t B,
-                                                           std::size_t ne,
-                                                           std::size_t na,
-                                                           const T* R,
-                                                           const SingAtomT* atoms,
-                                                           const T* metric_chol_LT,
-                                                           T* log_abs_inout,
-                                                           T* grad_r_inout,
-                                                           T* lap_r_inout) {
+                                                          std::size_t ne,
+                                                          std::size_t na,
+                                                          const T* R,
+                                                          const SingAtomT* atoms,
+                                                          const T* metric_chol_LT,
+                                                          T* log_abs_inout,
+                                                          T* grad_r_inout,
+                                                          T* lap_r_inout) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= B || na == 0) return;
+  if (b >= B || na == 0)
+    return;
 
   const std::size_t D = 3 * ne;
   double val_tot = 0.0;
@@ -77,10 +76,9 @@ __global__ void eval_nuc_singularity_wrapper_accum_kernel(std::size_t B,
       tr_M = 0.0;
       for (int p = 0; p < 3; ++p) {
         for (int q = 0; q < 3; ++q) {
-          M_i[3 * p + q] =
-              static_cast<double>(Li[3 * p + 0]) * static_cast<double>(Li[3 * q + 0]) +
-              static_cast<double>(Li[3 * p + 1]) * static_cast<double>(Li[3 * q + 1]) +
-              static_cast<double>(Li[3 * p + 2]) * static_cast<double>(Li[3 * q + 2]);
+          M_i[3 * p + q] = static_cast<double>(Li[3 * p + 0]) * static_cast<double>(Li[3 * q + 0]) +
+                           static_cast<double>(Li[3 * p + 1]) * static_cast<double>(Li[3 * q + 1]) +
+                           static_cast<double>(Li[3 * p + 2]) * static_cast<double>(Li[3 * q + 2]);
         }
         tr_M += M_i[3 * p + p];
       }
@@ -89,7 +87,8 @@ __global__ void eval_nuc_singularity_wrapper_accum_kernel(std::size_t B,
     double gi_euc[3]{0.0, 0.0, 0.0};
     for (std::size_t a = 0; a < na; ++a) {
       const double s = atoms[a].s;
-      if (s == 0.0) continue;
+      if (s == 0.0)
+        continue;
       const double rho = atoms[a].rho;
       const double dx = rx - atoms[a].x;
       const double dy = ry - atoms[a].y;
@@ -113,7 +112,8 @@ __global__ void eval_nuc_singularity_wrapper_accum_kernel(std::size_t B,
           const double dv[3] = {dx, dy, dz};
           double d_M_d = 0.0;
           for (int p = 0; p < 3; ++p) {
-            for (int q = 0; q < 3; ++q) d_M_d += dv[p] * M_i[3 * p + q] * dv[q];
+            for (int q = 0; q < 3; ++q)
+              d_M_d += dv[p] * M_i[3 * p + q] * dv[q];
           }
           const double rhat_M_rhat = d_M_d * inv_r2;
           const double f_p_over_r = s * rho * inv_r2 * inv_rp;
@@ -149,27 +149,30 @@ __global__ void eval_nuc_singularity_wrapper_accum_kernel(std::size_t B,
 }
 
 template <typename T>
-__global__ void eval_spinor_singularity_fp64_kernel(
-    std::size_t B,
-    std::size_t ne,
-    std::size_t na,
-    bool enabled,
-    const T* R,
-    const double* atoms_f64,
-    const net::SpinorWavefunction::SingAtom* sing_atoms,
-    const T* metric_chol_LT,
-    double* s_val_out,
-    double* grad_s_out,
-    double* lap_s_out) {
+__global__ void eval_spinor_singularity_fp64_kernel(std::size_t B,
+                                                    std::size_t ne,
+                                                    std::size_t na,
+                                                    bool enabled,
+                                                    const T* R,
+                                                    const double* atoms_f64,
+                                                    const net::SpinorWavefunction::SingAtom* sing_atoms,
+                                                    const T* metric_chol_LT,
+                                                    double* s_val_out,
+                                                    double* grad_s_out,
+                                                    double* lap_s_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= B) return;
+  if (b >= B)
+    return;
   const std::size_t D = 3 * ne;
 
   if (!enabled || na == 0) {
-    if (s_val_out != nullptr) s_val_out[b] = 0.0;
-    if (lap_s_out != nullptr) lap_s_out[b] = 0.0;
+    if (s_val_out != nullptr)
+      s_val_out[b] = 0.0;
+    if (lap_s_out != nullptr)
+      lap_s_out[b] = 0.0;
     if (grad_s_out != nullptr) {
-      for (std::size_t d = 0; d < D; ++d) grad_s_out[b * D + d] = 0.0;
+      for (std::size_t d = 0; d < D; ++d)
+        grad_s_out[b * D + d] = 0.0;
     }
     return;
   }
@@ -189,10 +192,9 @@ __global__ void eval_spinor_singularity_fp64_kernel(
       tr_M = 0.0;
       for (int p = 0; p < 3; ++p) {
         for (int q = 0; q < 3; ++q) {
-          M_i[3 * p + q] =
-              static_cast<double>(Li[3 * p + 0]) * static_cast<double>(Li[3 * q + 0]) +
-              static_cast<double>(Li[3 * p + 1]) * static_cast<double>(Li[3 * q + 1]) +
-              static_cast<double>(Li[3 * p + 2]) * static_cast<double>(Li[3 * q + 2]);
+          M_i[3 * p + q] = static_cast<double>(Li[3 * p + 0]) * static_cast<double>(Li[3 * q + 0]) +
+                           static_cast<double>(Li[3 * p + 1]) * static_cast<double>(Li[3 * q + 1]) +
+                           static_cast<double>(Li[3 * p + 2]) * static_cast<double>(Li[3 * q + 2]);
         }
         tr_M += M_i[3 * p + p];
       }
@@ -201,7 +203,8 @@ __global__ void eval_spinor_singularity_fp64_kernel(
     double gi_euc[3]{0.0, 0.0, 0.0};
     for (std::size_t a = 0; a < na; ++a) {
       const double s = sing_atoms[a].s;
-      if (s == 0.0) continue;
+      if (s == 0.0)
+        continue;
       const double rho = sing_atoms[a].rho;
       const double dx = rx - atoms_f64[3 * a + 0];
       const double dy = ry - atoms_f64[3 * a + 1];
@@ -225,7 +228,8 @@ __global__ void eval_spinor_singularity_fp64_kernel(
           const double dv[3] = {dx, dy, dz};
           double d_M_d = 0.0;
           for (int p = 0; p < 3; ++p) {
-            for (int q = 0; q < 3; ++q) d_M_d += dv[p] * M_i[3 * p + q] * dv[q];
+            for (int q = 0; q < 3; ++q)
+              d_M_d += dv[p] * M_i[3 * p + q] * dv[q];
           }
           const double rhat_M_rhat = d_M_d * inv_r2;
           const double f_p_over_r = s * rho * inv_r2 * inv_rp;
@@ -243,16 +247,17 @@ __global__ void eval_spinor_singularity_fp64_kernel(
         gs[2] = gi_euc[2];
       } else {
         for (int c = 0; c < 3; ++c) {
-          gs[c] = static_cast<double>(Li[0 * 3 + c]) * gi_euc[0] +
-                  static_cast<double>(Li[1 * 3 + c]) * gi_euc[1] +
+          gs[c] = static_cast<double>(Li[0 * 3 + c]) * gi_euc[0] + static_cast<double>(Li[1 * 3 + c]) * gi_euc[1] +
                   static_cast<double>(Li[2 * 3 + c]) * gi_euc[2];
         }
       }
     }
   }
 
-  if (s_val_out != nullptr) s_val_out[b] = val_tot;
-  if (lap_s_out != nullptr) lap_s_out[b] = lap_tot;
+  if (s_val_out != nullptr)
+    s_val_out[b] = val_tot;
+  if (lap_s_out != nullptr)
+    lap_s_out[b] = lap_tot;
 }
 
 // =============================================================================
@@ -275,15 +280,19 @@ __global__ void eval_spinor_jastrow_fp64_kernel(std::size_t B,
                                                 double* grad_j_out,
                                                 double* lap_j_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= B) return;
+  if (b >= B)
+    return;
   const std::size_t D = 3 * ne;
 
   if (grad_j_out != nullptr) {
-    for (std::size_t d = 0; d < D; ++d) grad_j_out[b * D + d] = 0.0;
+    for (std::size_t d = 0; d < D; ++d)
+      grad_j_out[b * D + d] = 0.0;
   }
   if (jas_kind == 0 || ne <= 1) {
-    if (j_val_out != nullptr) j_val_out[b] = 0.0;
-    if (lap_j_out != nullptr) lap_j_out[b] = 0.0;
+    if (j_val_out != nullptr)
+      j_val_out[b] = 0.0;
+    if (lap_j_out != nullptr)
+      lap_j_out[b] = 0.0;
     return;
   }
 
@@ -321,8 +330,7 @@ __global__ void eval_spinor_jastrow_fp64_kernel(std::size_t B,
       j_val += -w_par * c_par_a2 * inv_par - w_anti * c_anti_a2 * inv_anti;
 
       if ((grad_j_out != nullptr || lap_j_out != nullptr) && r > 1.0e-30) {
-        const double u1 =
-            w_par * c_par_a2 * inv_par * inv_par + w_anti * c_anti_a2 * inv_anti * inv_anti;
+        const double u1 = w_par * c_par_a2 * inv_par * inv_par + w_anti * c_anti_a2 * inv_anti * inv_anti;
         const double u2 = -2.0 * (w_par * c_par_a2 * inv_par * inv_par * inv_par +
                                   w_anti * c_anti_a2 * inv_anti * inv_anti * inv_anti);
         const double inv_r = 1.0 / r;
@@ -364,7 +372,8 @@ __global__ void eval_spinor_jastrow_fp64_kernel(std::size_t B,
                 mpq += static_cast<double>(Li[3 * p + k]) * static_cast<double>(Li[3 * q + k]) +
                        static_cast<double>(Lj[3 * p + k]) * static_cast<double>(Lj[3 * q + k]);
               }
-              if (p == q) tr_m += mpq;
+              if (p == q)
+                tr_m += mpq;
               rhat_m_rhat += rr[p] * mpq * rr[q];
             }
           }
@@ -374,8 +383,10 @@ __global__ void eval_spinor_jastrow_fp64_kernel(std::size_t B,
     }
   }
 
-  if (j_val_out != nullptr) j_val_out[b] = j_val;
-  if (lap_j_out != nullptr) lap_j_out[b] = j_lap;
+  if (j_val_out != nullptr)
+    j_val_out[b] = j_val;
+  if (lap_j_out != nullptr)
+    lap_j_out[b] = j_lap;
 }
 
 template <typename T>
@@ -390,17 +401,20 @@ __global__ void eval_spin_flip_jastrow_deltas_fp64_kernel(std::size_t B,
                                                           double* delta_j_out,
                                                           double* grad_delta_j_out) {
   const std::size_t bi = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (bi >= B * ne) return;
+  if (bi >= B * ne)
+    return;
   const std::size_t b = bi / ne;
   const std::size_t i = bi % ne;
   const std::size_t D = 3 * ne;
 
   if (grad_delta_j_out != nullptr) {
     double* g_row = grad_delta_j_out + bi * D;
-    for (std::size_t d = 0; d < D; ++d) g_row[d] = 0.0;
+    for (std::size_t d = 0; d < D; ++d)
+      g_row[d] = 0.0;
   }
   if (!active || ne <= 1) {
-    if (delta_j_out != nullptr) delta_j_out[bi] = 0.0;
+    if (delta_j_out != nullptr)
+      delta_j_out[bi] = 0.0;
     return;
   }
 
@@ -414,7 +428,8 @@ __global__ void eval_spin_flip_jastrow_deltas_fp64_kernel(std::size_t B,
   double dj_i = 0.0;
 
   for (std::size_t j = 0; j < ne; ++j) {
-    if (j == i) continue;
+    if (j == i)
+      continue;
     const T* rj = R + (b * ne + j) * 3;
     const double dx = static_cast<double>(ri[0]) - static_cast<double>(rj[0]);
     const double dy = static_cast<double>(ri[1]) - static_cast<double>(rj[1]);
@@ -441,7 +456,8 @@ __global__ void eval_spin_flip_jastrow_deltas_fp64_kernel(std::size_t B,
       g_row[3 * j + 2] -= gz;
     }
   }
-  if (delta_j_out != nullptr) delta_j_out[bi] = dj_i;
+  if (delta_j_out != nullptr)
+    delta_j_out[bi] = dj_i;
 }
 
 template <typename T>
@@ -457,7 +473,8 @@ __global__ void spinor_jastrow_unit_vjp_kernel(std::size_t B_c,
                                                const double* spins,
                                                DeviceMatrixView<T> O_re_c) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= B_c || jas_kind == 0 || ne <= 1 || O_re_c.empty()) return;
+  if (b >= B_c || jas_kind == 0 || ne <= 1 || O_re_c.empty())
+    return;
 
   if (jas_kind == 2) {
     const double raw_iso = static_cast<double>(params[off_iso]);
@@ -531,7 +548,8 @@ __global__ void expand_group_coords_and_metric_kernel(std::size_t B_c,
                                                       T* L_eff_out) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t total = B_c * G * ne;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
 
   const std::size_t i = idx % ne;
   const std::size_t bg = idx / ne;
@@ -556,15 +574,15 @@ __global__ void expand_group_coords_and_metric_kernel(std::size_t B_c,
   if (L_eff_out != nullptr) {
     T* l_dst = L_eff_out + idx * 9;
     if (L_in == nullptr) {
-      for (int q = 0; q < 9; ++q) l_dst[q] = static_cast<T>(ge.R_T[q]);
+      for (int q = 0; q < 9; ++q)
+        l_dst[q] = static_cast<T>(ge.R_T[q]);
     } else {
       const T* li = L_in + (b * ne + i) * 9;
       for (int r = 0; r < 3; ++r) {
         for (int c = 0; c < 3; ++c) {
-          l_dst[3 * r + c] = static_cast<T>(
-              ge.R_T[3 * r + 0] * static_cast<double>(li[0 * 3 + c]) +
-              ge.R_T[3 * r + 1] * static_cast<double>(li[1 * 3 + c]) +
-              ge.R_T[3 * r + 2] * static_cast<double>(li[2 * 3 + c]));
+          l_dst[3 * r + c] = static_cast<T>(ge.R_T[3 * r + 0] * static_cast<double>(li[0 * 3 + c]) +
+                                            ge.R_T[3 * r + 1] * static_cast<double>(li[1 * 3 + c]) +
+                                            ge.R_T[3 * r + 2] * static_cast<double>(li[2 * 3 + c]));
         }
       }
     }
@@ -580,7 +598,8 @@ __global__ void apply_group_su2_primal_kernel(std::size_t B_c,
                                               double* comp_b_4_keff_out) {
   const std::size_t total = B_c * G * kb_plane;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
 
   const std::size_t p = idx % kb_plane;
   const std::size_t bg = idx / kb_plane;
@@ -618,7 +637,8 @@ __global__ void apply_group_su2_jac_kernel(std::size_t B_c,
                                            double* jac_b_d_4_keff_out) {
   const std::size_t total = B_c * D * G * kb_plane;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
 
   const std::size_t p = idx % kb_plane;
   std::size_t rem = idx / kb_plane;
@@ -658,7 +678,8 @@ __global__ void pull_group_su2_cot_kernel(std::size_t B_c,
                                           double* cot_eff_4_kb_out) {
   const std::size_t total = B_c * G * kb_plane;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
 
   const std::size_t p = idx % kb_plane;
   const std::size_t bg = idx / kb_plane;
@@ -698,7 +719,8 @@ __global__ void invert_parity_coords_and_metric_kernel(std::size_t B_c,
                                                        T* R_inv_out,
                                                        T* L_inv_out) {
   const std::size_t bi = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (bi >= B_c * ne) return;
+  if (bi >= B_c * ne)
+    return;
 
   const T* ri = R_in + bi * 3;
   T* ro = R_inv_out + bi * 3;
@@ -709,13 +731,15 @@ __global__ void invert_parity_coords_and_metric_kernel(std::size_t B_c,
   if (L_inv_out != nullptr) {
     T* lo = L_inv_out + bi * 9;
     if (L_in == nullptr) {
-      for (int q = 0; q < 9; ++q) lo[q] = T(0);
+      for (int q = 0; q < 9; ++q)
+        lo[q] = T(0);
       lo[0] = T(-1);
       lo[4] = T(-1);
       lo[8] = T(-1);
     } else {
       const T* li = L_in + bi * 9;
-      for (int q = 0; q < 9; ++q) lo[q] = -li[q];
+      for (int q = 0; q < 9; ++q)
+        lo[q] = -li[q];
     }
   }
 }
@@ -725,21 +749,22 @@ __global__ void invert_parity_coords_and_metric_kernel(std::size_t B_c,
 // =============================================================================
 
 template <typename T>
-__global__ void prepare_thomson_primal_kernel(
-    std::size_t B_eff,
-    std::size_t ne,
-    std::size_t na,
-    bool use_thomson,
-    const net::SpinorWavefunction::ThomsonAtom* ta_arr,
-    T* r_ae_inout,
-    double* r_exact_out,
-    double* c_s_tot_out,
-    double* c_p_atoms_out) {
+__global__ void prepare_thomson_primal_kernel(std::size_t B_eff,
+                                              std::size_t ne,
+                                              std::size_t na,
+                                              bool use_thomson,
+                                              const net::SpinorWavefunction::ThomsonAtom* ta_arr,
+                                              T* r_ae_inout,
+                                              double* r_exact_out,
+                                              double* c_s_tot_out,
+                                              double* c_p_atoms_out) {
   const std::size_t bi = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (bi >= B_eff * ne) return;
+  if (bi >= B_eff * ne)
+    return;
 
   if (na == 0) {
-    if (c_s_tot_out != nullptr) c_s_tot_out[bi] = 1.0;
+    if (c_s_tot_out != nullptr)
+      c_s_tot_out[bi] = 1.0;
     return;
   }
 
@@ -747,9 +772,11 @@ __global__ void prepare_thomson_primal_kernel(
     r_exact_out[bi * na + a] = static_cast<double>(r_ae_inout[bi * na + a]);
   }
   if (!use_thomson) {
-    if (c_s_tot_out != nullptr) c_s_tot_out[bi] = 1.0;
+    if (c_s_tot_out != nullptr)
+      c_s_tot_out[bi] = 1.0;
     if (c_p_atoms_out != nullptr) {
-      for (std::size_t a = 0; a < na; ++a) c_p_atoms_out[bi * na + a] = 1.0;
+      for (std::size_t a = 0; a < na; ++a)
+        c_p_atoms_out[bi * na + a] = 1.0;
     }
     return;
   }
@@ -772,8 +799,7 @@ __global__ void prepare_thomson_primal_kernel(
     const double r = r_exact_out[bi * na + a];
     const double lca = c_p_atoms_out[bi * na + a];
     const double num_p = 1.0 + ta.b1_p * r + ta.b2_p * r * r;
-    const double den_p =
-        (1.0 + ta.d1_p * r) * sqrt(1.0 + (r / ta.r_sat_p) * (r / ta.r_sat_p));
+    const double den_p = (1.0 + ta.d1_p * r) * sqrt(1.0 + (r / ta.r_sat_p) * (r / ta.r_sat_p));
     c_p_atoms_out[bi * na + a] = ta.scale_p * (num_p / den_p) * exp(log_tot - lca);
   }
 }
@@ -788,7 +814,8 @@ __global__ void append_per_walker_spins_1e_primal_kernel(std::size_t B_eff,
                                                          T* out) {
   const std::size_t d_out = d1_in + 1;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= B_eff * ne * d_out) return;
+  if (idx >= B_eff * ne * d_out)
+    return;
   const std::size_t c = idx % d_out;
   const std::size_t bi = idx / d_out;
   if (c < d1_in) {
@@ -809,7 +836,8 @@ __global__ void append_per_walker_spins_2e_primal_kernel(std::size_t B_eff,
   const std::size_t d_out = d2_in + 1;
   const std::size_t npairs = ne * ne;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= B_eff * npairs * d_out) return;
+  if (idx >= B_eff * npairs * d_out)
+    return;
   const std::size_t c = idx % d_out;
   const std::size_t bp = idx / d_out;
   if (c < d2_in) {
@@ -839,7 +867,8 @@ __global__ void build_spinor_sym_primal_kernel(std::size_t B_eff,
                                                T* sym_out) {
   const std::size_t d_sym = 3 * d1 + 2 * d2;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= B_eff * ne * d_sym) return;
+  if (idx >= B_eff * ne * d_sym)
+    return;
 
   const std::size_t col = idx % d_sym;
   const std::size_t bi = idx / d_sym;
@@ -889,7 +918,8 @@ __global__ void build_spinor_sym_jet_kernel(ConstDeviceJetView<T> h1_jet,
   const std::size_t d_sym = sym_jet.channels();
   const std::size_t total = B_eff * planes * ne * d_sym;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
 
   const std::size_t col = idx % d_sym;
   std::size_t rem = idx / d_sym;
@@ -939,7 +969,8 @@ __global__ void spinor_sym_vjp_h1_kernel(std::size_t B_eff,
                                          bool has_skip,
                                          T* dh1_out) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= B_eff * ne * d1) return;
+  if (idx >= B_eff * ne * d1)
+    return;
   const std::size_t m = idx % d1;
   const std::size_t bj = idx / d1;
   const std::size_t bg = bj / ne;
@@ -952,8 +983,7 @@ __global__ void spinor_sym_vjp_h1_kernel(std::size_t B_eff,
   double acc = static_cast<double>(dsym[bj * d_sym + m]);
   for (std::size_t i = 0; i < ne; ++i) {
     const T* row_i = dsym + (bg * ne + i) * d_sym;
-    acc += w_up * static_cast<double>(row_i[d1 + m]) +
-           w_dn * static_cast<double>(row_i[2 * d1 + m]);
+    acc += w_up * static_cast<double>(row_i[d1 + m]) + w_dn * static_cast<double>(row_i[2 * d1 + m]);
   }
   if (has_skip && dh1_skip != nullptr) {
     acc += kInvSqrt2 * static_cast<double>(dh1_skip[idx]);
@@ -972,7 +1002,8 @@ __global__ void spinor_sym_vjp_h2_kernel(std::size_t B_eff,
                                          T* dh2_out) {
   const std::size_t npairs = ne * ne;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= B_eff * npairs * d2) return;
+  if (idx >= B_eff * npairs * d2)
+    return;
   const std::size_t m = idx % d2;
   const std::size_t bp = idx / d2;
   const std::size_t p = bp % npairs;
@@ -1000,23 +1031,21 @@ __global__ void tanh_bias_res_sp_kernel(const T* lin_in,
                                         std::size_t rows,
                                         std::size_t cols) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= rows * cols) return;
-  const double pre = static_cast<double>(lin_in[idx]) +
-                     ((bias != nullptr) ? static_cast<double>(bias[idx % cols]) : 0.0);
+  if (idx >= rows * cols)
+    return;
+  const double pre =
+      static_cast<double>(lin_in[idx]) + ((bias != nullptr) ? static_cast<double>(bias[idx % cols]) : 0.0);
   const double t = tanh(pre);
-  if (tanh_cache_out != nullptr) tanh_cache_out[idx] = static_cast<T>(t);
-  out[idx] = same_dim ? static_cast<T>((static_cast<double>(prev[idx]) + t) * kInvSqrt2)
-                      : static_cast<T>(t);
+  if (tanh_cache_out != nullptr)
+    tanh_cache_out[idx] = static_cast<T>(t);
+  out[idx] = same_dim ? static_cast<T>((static_cast<double>(prev[idx]) + t) * kInvSqrt2) : static_cast<T>(t);
 }
 
 template <typename T>
-__global__ void tanh_res_vjp_sp_kernel(const T* tanh_y,
-                                       const T* dy,
-                                       double scale,
-                                       T* dpre_out,
-                                       std::size_t n) {
+__global__ void tanh_res_vjp_sp_kernel(const T* tanh_y, const T* dy, double scale, T* dpre_out, std::size_t n) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= n) return;
+  if (idx >= n)
+    return;
   const double y = static_cast<double>(tanh_y[idx]);
   dpre_out[idx] = static_cast<T>(scale * static_cast<double>(dy[idx]) * (1.0 - y * y));
 }
@@ -1032,7 +1061,8 @@ __global__ void axpy_vec_sp_kernel(double alpha, const T* x, T* y, std::size_t n
 template <typename T>
 __global__ void add_vec_sp_kernel(const T* a, const T* b, T* out, std::size_t n) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx < n) out[idx] = a[idx] + b[idx];
+  if (idx < n)
+    out[idx] = a[idx] + b[idx];
 }
 
 template <typename T>
@@ -1043,9 +1073,9 @@ __global__ void add_bias_or_tanh_sp_kernel(const T* lin_in,
                                            std::size_t rows,
                                            std::size_t cols) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= rows * cols) return;
-  const double v = static_cast<double>(lin_in[idx]) +
-                   ((bias != nullptr) ? static_cast<double>(bias[idx % cols]) : 0.0);
+  if (idx >= rows * cols)
+    return;
+  const double v = static_cast<double>(lin_in[idx]) + ((bias != nullptr) ? static_cast<double>(bias[idx % cols]) : 0.0);
   out[idx] = static_cast<T>(omit_tanh ? v : tanh(v));
 }
 
@@ -1058,14 +1088,16 @@ __global__ void layernorm_primal_sp_warp_kernel(const T* X_in,
                                                 std::size_t C) {
   const std::size_t row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   const int lane = threadIdx.x & 31;
-  if (row >= rows || C == 0) return;
+  if (row >= rows || C == 0)
+    return;
 
   const T* x_r = X_in + row * C;
   T* y_r = Y_out + row * C;
   const double inv_c = 1.0 / static_cast<double>(C);
 
   double sum_x = 0.0;
-  for (std::size_t c = lane; c < C; c += 32) sum_x += static_cast<double>(x_r[c]);
+  for (std::size_t c = lane; c < C; c += 32)
+    sum_x += static_cast<double>(x_r[c]);
   const double mean = warp_sum_sp(sum_x) * inv_c;
 
   double sum_u2 = 0.0;
@@ -1089,7 +1121,8 @@ __global__ void rmsnorm_primal_sp_warp_kernel(const T* X_in,
                                               std::size_t C) {
   const std::size_t row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   const int lane = threadIdx.x & 31;
-  if (row >= rows || C == 0) return;
+  if (row >= rows || C == 0)
+    return;
 
   primitives::rmsnorm_forward_row(X_in + row * C, scale, C, kNormEps, Y_out + row * C, lane);
 }
@@ -1102,7 +1135,8 @@ __global__ void split_heads_sp_kernel(const T* src,
                                       std::size_t H,
                                       std::size_t dh) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= B_eff * H * ne * dh) return;
+  if (idx >= B_eff * H * ne * dh)
+    return;
   const std::size_t c = idx % dh;
   std::size_t rem = idx / dh;
   const std::size_t t = rem % ne;
@@ -1120,7 +1154,8 @@ __global__ void merge_heads_sp_kernel(const T* src,
                                       std::size_t H,
                                       std::size_t dh) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= B_eff * ne * H * dh) return;
+  if (idx >= B_eff * ne * H * dh)
+    return;
   const std::size_t c = idx % dh;
   std::size_t rem = idx / dh;
   const std::size_t h = rem % H;
@@ -1131,20 +1166,19 @@ __global__ void merge_heads_sp_kernel(const T* src,
 }
 
 template <typename T>
-__global__ void softmax_primal_sp_warp_kernel(const T* S,
-                                              T* P_out,
-                                              std::size_t rows,
-                                              std::size_t K) {
+__global__ void softmax_primal_sp_warp_kernel(const T* S, T* P_out, std::size_t rows, std::size_t K) {
   const std::size_t row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   const int lane = threadIdx.x & 31;
-  if (row >= rows || K == 0) return;
+  if (row >= rows || K == 0)
+    return;
 
   const T* s_row = S + row * K;
   T* p_row = P_out + row * K;
   double local_max = -1.0e300;
   for (std::size_t k = lane; k < K; k += 32) {
     const double v = static_cast<double>(s_row[k]);
-    if (v > local_max) local_max = v;
+    if (v > local_max)
+      local_max = v;
   }
   const double max_s = warp_max_sp(local_max);
 
@@ -1159,14 +1193,11 @@ __global__ void softmax_primal_sp_warp_kernel(const T* S,
 }
 
 template <typename T>
-__global__ void softmax_vjp_sp_warp_kernel(const T* P,
-                                           const T* dP,
-                                           T* dS_out,
-                                           std::size_t rows,
-                                           std::size_t K) {
+__global__ void softmax_vjp_sp_warp_kernel(const T* P, const T* dP, T* dS_out, std::size_t rows, std::size_t K) {
   const std::size_t row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   const int lane = threadIdx.x & 31;
-  if (row >= rows || K == 0) return;
+  if (row >= rows || K == 0)
+    return;
 
   const T* p_row = P + row * K;
   const T* dp_row = dP + row * K;
@@ -1178,8 +1209,7 @@ __global__ void softmax_vjp_sp_warp_kernel(const T* P,
   }
   const double dot_val = warp_sum_sp(local_dot);
   for (std::size_t k = lane; k < K; k += 32) {
-    ds_row[k] = static_cast<T>(static_cast<double>(p_row[k]) *
-                               (static_cast<double>(dp_row[k]) - dot_val));
+    ds_row[k] = static_cast<T>(static_cast<double>(p_row[k]) * (static_cast<double>(dp_row[k]) - dot_val));
   }
 }
 
@@ -1211,9 +1241,9 @@ void eval_self_attn_primal_sp(CudaContext& ctx,
   split_heads_sp_kernel<T><<<blk, 256, 0, ctx.stream()>>>(Q.data(), Qh, B_eff, ne, H, dh);
   FERMINET_CUDA_LAUNCH_CHECK();
   split_heads_sp_kernel<T><<<blk, 256, 0, ctx.stream()>>>(K.data(), Kh, B_eff, ne, H, dh);
-FERMINET_CUDA_LAUNCH_CHECK();
+  FERMINET_CUDA_LAUNCH_CHECK();
   split_heads_sp_kernel<T><<<blk, 256, 0, ctx.stream()>>>(V.data(), Vh, B_eff, ne, H, dh);
-FERMINET_CUDA_LAUNCH_CHECK();
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   const std::size_t bh = B_eff * H;
   const T scale = static_cast<T>(1.0 / std::sqrt(static_cast<double>(dh)));
@@ -1221,53 +1251,49 @@ FERMINET_CUDA_LAUNCH_CHECK();
   T* Ph = ctx.arena().alloc<T>(bh * ne * ne);
   T* Ah = ctx.arena().alloc<T>(tot);
 
-  blas::gemm_strided_batched<T>(
-      ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, ne, ne, dh, scale, Qh, dh,
-      static_cast<long long>(ne * dh), Kh, dh, static_cast<long long>(ne * dh), T(0), Sh, ne,
-      static_cast<long long>(ne * ne), bh);
+  blas::gemm_strided_batched<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, ne, ne, dh, scale, Qh, dh,
+                                static_cast<long long>(ne * dh), Kh, dh, static_cast<long long>(ne * dh), T(0), Sh, ne,
+                                static_cast<long long>(ne * ne), bh);
 
   const std::size_t s_rows = bh * ne;
   softmax_primal_sp_warp_kernel<T>
-      <<<static_cast<unsigned int>((s_rows * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
-          Sh, Ph, s_rows, ne);
+      <<<static_cast<unsigned int>((s_rows * 32 + 127) / 128), 128, 0, ctx.stream()>>>(Sh, Ph, s_rows, ne);
   FERMINET_CUDA_LAUNCH_CHECK();
 
-  blas::gemm_strided_batched<T>(
-      ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, ne, dh, ne, T(1), Ph, ne,
-      static_cast<long long>(ne * ne), Vh, dh, static_cast<long long>(ne * dh), T(0), Ah, dh,
-      static_cast<long long>(ne * dh), bh);
+  blas::gemm_strided_batched<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, ne, dh, ne, T(1), Ph, ne,
+                                static_cast<long long>(ne * ne), Vh, dh, static_cast<long long>(ne * dh), T(0), Ah, dh,
+                                static_cast<long long>(ne * dh), bh);
 
   DeviceMatrixView<T> cat = make_device_arena_matrix<T>(ctx.arena(), B_eff * ne, d_attn);
   merge_heads_sp_kernel<T><<<blk, 256, 0, ctx.stream()>>>(Ah, cat.data(), B_eff, ne, H, dh);
   FERMINET_CUDA_LAUNCH_CHECK();
-  blas::gemm<T>(ctx, cat, ConstDeviceMatrixView<T>(params + am.attn_output.off_w, d_attn, d_attn),
-                out);
+  blas::gemm<T>(ctx, cat, ConstDeviceMatrixView<T>(params + am.attn_output.off_w, d_attn, d_attn), out);
 }
 
 // Primal envelope + `(sigma . rhat_A)` + Thomson assembly -> `[B_eff, 4, Kb, ne, ne]` in FP64:
 template <typename T>
-__global__ void assemble_spinor_channels_primal_kernel(
-    std::size_t B_eff,
-    std::size_t ne,
-    std::size_t na,
-    std::size_t so_atoms,
-    std::size_t Kb,
-    std::size_t n_orb,
-    bool norm_env,
-    std::size_t off_pi,
-    std::size_t off_sigma,
-    const T* params,
-    const T* raw_orb,
-    const T* ae,
-    const T* r_ae_sm,
-    const double* r_exact,
-    const double* c_s_tot,
-    const double* c_p_atoms,
-    double* comp_eff_out) {
+__global__ void assemble_spinor_channels_primal_kernel(std::size_t B_eff,
+                                                       std::size_t ne,
+                                                       std::size_t na,
+                                                       std::size_t so_atoms,
+                                                       std::size_t Kb,
+                                                       std::size_t n_orb,
+                                                       bool norm_env,
+                                                       std::size_t off_pi,
+                                                       std::size_t off_sigma,
+                                                       const T* params,
+                                                       const T* raw_orb,
+                                                       const T* ae,
+                                                       const T* r_ae_sm,
+                                                       const double* r_exact,
+                                                       const double* c_s_tot,
+                                                       const double* c_p_atoms,
+                                                       double* comp_eff_out) {
   const std::size_t M_det = Kb * ne;
   const std::size_t total = B_eff * ne * M_det;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
 
   const std::size_t m = idx % M_det;
   const std::size_t bi = idx / M_det;
@@ -1278,7 +1304,8 @@ __global__ void assemble_spinor_channels_primal_kernel(
 
   const double inv_sqrt_na = (na > 0) ? (1.0 / sqrt(static_cast<double>(na))) : 1.0;
   auto eval_env = [&](std::size_t orb_col) -> double {
-    if (na == 0) return 1.0;
+    if (na == 0)
+      return 1.0;
     double acc = 0.0;
     for (std::size_t a = 0; a < na; ++a) {
       const double r_in = static_cast<double>(r_ae_sm[bi * na + a]);
@@ -1339,18 +1366,14 @@ __global__ void assemble_spinor_channels_primal_kernel(
 // 5. Spinor 5-Plane Local Feature/Thomson/Envelope Jet & Channel Jet Assembly
 // =============================================================================
 
-__device__ __forceinline__ void rescale_derivs_sp_dev(double r,
-                                                      double& s,
-                                                      double& ds,
-                                                      double& d2s) {
+__device__ __forceinline__ void rescale_derivs_sp_dev(double r, double& s, double& ds, double& d2s) {
   if (r < 1.0e-4) {
     const double r2 = r * r;
     const double r3 = r2 * r;
     const double r4 = r2 * r2;
     const double r5 = r4 * r;
     const double r6 = r3 * r3;
-    s = 1.0 - 0.5 * r + (1.0 / 3.0) * r2 - 0.25 * r3 + 0.2 * r4 - (1.0 / 6.0) * r5 +
-        (1.0 / 7.0) * r6;
+    s = 1.0 - 0.5 * r + (1.0 / 3.0) * r2 - 0.25 * r3 + 0.2 * r4 - (1.0 / 6.0) * r5 + (1.0 / 7.0) * r6;
     ds = -0.5 + (2.0 / 3.0) * r - 0.75 * r2 + 0.8 * r3 - (5.0 / 6.0) * r4 + (6.0 / 7.0) * r5;
     d2s = (2.0 / 3.0) - 1.5 * r + 2.4 * r2 - (10.0 / 3.0) * r3 + (30.0 / 7.0) * r4;
   } else {
@@ -1364,27 +1387,27 @@ __device__ __forceinline__ void rescale_derivs_sp_dev(double r,
 }
 
 template <typename T>
-__global__ void build_spinor_1e_and_thomson_jet_kernel(
-    std::size_t B_eff,
-    detail::GpuFeatureParams fp,
-    std::size_t so_atoms,
-    bool use_thomson,
-    bool use_spin_in_bb,
-    const T* R,
-    const double* spins_eff,
-    const double* atoms_f64,
-    const net::SpinorWavefunction::ThomsonAtom* ta_arr,
-    const T* metric_chol_LT,
-    DeviceJetView<T> h1_jet_out,
-    double* rae_in_5p_out,   // [B_eff * ne * na * 5]
-    double* cs_5p_out,       // [B_eff * ne * 5]
-    double* w_so_5p_out,     // [B_eff * ne * so_atoms * 3 * 5]
-    double* lca_scratch_5p)  // [B_eff * ne * max(na, 1) * 5]
+__global__ void build_spinor_1e_and_thomson_jet_kernel(std::size_t B_eff,
+                                                       detail::GpuFeatureParams fp,
+                                                       std::size_t so_atoms,
+                                                       bool use_thomson,
+                                                       bool use_spin_in_bb,
+                                                       const T* R,
+                                                       const double* spins_eff,
+                                                       const double* atoms_f64,
+                                                       const net::SpinorWavefunction::ThomsonAtom* ta_arr,
+                                                       const T* metric_chol_LT,
+                                                       DeviceJetView<T> h1_jet_out,
+                                                       double* rae_in_5p_out,   // [B_eff * ne * na * 5]
+                                                       double* cs_5p_out,       // [B_eff * ne * 5]
+                                                       double* w_so_5p_out,     // [B_eff * ne * so_atoms * 3 * 5]
+                                                       double* lca_scratch_5p)  // [B_eff * ne * max(na, 1) * 5]
 {
   const std::size_t ne = static_cast<std::size_t>(fp.nelec);
   const std::size_t na = static_cast<std::size_t>(fp.natoms);
   const std::size_t bi = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (bi >= B_eff * ne) return;
+  if (bi >= B_eff * ne)
+    return;
 
   const std::size_t i = bi % ne;
   const std::size_t bg = bi / ne;
@@ -1421,8 +1444,7 @@ __global__ void build_spinor_1e_and_thomson_jet_kernel(
         u_grad[d][1] = static_cast<double>(Li[1 * 3 + d]);
         u_grad[d][2] = static_cast<double>(Li[2 * 3 + d]);
       }
-      g_norm2[d] =
-          u_grad[d][0] * u_grad[d][0] + u_grad[d][1] * u_grad[d][1] + u_grad[d][2] * u_grad[d][2];
+      g_norm2[d] = u_grad[d][0] * u_grad[d][0] + u_grad[d][1] * u_grad[d][1] + u_grad[d][2] * u_grad[d][2];
       u_dot_g[d] = ux * u_grad[d][0] + uy * u_grad[d][1] + uz * u_grad[d][2];
     }
 
@@ -1469,7 +1491,8 @@ __global__ void build_spinor_1e_and_thomson_jet_kernel(
         }
         lca[4] = lap_lca;
       }
-      for (int p = 0; p < 5; ++p) log_cs_tot[p] += lca[p];
+      for (int p = 0; p < 5; ++p)
+        log_cs_tot[p] += lca[p];
     }
 
     double* rae_dst = rae_in_5p_out + (bi * na + a) * 5;
@@ -1481,8 +1504,7 @@ __global__ void build_spinor_1e_and_thomson_jet_kernel(
 
     // Build 1e features `feat[5][8]` from `(u_val, u_grad)` and `(r_in_val, r_in_grad, r_in_lap)`:
     double feat[5][8]{};
-    const double gr_norm2 =
-        r_in_grad[0] * r_in_grad[0] + r_in_grad[1] * r_in_grad[1] + r_in_grad[2] * r_in_grad[2];
+    const double gr_norm2 = r_in_grad[0] * r_in_grad[0] + r_in_grad[1] * r_in_grad[1] + r_in_grad[2] * r_in_grad[2];
     if (!fp.rescale_inputs) {
       feat[0][0] = r_in_val;
       feat[0][1] = u_val[0];
@@ -1514,21 +1536,19 @@ __global__ void build_spinor_1e_and_thomson_jet_kernel(
         feat[1][1 + c] = u_grad[0][c] * s + u_val[c] * gs0;
         feat[2][1 + c] = u_grad[1][c] * s + u_val[c] * gs1;
         feat[3][1 + c] = u_grad[2][c] * s + u_val[c] * gs2;
-        feat[4][1 + c] = u_val[c] * lap_s +
-                         2.0 * (u_grad[0][c] * gs0 + u_grad[1][c] * gs1 + u_grad[2][c] * gs2);
+        feat[4][1 + c] = u_val[c] * lap_s + 2.0 * (u_grad[0][c] * gs0 + u_grad[1][c] * gs1 + u_grad[2][c] * gs2);
       }
     }
 
     if (fp.zora_features) {
       const double z =
-          (a < static_cast<std::size_t>(fp.z_scale_len) && fp.d_z_scale != nullptr)
-              ? fp.d_z_scale[a]
-              : 1.0;
+          (a < static_cast<std::size_t>(fp.z_scale_len) && fp.d_z_scale != nullptr) ? fp.d_z_scale[a] : 1.0;
       const double u_lap_zero[3] = {0.0, 0.0, 0.0};
       double z5[5][4];
       primitives::eval_zora_1e_5p(z, u_val, u_grad, u_lap_zero, r_in_val, r_in_grad, r_in_lap, z5);
       for (int p = 0; p < 5; ++p) {
-        for (int c = 0; c < 4; ++c) feat[p][4 + c] = z5[p][c];
+        for (int c = 0; c < 4; ++c)
+          feat[p][4 + c] = z5[p][c];
       }
     }
 
@@ -1581,7 +1601,8 @@ __global__ void build_spinor_1e_and_thomson_jet_kernel(
     }
 
     double rh_5p[3][5]{};
-    for (int c = 0; c < 3; ++c) rh_5p[c][0] = rh[c];
+    for (int c = 0; c < 3; ++c)
+      rh_5p[c][0] = rh[c];
     if (r > 1.0e-30) {
       const double inv_r2 = inv_r * inv_r;
       for (int d = 0; d < 3; ++d) {
@@ -1598,7 +1619,8 @@ __global__ void build_spinor_1e_and_thomson_jet_kernel(
 
     if (!use_thomson) {
       for (int c = 0; c < 3; ++c) {
-        for (int p = 0; p < 5; ++p) w_dst[c * 5 + p] = rh_5p[c][p];
+        for (int p = 0; p < 5; ++p)
+          w_dst[c * 5 + p] = rh_5p[c][p];
       }
     } else {
       const auto& ta = ta_arr[a];
@@ -1617,9 +1639,8 @@ __global__ void build_spinor_1e_and_thomson_jet_kernel(
 
       const double Fv = ta.scale_p * Nv * Uv * Vv;
       const double Fp = ta.scale_p * (Np * Uv * Vv + Nv * Up * Vv + Nv * Uv * Vp);
-      const double Fpp =
-          ta.scale_p * (Npp * Uv * Vv + Nv * Upp * Vv + Nv * Uv * Vpp +
-                        2.0 * (Np * Up * Vv + Np * Uv * Vp + Nv * Up * Vp));
+      const double Fpp = ta.scale_p * (Npp * Uv * Vv + Nv * Upp * Vv + Nv * Uv * Vpp +
+                                       2.0 * (Np * Up * Vv + Np * Uv * Vp + Nv * Up * Vp));
 
       double fp_5p[5]{Fv, 0.0, 0.0, 0.0, 0.0};
       if (r > 1.0e-30) {
@@ -1639,8 +1660,7 @@ __global__ void build_spinor_1e_and_thomson_jet_kernel(
       const double lo3 = log_cs_tot[3] - lca[3];
       const double lo4 = log_cs_tot[4] - lca[4];
       const double eo = exp(lo0);
-      const double oc_5p[5] = {
-          eo, eo * lo1, eo * lo2, eo * lo3, eo * (lo4 + lo1 * lo1 + lo2 * lo2 + lo3 * lo3)};
+      const double oc_5p[5] = {eo, eo * lo1, eo * lo2, eo * lo3, eo * (lo4 + lo1 * lo1 + lo2 * lo2 + lo3 * lo3)};
 
       double cp_5p[5];
       cp_5p[0] = fp_5p[0] * oc_5p[0];
@@ -1676,7 +1696,8 @@ __global__ void append_per_walker_spins_2e_jet_kernel(ConstDeviceJetView<T> ee_j
   const std::size_t d_in = d_out - 1;
   const std::size_t total = B_eff * planes * npairs * d_out;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
 
   const std::size_t c = idx % d_out;
   std::size_t rem = idx / d_out;
@@ -1690,8 +1711,7 @@ __global__ void append_per_walker_spins_2e_jet_kernel(ConstDeviceJetView<T> ee_j
   } else if (pl == 0 && use_spin && spins_eff != nullptr) {
     const std::size_t i = p / ne;
     const std::size_t j = p % ne;
-    h2_jet_out.data()[idx] =
-        (i == j) ? T(0) : static_cast<T>(spins_eff[bg * ne + i] * spins_eff[bg * ne + j]);
+    h2_jet_out.data()[idx] = (i == j) ? T(0) : static_cast<T>(spins_eff[bg * ne + i] * spins_eff[bg * ne + j]);
   } else {
     h2_jet_out.data()[idx] = T(0);
   }
@@ -1719,7 +1739,8 @@ __global__ void assemble_spinor_channels_jet_kernel(std::size_t B_eff,
   const std::size_t D = 3 * ne;
   const std::size_t total = B_eff * ne * M_det;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
 
   const std::size_t m = idx % M_det;
   const std::size_t bi = idx / M_det;
@@ -1842,10 +1863,12 @@ __global__ void assemble_spinor_channels_jet_kernel(std::size_t B_eff,
   const std::size_t kb_plane = Kb * ne * ne;
   const std::size_t dst_off = (k * ne + i) * ne + j;
   double* comp_dst = comp_eff_out + bg * 4 * kb_plane;
-  for (int c = 0; c < 4; ++c) comp_dst[c * kb_plane + dst_off] = val4[c];
+  for (int c = 0; c < 4; ++c)
+    comp_dst[c * kb_plane + dst_off] = val4[c];
   if (lap_eff_out != nullptr) {
     double* lap_dst = lap_eff_out + bg * 4 * kb_plane;
-    for (int c = 0; c < 4; ++c) lap_dst[c * kb_plane + dst_off] = lap4[c];
+    for (int c = 0; c < 4; ++c)
+      lap_dst[c * kb_plane + dst_off] = lap4[c];
   }
 
   if (jac_eff_out != nullptr) {
@@ -1857,7 +1880,8 @@ __global__ void assemble_spinor_channels_jet_kernel(std::size_t B_eff,
 
       auto accum_grad = [&](int comp_idx, std::size_t raw_col, const double f5[5]) {
         double term = f5[0] * static_cast<double>(rg_d[raw_col]);
-        if (is_local) term += f5[1 + loc_b] * static_cast<double>(rv[raw_col]);
+        if (is_local)
+          term += f5[1 + loc_b] * static_cast<double>(rv[raw_col]);
         g4[comp_idx] += term;
       };
 
@@ -1909,7 +1933,8 @@ __global__ void assemble_spinor_channels_jet_kernel(std::size_t B_eff,
       }
 
       double* j_dst = jac_eff_out + (bg * D + d) * 4 * kb_plane;
-      for (int c = 0; c < 4; ++c) j_dst[c * kb_plane + dst_off] = g4[c];
+      for (int c = 0; c < 4; ++c)
+        j_dst[c * kb_plane + dst_off] = g4[c];
     }
   }
 }
@@ -1929,7 +1954,8 @@ __global__ void assemble_complex_slater_mats_fp64_kernel(std::size_t B_c,
   const std::size_t keff_plane = Keff * ne * ne;
   const std::size_t total = B_c * keff_plane;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
 
   const std::size_t p = idx % keff_plane;
   const std::size_t b = idx / keff_plane;
@@ -1972,7 +1998,8 @@ __global__ void complex_slogdet_inv_per_matrix_fp64_kernel(std::size_t M_mats,
                                                            double* A_inv_re_out,
                                                            double* A_inv_im_out) {
   const std::size_t m = blockIdx.x;
-  if (m >= M_mats) return;
+  if (m >= M_mats)
+    return;
 
   const std::size_t cols = need_inv ? (2 * N) : N;
   __shared__ double sm_re[16 * 32];
@@ -2027,8 +2054,7 @@ __global__ void complex_slogdet_inv_per_matrix_fp64_kernel(std::size_t M_mats,
       if (threadIdx.x < stride) {
         const double o_m = s_best_mag2[threadIdx.x + stride];
         const std::size_t o_r = s_best_row[threadIdx.x + stride];
-        if (o_m > s_best_mag2[threadIdx.x] ||
-            (o_m == s_best_mag2[threadIdx.x] && o_r < s_best_row[threadIdx.x])) {
+        if (o_m > s_best_mag2[threadIdx.x] || (o_m == s_best_mag2[threadIdx.x] && o_r < s_best_row[threadIdx.x])) {
           s_best_mag2[threadIdx.x] = o_m;
           s_best_row[threadIdx.x] = o_r;
         }
@@ -2039,7 +2065,8 @@ __global__ void complex_slogdet_inv_per_matrix_fp64_kernel(std::size_t M_mats,
     const double piv_mag2 = s_best_mag2[0];
     const std::size_t piv_r = s_best_row[0];
     if (!(piv_mag2 > 1.0e-600) || !isfinite(piv_mag2)) {
-      if (threadIdx.x == 0) s_singular = 1;
+      if (threadIdx.x == 0)
+        s_singular = 1;
       __syncthreads();
       break;
     }
@@ -2093,7 +2120,8 @@ __global__ void complex_slogdet_inv_per_matrix_fp64_kernel(std::size_t M_mats,
     const std::size_t n_cols = cols - c_start;
     for (std::size_t idx = threadIdx.x; idx < n_rows * n_cols; idx += blockDim.x) {
       const std::size_t r = r_start + (idx / n_cols);
-      if (r == p) continue;
+      if (r == p)
+        continue;
       const std::size_t c = c_start + (idx % n_cols);
       const double fr = W_re[r * cols + p];
       const double fi = W_im[r * cols + p];
@@ -2155,17 +2183,21 @@ __global__ void logsumexp_complex_dets_fp64_kernel(std::size_t B_c,
                                                    double* alpha_re_out,
                                                    double* alpha_im_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= B_c) return;
+  if (b >= B_c)
+    return;
 
   double max_ld = -1.0 / 0.0;
   for (std::size_t k = 0; k < Keff; ++k) {
     const std::size_t bk = b * Keff + k;
-    if (!singular[bk] && logabs[bk] > max_ld) max_ld = logabs[bk];
+    if (!singular[bk] && logabs[bk] > max_ld)
+      max_ld = logabs[bk];
   }
 
   if (!isfinite(max_ld)) {
-    if (out_phase != nullptr) out_phase[b] = 0.0;
-    if (out_logabs != nullptr) out_logabs[b] = -1.0 / 0.0;
+    if (out_phase != nullptr)
+      out_phase[b] = 0.0;
+    if (out_logabs != nullptr)
+      out_logabs[b] = -1.0 / 0.0;
     if (alpha_re_out != nullptr && alpha_im_out != nullptr) {
       for (std::size_t k = 0; k < Keff; ++k) {
         alpha_re_out[b * Keff + k] = 0.0;
@@ -2186,8 +2218,10 @@ __global__ void logsumexp_complex_dets_fp64_kernel(std::size_t B_c,
   }
   const double mag = hypot(zr, zi);
   if (!(mag > 0.0)) {
-    if (out_phase != nullptr) out_phase[b] = 0.0;
-    if (out_logabs != nullptr) out_logabs[b] = -1.0 / 0.0;
+    if (out_phase != nullptr)
+      out_phase[b] = 0.0;
+    if (out_logabs != nullptr)
+      out_logabs[b] = -1.0 / 0.0;
     if (alpha_re_out != nullptr && alpha_im_out != nullptr) {
       for (std::size_t k = 0; k < Keff; ++k) {
         alpha_re_out[b * Keff + k] = 0.0;
@@ -2198,8 +2232,10 @@ __global__ void logsumexp_complex_dets_fp64_kernel(std::size_t B_c,
   }
 
   const double js = ((j_val != nullptr) ? j_val[b] : 0.0) + ((s_val != nullptr) ? s_val[b] : 0.0);
-  if (out_phase != nullptr) out_phase[b] = atan2(zi, zr);
-  if (out_logabs != nullptr) out_logabs[b] = log(mag) + max_ld + js;
+  if (out_phase != nullptr)
+    out_phase[b] = atan2(zi, zr);
+  if (out_logabs != nullptr)
+    out_logabs[b] = log(mag) + max_ld + js;
 
   if (alpha_re_out != nullptr && alpha_im_out != nullptr) {
     const double inv_m2 = 1.0 / (mag * mag);
@@ -2238,7 +2274,8 @@ __global__ void slater_det_grad_lap_fp64_kernel(std::size_t B_c,
                                                 double* det_lap_re_out,
                                                 double* det_lap_im_out) {
   const std::size_t bk = blockIdx.x;
-  if (bk >= B_c * Keff) return;
+  if (bk >= B_c * Keff)
+    return;
 
   const std::size_t b = bk / Keff;
   const std::size_t k = bk % Keff;
@@ -2346,10 +2383,8 @@ __global__ void slater_det_grad_lap_fp64_kernel(std::size_t B_c,
         const double gui = jac_d[1 * keff_plane + off];
         const double gdr = jac_d[2 * keff_plane + off];
         const double gdi = jac_d[3 * keff_plane + off];
-        const double da_r =
-            cup_r * gur - cup_i * gui + cdn_r * gdr - cdn_i * gdi;
-        const double da_i =
-            cup_r * gui + cup_i * gur + cdn_r * gdi + cdn_i * gdr;
+        const double da_r = cup_r * gur - cup_i * gui + cdn_r * gdr - cdn_i * gdi;
+        const double da_i = cup_r * gui + cup_i * gur + cdn_r * gdi + cdn_i * gdr;
         const double air = Ai_re[p * ne + j];
         const double aii = Ai_im[p * ne + j];
         hr += da_r * air - da_i * aii;
@@ -2418,17 +2453,22 @@ __global__ void combine_multidet_jet_fp64_kernel(std::size_t B_c,
                                                  double* lap_re_out,
                                                  double* lap_im_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= B_c) return;
+  if (b >= B_c)
+    return;
 
   if (!isfinite(out_logabs[b])) {
     if (grad_re_out != nullptr) {
-      for (std::size_t d = 0; d < D; ++d) grad_re_out[b * D + d] = 0.0;
+      for (std::size_t d = 0; d < D; ++d)
+        grad_re_out[b * D + d] = 0.0;
     }
     if (grad_im_out != nullptr) {
-      for (std::size_t d = 0; d < D; ++d) grad_im_out[b * D + d] = 0.0;
+      for (std::size_t d = 0; d < D; ++d)
+        grad_im_out[b * D + d] = 0.0;
     }
-    if (lap_re_out != nullptr) lap_re_out[b] = 0.0;
-    if (lap_im_out != nullptr) lap_im_out[b] = 0.0;
+    if (lap_re_out != nullptr)
+      lap_re_out[b] = 0.0;
+    if (lap_im_out != nullptr)
+      lap_im_out[b] = 0.0;
     return;
   }
 
@@ -2437,7 +2477,8 @@ __global__ void combine_multidet_jet_fp64_kernel(std::size_t B_c,
   double lap_i = 0.0;
   for (std::size_t k = 0; k < Keff; ++k) {
     const std::size_t bk = b * Keff + k;
-    if (singular[bk]) continue;
+    if (singular[bk])
+      continue;
     const double ar = alpha_re[bk], ai = alpha_im[bk];
     const double lr = det_lap_re[bk], li = det_lap_im[bk];
     lap_r += ar * lr - ai * li;
@@ -2448,7 +2489,8 @@ __global__ void combine_multidet_jet_fp64_kernel(std::size_t B_c,
     double gr = 0.0, gi = 0.0;
     for (std::size_t k = 0; k < Keff; ++k) {
       const std::size_t bk = b * Keff + k;
-      if (singular[bk]) continue;
+      if (singular[bk])
+        continue;
       const double ar = alpha_re[bk], ai = alpha_im[bk];
       const double dgr = det_grad_re[bk * D + d];
       const double dgi = det_grad_im[bk * D + d];
@@ -2457,7 +2499,8 @@ __global__ void combine_multidet_jet_fp64_kernel(std::size_t B_c,
     }
     for (std::size_t k = 0; k < Keff; ++k) {
       const std::size_t bk = b * Keff + k;
-      if (singular[bk]) continue;
+      if (singular[bk])
+        continue;
       const double df_r = det_grad_re[bk * D + d] - gr;
       const double df_i = det_grad_im[bk * D + d] - gi;
       const double df2_r = df_r * df_r - df_i * df_i;
@@ -2467,16 +2510,17 @@ __global__ void combine_multidet_jet_fp64_kernel(std::size_t B_c,
       lap_i += ar * df2_i + ai * df2_r;
     }
     if (grad_re_out != nullptr) {
-      grad_re_out[b * D + d] =
-          gr + (gj != nullptr ? gj[b * D + d] : 0.0) + (gs != nullptr ? gs[b * D + d] : 0.0);
+      grad_re_out[b * D + d] = gr + (gj != nullptr ? gj[b * D + d] : 0.0) + (gs != nullptr ? gs[b * D + d] : 0.0);
     }
     if (grad_im_out != nullptr) {
       grad_im_out[b * D + d] = gi;
     }
   }
 
-  if (lap_re_out != nullptr) lap_re_out[b] = lap_r;
-  if (lap_im_out != nullptr) lap_im_out[b] = lap_i;
+  if (lap_re_out != nullptr)
+    lap_re_out[b] = lap_r;
+  if (lap_im_out != nullptr)
+    lap_im_out[b] = lap_i;
 }
 
 __global__ void combine_parity_primal_fp64_kernel(std::size_t B_c,
@@ -2492,12 +2536,15 @@ __global__ void combine_parity_primal_fp64_kernel(std::size_t B_c,
                                                   double* w2_re_out,
                                                   double* w2_im_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= B_c) return;
+  if (b >= B_c)
+    return;
 
   const double m = fmax(l1[b], l2[b]);
   if (!isfinite(m)) {
-    if (p_out != nullptr) p_out[b] = 0.0;
-    if (l_out != nullptr) l_out[b] = -1.0 / 0.0;
+    if (p_out != nullptr)
+      p_out[b] = 0.0;
+    if (l_out != nullptr)
+      l_out[b] = -1.0 / 0.0;
     if (w1_re_out != nullptr) {
       w1_re_out[b] = w1_im_out[b] = w2_re_out[b] = w2_im_out[b] = 0.0;
     }
@@ -2519,16 +2566,20 @@ __global__ void combine_parity_primal_fp64_kernel(std::size_t B_c,
   const double zi = z1_i + z2_i;
   const double mag = hypot(zr, zi);
   if (!(mag > 0.0)) {
-    if (p_out != nullptr) p_out[b] = 0.0;
-    if (l_out != nullptr) l_out[b] = -1.0 / 0.0;
+    if (p_out != nullptr)
+      p_out[b] = 0.0;
+    if (l_out != nullptr)
+      l_out[b] = -1.0 / 0.0;
     if (w1_re_out != nullptr) {
       w1_re_out[b] = w1_im_out[b] = w2_re_out[b] = w2_im_out[b] = 0.0;
     }
     return;
   }
 
-  if (p_out != nullptr) p_out[b] = atan2(zi, zr);
-  if (l_out != nullptr) l_out[b] = m + log(mag);
+  if (p_out != nullptr)
+    p_out[b] = atan2(zi, zr);
+  if (l_out != nullptr)
+    l_out[b] = m + log(mag);
   if (w1_re_out != nullptr) {
     const double inv_m2 = 1.0 / (mag * mag);
     w1_re_out[b] = (z1_r * zr + z1_i * zi) * inv_m2;
@@ -2560,16 +2611,25 @@ __global__ void combine_parity_jet_fp64_kernel(std::size_t B_c,
                                                double* lap_r_out,
                                                double* lap_i_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= B_c) return;
+  if (b >= B_c)
+    return;
 
   const double m = fmax(l1[b], l2[b]);
   if (!isfinite(m)) {
-    if (p_out != nullptr) p_out[b] = 0.0;
-    if (l_out != nullptr) l_out[b] = -1.0 / 0.0;
-    if (gr_out != nullptr) for (std::size_t d = 0; d < D; ++d) gr_out[b * D + d] = 0.0;
-    if (gi_out != nullptr) for (std::size_t d = 0; d < D; ++d) gi_out[b * D + d] = 0.0;
-    if (lap_r_out != nullptr) lap_r_out[b] = 0.0;
-    if (lap_i_out != nullptr) lap_i_out[b] = 0.0;
+    if (p_out != nullptr)
+      p_out[b] = 0.0;
+    if (l_out != nullptr)
+      l_out[b] = -1.0 / 0.0;
+    if (gr_out != nullptr)
+      for (std::size_t d = 0; d < D; ++d)
+        gr_out[b * D + d] = 0.0;
+    if (gi_out != nullptr)
+      for (std::size_t d = 0; d < D; ++d)
+        gi_out[b * D + d] = 0.0;
+    if (lap_r_out != nullptr)
+      lap_r_out[b] = 0.0;
+    if (lap_i_out != nullptr)
+      lap_i_out[b] = 0.0;
     return;
   }
 
@@ -2587,12 +2647,20 @@ __global__ void combine_parity_jet_fp64_kernel(std::size_t B_c,
   const double zr = z1_r + z2_r, zi = z1_i + z2_i;
   const double mag = hypot(zr, zi);
   if (!(mag > 0.0)) {
-    if (p_out != nullptr) p_out[b] = 0.0;
-    if (l_out != nullptr) l_out[b] = -1.0 / 0.0;
-    if (gr_out != nullptr) for (std::size_t d = 0; d < D; ++d) gr_out[b * D + d] = 0.0;
-    if (gi_out != nullptr) for (std::size_t d = 0; d < D; ++d) gi_out[b * D + d] = 0.0;
-    if (lap_r_out != nullptr) lap_r_out[b] = 0.0;
-    if (lap_i_out != nullptr) lap_i_out[b] = 0.0;
+    if (p_out != nullptr)
+      p_out[b] = 0.0;
+    if (l_out != nullptr)
+      l_out[b] = -1.0 / 0.0;
+    if (gr_out != nullptr)
+      for (std::size_t d = 0; d < D; ++d)
+        gr_out[b * D + d] = 0.0;
+    if (gi_out != nullptr)
+      for (std::size_t d = 0; d < D; ++d)
+        gi_out[b * D + d] = 0.0;
+    if (lap_r_out != nullptr)
+      lap_r_out[b] = 0.0;
+    if (lap_i_out != nullptr)
+      lap_i_out[b] = 0.0;
     return;
   }
 
@@ -2609,8 +2677,10 @@ __global__ void combine_parity_jet_fp64_kernel(std::size_t B_c,
     const double a2r = g2_r[b * D + d], a2i = g2_i[b * D + d];
     const double gtr = w1_r * a1r - w1_i * a1i + w2_r * a2r - w2_i * a2i;
     const double gti = w1_r * a1i + w1_i * a1r + w2_r * a2i + w2_i * a2r;
-    if (gr_out != nullptr) gr_out[b * D + d] = gtr;
-    if (gi_out != nullptr) gi_out[b * D + d] = gti;
+    if (gr_out != nullptr)
+      gr_out[b * D + d] = gtr;
+    if (gi_out != nullptr)
+      gi_out[b * D + d] = gti;
 
     const double df1r = a1r - gtr, df1i = a1i - gti;
     const double df2r = a2r - gtr, df2i = a2i - gti;
@@ -2622,10 +2692,14 @@ __global__ void combine_parity_jet_fp64_kernel(std::size_t B_c,
 
   const double t1r = lap1_r[b] + diff1_r, t1i = lap1_i[b] + diff1_i;
   const double t2r = lap2_r[b] + diff2_r, t2i = lap2_i[b] + diff2_i;
-  if (p_out != nullptr) p_out[b] = atan2(zi, zr);
-  if (l_out != nullptr) l_out[b] = m + log(mag);
-  if (lap_r_out != nullptr) lap_r_out[b] = w1_r * t1r - w1_i * t1i + w2_r * t2r - w2_i * t2i;
-  if (lap_i_out != nullptr) lap_i_out[b] = w1_r * t1i + w1_i * t1r + w2_r * t2i + w2_i * t2r;
+  if (p_out != nullptr)
+    p_out[b] = atan2(zi, zr);
+  if (l_out != nullptr)
+    l_out[b] = m + log(mag);
+  if (lap_r_out != nullptr)
+    lap_r_out[b] = w1_r * t1r - w1_i * t1i + w2_r * t2r - w2_i * t2i;
+  if (lap_i_out != nullptr)
+    lap_i_out[b] = w1_r * t1i + w1_i * t1r + w2_r * t2i + w2_i * t2r;
 }
 
 // =============================================================================
@@ -2649,7 +2723,8 @@ __global__ void build_slater_wirtinger_cot_fp64_kernel(std::size_t B_c,
   const std::size_t keff_plane = Keff * nn;
   const std::size_t total = B_c * keff_plane;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
 
   const std::size_t p = idx % keff_plane;
   const std::size_t b = idx / keff_plane;
@@ -2725,7 +2800,8 @@ __global__ void unpack_cot_to_raw_and_denv_kernel(std::size_t B_eff,
   const std::size_t M_det = Kb * ne;
   const std::size_t total = B_eff * ne * M_det;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
 
   const std::size_t m = idx % M_det;
   const std::size_t bi = idx / M_det;
@@ -2744,7 +2820,8 @@ __global__ void unpack_cot_to_raw_and_denv_kernel(std::size_t B_eff,
 
   const double inv_sqrt_na = (na > 0) ? (1.0 / sqrt(static_cast<double>(na))) : 1.0;
   auto eval_env = [&](std::size_t orb_col) -> double {
-    if (na == 0) return 1.0;
+    if (na == 0)
+      return 1.0;
     double acc = 0.0;
     for (std::size_t a = 0; a < na; ++a) {
       const double r_in = static_cast<double>(r_ae_sm[bi * na + a]);
@@ -2765,8 +2842,7 @@ __global__ void unpack_cot_to_raw_and_denv_kernel(std::size_t B_eff,
     dro[2 * orb_col + 0] = static_cast<T>(dp_r * ev);
     dro[2 * orb_col + 1] = static_cast<T>(dp_i * ev);
     if (denv != nullptr) {
-      denv[orb_col] = dp_r * static_cast<double>(ro[2 * orb_col + 0]) +
-                      dp_i * static_cast<double>(ro[2 * orb_col + 1]);
+      denv[orb_col] = dp_r * static_cast<double>(ro[2 * orb_col + 0]) + dp_i * static_cast<double>(ro[2 * orb_col + 1]);
     }
   };
 
@@ -2782,12 +2858,8 @@ __global__ void unpack_cot_to_raw_and_denv_kernel(std::size_t B_eff,
     const double rz = static_cast<double>(aev[2]) * inv_r;
     const double cp = (c_p_atoms != nullptr) ? c_p_atoms[bi * na + a] : 1.0;
 
-    write_ch((2 + 2 * a) * M_det + m,
-             cp * (rz * gur + rx * gdr + ry * gdi),
-             cp * (rz * gui - ry * gdr + rx * gdi));
-    write_ch((3 + 2 * a) * M_det + m,
-             cp * (rx * gur - ry * gui - rz * gdr),
-             cp * (ry * gur + rx * gui - rz * gdi));
+    write_ch((2 + 2 * a) * M_det + m, cp * (rz * gur + rx * gdr + ry * gdi), cp * (rz * gui - ry * gdr + rx * gdi));
+    write_ch((3 + 2 * a) * M_det + m, cp * (rx * gur - ry * gui - rz * gdr), cp * (ry * gur + rx * gui - rz * gdi));
   }
 }
 
@@ -2805,7 +2877,8 @@ __global__ void reduce_env_vjp_per_walker_kernel(std::size_t B_c,
                                                  DeviceMatrixView<T> O_c) {
   const std::size_t env_sz = na * n_orb;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= B_c * env_sz || O_c.empty()) return;
+  if (idx >= B_c * env_sz || O_c.empty())
+    return;
 
   const std::size_t am = idx % env_sz;
   const std::size_t b = idx / env_sz;
@@ -2842,7 +2915,8 @@ __global__ void layernorm_vjp_sp_warp_kernel(const T* X_in,
                                              std::size_t C) {
   const std::size_t row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   const int lane = threadIdx.x & 31;
-  if (row >= rows || C == 0) return;
+  if (row >= rows || C == 0)
+    return;
 
   const T* x_r = X_in + row * C;
   const T* dy_r = dY + row * C;
@@ -2851,7 +2925,8 @@ __global__ void layernorm_vjp_sp_warp_kernel(const T* X_in,
   const double inv_c = 1.0 / static_cast<double>(C);
 
   double sum_x = 0.0;
-  for (std::size_t c = lane; c < C; c += 32) sum_x += static_cast<double>(x_r[c]);
+  for (std::size_t c = lane; c < C; c += 32)
+    sum_x += static_cast<double>(x_r[c]);
   const double mean = warp_sum_sp(sum_x) * inv_c;
 
   double sum_u2 = 0.0;
@@ -2890,10 +2965,11 @@ __global__ void rmsnorm_vjp_sp_warp_kernel(const T* X_in,
                                            std::size_t C) {
   const std::size_t row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   const int lane = threadIdx.x & 31;
-  if (row >= rows || C == 0) return;
+  if (row >= rows || C == 0)
+    return;
 
-  primitives::rmsnorm_vjp_row(X_in + row * C, scale, dY + row * C, C, kNormEps, dX_out + row * C,
-                              dy_xh_out + row * C, false, lane);
+  primitives::rmsnorm_vjp_row(X_in + row * C, scale, dY + row * C, C, kNormEps, dX_out + row * C, dy_xh_out + row * C,
+                              false, lane);
 }
 
 template <typename T>
@@ -2907,17 +2983,20 @@ __global__ void reduce_norm_params_per_walker_sp_kernel(std::size_t B_c,
                                                         const T* dy_xh,
                                                         DeviceMatrixView<T> O_c) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= B_c * C || O_c.empty()) return;
+  if (idx >= B_c * C || O_c.empty())
+    return;
   const std::size_t b = idx / C;
   const std::size_t c = idx % C;
 
   double sum_off = 0.0, sum_sc = 0.0;
   for (std::size_t t = 0; t < G_ne; ++t) {
     const std::size_t row_c = (b * G_ne + t) * C + c;
-    if (has_offset) sum_off += static_cast<double>(dY[row_c]);
+    if (has_offset)
+      sum_off += static_cast<double>(dY[row_c]);
     sum_sc += static_cast<double>(dy_xh[row_c]);
   }
-  if (has_offset) O_c(b, off_offset + c) = static_cast<T>(sum_off);
+  if (has_offset)
+    O_c(b, off_offset + c) = static_cast<T>(sum_off);
   O_c(b, off_scale + c) = static_cast<T>(sum_sc);
 }
 
@@ -2929,16 +3008,16 @@ void accum_kfac_G_im_chunked(CudaContext& ctx,
                              ConstDeviceMatrixView<T> dY_im,
                              DeviceKfacStats<T>* kfac_stats,
                              std::size_t blk_idx) {
-  if (kfac_stats == nullptr || blk_idx >= kfac_stats->num_blocks() ||
-      !(*kfac_stats)[blk_idx].has_kronecker() || B_c == 0 || num_tokens == 0) {
+  if (kfac_stats == nullptr || blk_idx >= kfac_stats->num_blocks() || !(*kfac_stats)[blk_idx].has_kronecker() ||
+      B_c == 0 || num_tokens == 0) {
     return;
   }
   auto& kp = (*kfac_stats)[blk_idx].kron[0];
   const std::size_t M = B_c * num_tokens;
   const std::size_t d_g = kp.d_g;
   const T alpha = static_cast<T>(2.0 / static_cast<double>(B_total * num_tokens));
-  blas::gemm<T>(ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, d_g, d_g, M, alpha,
-                dY_im.data(), dY_im.ld(), dY_im.data(), dY_im.ld(), T(1), kp.d_G.data(), d_g);
+  blas::gemm<T>(ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, d_g, d_g, M, alpha, dY_im.data(), dY_im.ld(),
+                dY_im.data(), dY_im.ld(), T(1), kp.d_G.data(), d_g);
 }
 
 template <typename T>
@@ -2950,7 +3029,8 @@ __global__ void accum_kfac_diag_complex_kernel(ConstDeviceMatrixView<T> O_re_c,
                                                T* diag_sq_acc,
                                                T* diag_sum_acc) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= param_size) return;
+  if (i >= param_size)
+    return;
   const std::size_t B_c = O_re_c.rows();
   const std::size_t col = param_offset + i;
   double sum_sq = 0.0, sum_re = 0.0;
@@ -2960,8 +3040,7 @@ __global__ void accum_kfac_diag_complex_kernel(ConstDeviceMatrixView<T> O_re_c,
     sum_sq += gr * gr + gi * gi;
     sum_re += gr;
   }
-  diag_sq_acc[i] =
-      static_cast<T>(static_cast<double>(diag_sq_acc[i]) + (2.0 * inv_b_total) * sum_sq);
+  diag_sq_acc[i] = static_cast<T>(static_cast<double>(diag_sq_acc[i]) + (2.0 * inv_b_total) * sum_sq);
   if (diag_sum_acc != nullptr) {
     diag_sum_acc[i] = static_cast<T>(static_cast<double>(diag_sum_acc[i]) + inv_b_total * sum_re);
   }
@@ -2981,7 +3060,8 @@ __global__ void combine_parity_O_chunk_kernel(std::size_t B_c,
                                               DeviceMatrixView<T> O_re_out,
                                               DeviceMatrixView<T> O_im_out) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= B_c * P) return;
+  if (idx >= B_c * P)
+    return;
   const std::size_t b = idx / P;
   const std::size_t p = idx % P;
 
@@ -3003,7 +3083,8 @@ __global__ void accum_weighted_complex_grad_kernel(ConstDeviceMatrixView<T> O_re
   const std::size_t p = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t B_c = O_re_c.rows();
   const std::size_t P = O_re_c.cols();
-  if (p >= P) return;
+  if (p >= P)
+    return;
 
   double acc = 0.0;
   for (std::size_t b = 0; b < B_c; ++b) {
@@ -3056,9 +3137,9 @@ void eval_self_attn_vjp_sp(CudaContext& ctx,
   split_heads_sp_kernel<T><<<blk, 256, 0, ctx.stream()>>>(Q.data(), Qh, B_eff, ne, H, dh);
   FERMINET_CUDA_LAUNCH_CHECK();
   split_heads_sp_kernel<T><<<blk, 256, 0, ctx.stream()>>>(K.data(), Kh, B_eff, ne, H, dh);
-FERMINET_CUDA_LAUNCH_CHECK();
+  FERMINET_CUDA_LAUNCH_CHECK();
   split_heads_sp_kernel<T><<<blk, 256, 0, ctx.stream()>>>(V.data(), Vh, B_eff, ne, H, dh);
-FERMINET_CUDA_LAUNCH_CHECK();
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   const std::size_t bh = B_eff * H;
   const T scale = static_cast<T>(1.0 / std::sqrt(static_cast<double>(dh)));
@@ -3066,28 +3147,25 @@ FERMINET_CUDA_LAUNCH_CHECK();
   T* Ph = ctx.arena().alloc<T>(bh * ne * ne);
   T* Ah = ctx.arena().alloc<T>(tot);
 
-  blas::gemm_strided_batched<T>(
-      ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, ne, ne, dh, scale, Qh, dh,
-      static_cast<long long>(ne * dh), Kh, dh, static_cast<long long>(ne * dh), T(0), Sh, ne,
-      static_cast<long long>(ne * ne), bh);
+  blas::gemm_strided_batched<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, ne, ne, dh, scale, Qh, dh,
+                                static_cast<long long>(ne * dh), Kh, dh, static_cast<long long>(ne * dh), T(0), Sh, ne,
+                                static_cast<long long>(ne * ne), bh);
   const std::size_t s_rows = bh * ne;
   const unsigned int s_blk = static_cast<unsigned int>((s_rows * 32 + 127) / 128);
   softmax_primal_sp_warp_kernel<T><<<s_blk, 128, 0, ctx.stream()>>>(Sh, Ph, s_rows, ne);
   FERMINET_CUDA_LAUNCH_CHECK();
-  blas::gemm_strided_batched<T>(
-      ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, ne, dh, ne, T(1), Ph, ne,
-      static_cast<long long>(ne * ne), Vh, dh, static_cast<long long>(ne * dh), T(0), Ah, dh,
-      static_cast<long long>(ne * dh), bh);
+  blas::gemm_strided_batched<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, ne, dh, ne, T(1), Ph, ne,
+                                static_cast<long long>(ne * ne), Vh, dh, static_cast<long long>(ne * dh), T(0), Ah, dh,
+                                static_cast<long long>(ne * dh), bh);
 
   DeviceMatrixView<T> cat = make_device_arena_matrix<T>(ctx.arena(), B_eff * ne, d_attn);
   merge_heads_sp_kernel<T><<<blk, 256, 0, ctx.stream()>>>(Ah, cat.data(), B_eff, ne, H, dh);
   FERMINET_CUDA_LAUNCH_CHECK();
 
   DeviceMatrixView<T> dAttn = make_device_arena_matrix<T>(ctx.arena(), B_eff * ne, d_attn);
-  detail::linear_vjp_chunked<T>(ctx, B_c, B_total, G_ne, cat, W_out, dOut, dAttn,
-                                DeviceMatrixView<T>{}, nullptr, false, false,
-                                kfac_g_only ? nullptr : kfac_stats, am.attn_output.blk_idx, false,
-                                O_c, am.attn_output.off_w, 0);
+  detail::linear_vjp_chunked<T>(ctx, B_c, B_total, G_ne, cat, W_out, dOut, dAttn, DeviceMatrixView<T>{}, nullptr, false,
+                                false, kfac_g_only ? nullptr : kfac_stats, am.attn_output.blk_idx, false, O_c,
+                                am.attn_output.off_w, 0);
   if (kfac_g_only) {
     accum_kfac_G_im_chunked<T>(ctx, B_c, B_total, G_ne, dOut, kfac_stats, am.attn_output.blk_idx);
   }
@@ -3102,24 +3180,20 @@ FERMINET_CUDA_LAUNCH_CHECK();
   T* dKh = ctx.arena().alloc<T>(tot);
   T* dVh = ctx.arena().alloc<T>(tot);
 
-  blas::gemm_strided_batched<T>(
-      ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, ne, ne, dh, T(1), dAh, dh,
-      static_cast<long long>(ne * dh), Vh, dh, static_cast<long long>(ne * dh), T(0), dPh, ne,
-      static_cast<long long>(ne * ne), bh);
-  blas::gemm_strided_batched<T>(
-      ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, ne, dh, ne, T(1), Ph, ne,
-      static_cast<long long>(ne * ne), dAh, dh, static_cast<long long>(ne * dh), T(0), dVh, dh,
-      static_cast<long long>(ne * dh), bh);
+  blas::gemm_strided_batched<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, ne, ne, dh, T(1), dAh, dh,
+                                static_cast<long long>(ne * dh), Vh, dh, static_cast<long long>(ne * dh), T(0), dPh, ne,
+                                static_cast<long long>(ne * ne), bh);
+  blas::gemm_strided_batched<T>(ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, ne, dh, ne, T(1), Ph, ne,
+                                static_cast<long long>(ne * ne), dAh, dh, static_cast<long long>(ne * dh), T(0), dVh,
+                                dh, static_cast<long long>(ne * dh), bh);
   softmax_vjp_sp_warp_kernel<T><<<s_blk, 128, 0, ctx.stream()>>>(Ph, dPh, dSh, s_rows, ne);
   FERMINET_CUDA_LAUNCH_CHECK();
-  blas::gemm_strided_batched<T>(
-      ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, ne, dh, ne, scale, dSh, ne,
-      static_cast<long long>(ne * ne), Kh, dh, static_cast<long long>(ne * dh), T(0), dQh, dh,
-      static_cast<long long>(ne * dh), bh);
-  blas::gemm_strided_batched<T>(
-      ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, ne, dh, ne, scale, dSh, ne,
-      static_cast<long long>(ne * ne), Qh, dh, static_cast<long long>(ne * dh), T(0), dKh, dh,
-      static_cast<long long>(ne * dh), bh);
+  blas::gemm_strided_batched<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, ne, dh, ne, scale, dSh, ne,
+                                static_cast<long long>(ne * ne), Kh, dh, static_cast<long long>(ne * dh), T(0), dQh, dh,
+                                static_cast<long long>(ne * dh), bh);
+  blas::gemm_strided_batched<T>(ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, ne, dh, ne, scale, dSh, ne,
+                                static_cast<long long>(ne * ne), Qh, dh, static_cast<long long>(ne * dh), T(0), dKh, dh,
+                                static_cast<long long>(ne * dh), bh);
 
   DeviceMatrixView<T> dQ = make_device_arena_matrix<T>(ctx.arena(), B_eff * ne, d_attn);
   DeviceMatrixView<T> dK = make_device_arena_matrix<T>(ctx.arena(), B_eff * ne, d_attn);
@@ -3127,22 +3201,16 @@ FERMINET_CUDA_LAUNCH_CHECK();
   merge_heads_sp_kernel<T><<<blk, 256, 0, ctx.stream()>>>(dQh, dQ.data(), B_eff, ne, H, dh);
   FERMINET_CUDA_LAUNCH_CHECK();
   merge_heads_sp_kernel<T><<<blk, 256, 0, ctx.stream()>>>(dKh, dK.data(), B_eff, ne, H, dh);
-FERMINET_CUDA_LAUNCH_CHECK();
+  FERMINET_CUDA_LAUNCH_CHECK();
   merge_heads_sp_kernel<T><<<blk, 256, 0, ctx.stream()>>>(dVh, dV.data(), B_eff, ne, H, dh);
-FERMINET_CUDA_LAUNCH_CHECK();
+  FERMINET_CUDA_LAUNCH_CHECK();
 
-  detail::linear_vjp_chunked<T>(ctx, B_c, B_total, G_ne, X, W_q, dQ, dX_accum,
-                                DeviceMatrixView<T>{}, nullptr, false, true,
-                                kfac_g_only ? nullptr : kfac_stats, am.q_w.blk_idx, false, O_c,
-                                am.q_w.off_w, 0);
-  detail::linear_vjp_chunked<T>(ctx, B_c, B_total, G_ne, X, W_k, dK, dX_accum,
-                                DeviceMatrixView<T>{}, nullptr, false, true,
-                                kfac_g_only ? nullptr : kfac_stats, am.k_w.blk_idx, false, O_c,
-                                am.k_w.off_w, 0);
-  detail::linear_vjp_chunked<T>(ctx, B_c, B_total, G_ne, X, W_v, dV, dX_accum,
-                                DeviceMatrixView<T>{}, nullptr, false, true,
-                                kfac_g_only ? nullptr : kfac_stats, am.v_w.blk_idx, false, O_c,
-                                am.v_w.off_w, 0);
+  detail::linear_vjp_chunked<T>(ctx, B_c, B_total, G_ne, X, W_q, dQ, dX_accum, DeviceMatrixView<T>{}, nullptr, false,
+                                true, kfac_g_only ? nullptr : kfac_stats, am.q_w.blk_idx, false, O_c, am.q_w.off_w, 0);
+  detail::linear_vjp_chunked<T>(ctx, B_c, B_total, G_ne, X, W_k, dK, dX_accum, DeviceMatrixView<T>{}, nullptr, false,
+                                true, kfac_g_only ? nullptr : kfac_stats, am.k_w.blk_idx, false, O_c, am.k_w.off_w, 0);
+  detail::linear_vjp_chunked<T>(ctx, B_c, B_total, G_ne, X, W_v, dV, dX_accum, DeviceMatrixView<T>{}, nullptr, false,
+                                true, kfac_g_only ? nullptr : kfac_stats, am.v_w.blk_idx, false, O_c, am.v_w.off_w, 0);
   if (kfac_g_only) {
     accum_kfac_G_im_chunked<T>(ctx, B_c, B_total, G_ne, dQ, kfac_stats, am.q_w.blk_idx);
     accum_kfac_G_im_chunked<T>(ctx, B_c, B_total, G_ne, dK, kfac_stats, am.k_w.blk_idx);
@@ -3169,7 +3237,8 @@ __global__ void build_ghf_mse_cot_fp64_kernel(std::size_t B_c,
                                               double* dj_scale_b_out,
                                               double* cot_comp_b_4_keff_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= B_c) return;
+  if (b >= B_c)
+    return;
 
   const std::size_t nn = ne * ne;
   const std::size_t keff_plane = Keff * nn;
@@ -3177,8 +3246,7 @@ __global__ void build_ghf_mse_cot_fp64_kernel(std::size_t B_c,
   const double j_scale = has_jastrow ? exp(j_val_b[b] / static_cast<double>(ne)) : 1.0;
 
   const double* src = comp_b_4_keff + b * 4 * keff_plane;
-  double* cot =
-      (cot_comp_b_4_keff_out != nullptr) ? (cot_comp_b_4_keff_out + b * 4 * keff_plane) : nullptr;
+  double* cot = (cot_comp_b_4_keff_out != nullptr) ? (cot_comp_b_4_keff_out + b * 4 * keff_plane) : nullptr;
   const double* tr = target_re_b_nn + b * nn;
   const double* ti = target_im_b_nn + b * nn;
 
@@ -3205,10 +3273,8 @@ __global__ void build_ghf_mse_cot_fp64_kernel(std::size_t B_c,
         const double dr = src[2 * keff_plane + p];
         const double di = src[3 * keff_plane + p];
 
-        const double orb_r =
-            j_scale * (cup_r * ur - cup_i * ui + cdn_r * dr - cdn_i * di);
-        const double orb_i =
-            j_scale * (cup_r * ui + cup_i * ur + cdn_r * di + cdn_i * dr);
+        const double orb_r = j_scale * (cup_r * ur - cup_i * ui + cdn_r * dr - cdn_i * di);
+        const double orb_i = j_scale * (cup_r * ui + cup_i * ur + cdn_r * di + cdn_i * dr);
 
         const double err_r = orb_r - tr[i * ne + j];
         const double err_i = orb_i - ti[i * ne + j];
@@ -3246,7 +3312,8 @@ __global__ void scale_jastrow_col_in_O_kernel(std::size_t B_c,
                                               const double* dj_scale_b,
                                               DeviceMatrixView<T> O_c) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= B_c || jas_kind == 0 || O_c.empty()) return;
+  if (b >= B_c || jas_kind == 0 || O_c.empty())
+    return;
   const double sc = dj_scale_b[b];
   if (jas_kind == 2) {
     O_c(b, off_iso) = static_cast<T>(static_cast<double>(O_c(b, off_iso)) * sc);
@@ -3263,13 +3330,12 @@ __global__ void scale_jastrow_col_in_O_kernel(std::size_t B_c,
 // =============================================================================
 
 template <typename T>
-GpuNuclearSingularityWavefunction<T>::GpuNuclearSingularityWavefunction(
-    CudaContext& ctx,
-    std::shared_ptr<GpuWavefunction<T>> inner,
-    const SystemSpec& sys,
-    double singularity_radius,
-    int ell,
-    double speed_of_light)
+GpuNuclearSingularityWavefunction<T>::GpuNuclearSingularityWavefunction(CudaContext& ctx,
+                                                                        std::shared_ptr<GpuWavefunction<T>> inner,
+                                                                        const SystemSpec& sys,
+                                                                        double singularity_radius,
+                                                                        int ell,
+                                                                        double speed_of_light)
     : inner_(std::move(inner)), nelec_(sys.num_electrons()), natoms_(sys.num_atoms()) {
   if (!inner_) {
     throw std::invalid_argument("GpuNuclearSingularityWavefunction: inner wavefunction is null");
@@ -3288,8 +3354,7 @@ GpuNuclearSingularityWavefunction<T>::GpuNuclearSingularityWavefunction(
       }
       const double z_max = std::max(z_raw, 1.0);
       h_atoms[a].rho = (singularity_radius > 0.0) ? singularity_radius : std::max(0.5, 1.0 / z_max);
-      h_atoms[a].s = std::sqrt(static_cast<double>(ell_safe * (ell_safe + 1)) + 1.0 -
-                               (z_raw / c) * (z_raw / c)) -
+      h_atoms[a].s = std::sqrt(static_cast<double>(ell_safe * (ell_safe + 1)) + 1.0 - (z_raw / c) * (z_raw / c)) -
                      static_cast<double>(ell_safe + 1);
     } else {
       h_atoms[a].rho = (singularity_radius > 0.0) ? singularity_radius : 0.5;
@@ -3309,7 +3374,8 @@ void GpuNuclearSingularityWavefunction<T>::eval_log_psi_batch(CudaContext& ctx,
                                                               T* d_sign,
                                                               T* d_log_abs) const {
   inner_->eval_log_psi_batch(ctx, B, d_R, d_sign, d_log_abs);
-  if (B == 0 || natoms_ == 0 || d_log_abs == nullptr) return;
+  if (B == 0 || natoms_ == 0 || d_log_abs == nullptr)
+    return;
   eval_nuc_singularity_wrapper_accum_kernel<T, AtomSingularityDev>
       <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
           B, nelec_, natoms_, d_R, d_sing_atoms_.data(), nullptr, d_log_abs, nullptr, nullptr);
@@ -3326,27 +3392,26 @@ void GpuNuclearSingularityWavefunction<T>::eval_jet_batch(CudaContext& ctx,
                                                           T* d_lap_r,
                                                           const T* d_metric_chol_LT) const {
   inner_->eval_jet_batch(ctx, B, d_R, d_sign, d_log_abs, d_grad_r, d_lap_r, d_metric_chol_LT);
-  if (B == 0 || natoms_ == 0) return;
+  if (B == 0 || natoms_ == 0)
+    return;
   eval_nuc_singularity_wrapper_accum_kernel<T, AtomSingularityDev>
       <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
-          B, nelec_, natoms_, d_R, d_sing_atoms_.data(), d_metric_chol_LT, d_log_abs, d_grad_r,
-          d_lap_r);
+          B, nelec_, natoms_, d_R, d_sing_atoms_.data(), d_metric_chol_LT, d_log_abs, d_grad_r, d_lap_r);
   FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
-void GpuNuclearSingularityWavefunction<T>::eval_param_grad_batch_view(
-    CudaContext& ctx,
-    std::size_t B,
-    const T* d_R,
-    const T* d_walker_weights,
-    T* d_grad_params_out,
-    DeviceMatrixView<T> d_spring_O_out,
-    DeviceKfacStats<T>* kfac_stats,
-    T* d_sign_out,
-    T* d_log_abs_out) const {
-  inner_->eval_param_grad_batch_view(ctx, B, d_R, d_walker_weights, d_grad_params_out,
-                                     d_spring_O_out, kfac_stats, d_sign_out, d_log_abs_out);
+void GpuNuclearSingularityWavefunction<T>::eval_param_grad_batch_view(CudaContext& ctx,
+                                                                      std::size_t B,
+                                                                      const T* d_R,
+                                                                      const T* d_walker_weights,
+                                                                      T* d_grad_params_out,
+                                                                      DeviceMatrixView<T> d_spring_O_out,
+                                                                      DeviceKfacStats<T>* kfac_stats,
+                                                                      T* d_sign_out,
+                                                                      T* d_log_abs_out) const {
+  inner_->eval_param_grad_batch_view(ctx, B, d_R, d_walker_weights, d_grad_params_out, d_spring_O_out, kfac_stats,
+                                     d_sign_out, d_log_abs_out);
   if (B > 0 && natoms_ > 0 && d_log_abs_out != nullptr) {
     eval_nuc_singularity_wrapper_accum_kernel<T, AtomSingularityDev>
         <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
@@ -3360,8 +3425,7 @@ void GpuNuclearSingularityWavefunction<T>::eval_param_grad_batch_view(
 // =============================================================================
 
 template <typename T>
-GpuSpinorWavefunction<T>::GpuSpinorWavefunction(CudaContext& ctx,
-                                                const net::SpinorWavefunction& cpu_wf)
+GpuSpinorWavefunction<T>::GpuSpinorWavefunction(CudaContext& ctx, const net::SpinorWavefunction& cpu_wf)
     : ref_wf_(cpu_wf) {
   init_device_tables(ctx);
 }
@@ -3389,8 +3453,7 @@ void GpuSpinorWavefunction<T>::init_device_tables(CudaContext& ctx) {
   }
 
   if (!ref_wf_.thomson_atoms().empty()) {
-    d_thomson_atoms_.upload(
-        ref_wf_.thomson_atoms().data(), ref_wf_.thomson_atoms().size(), ctx.stream());
+    d_thomson_atoms_.upload(ref_wf_.thomson_atoms().data(), ref_wf_.thomson_atoms().size(), ctx.stream());
   }
   if (!ref_wf_.sing_atoms().empty()) {
     d_sing_atoms_.upload(ref_wf_.sing_atoms().data(), ref_wf_.sing_atoms().size(), ctx.stream());
@@ -3412,8 +3475,7 @@ void GpuSpinorWavefunction<T>::init_device_tables(CudaContext& ctx) {
   d_group_elems_.upload(h_ge.data(), h_ge.size(), ctx.stream());
 
   if (!ref_wf_.feature_spec().z_scale.empty()) {
-    d_z_scales_.upload(
-        ref_wf_.feature_spec().z_scale.data(), ref_wf_.feature_spec().z_scale.size(), ctx.stream());
+    d_z_scales_.upload(ref_wf_.feature_spec().z_scale.data(), ref_wf_.feature_spec().z_scale.size(), ctx.stream());
   }
 
   // Scale default chunk sizes inversely with group size `|G|` so VRAM stays bounded for `O` (24):
@@ -3437,35 +3499,33 @@ void GpuSpinorWavefunction<T>::download_params(CudaContext& ctx, double* h_param
 template <typename T>
 void GpuSpinorWavefunction<T>::ensure_default_spins(CudaContext& ctx, std::size_t B) const {
   const std::size_t ne = system().num_electrons();
-  if (B == 0 || d_spins_.size() >= B * ne) return;
+  if (B == 0 || d_spins_.size() >= B * ne)
+    return;
   DeviceArenaScope scope(ctx.arena());
   double* d_canon = ctx.arena().alloc<double>(ne);
   FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_canon, ref_wf_.current_spins().data(), ne * sizeof(double),
                                       cudaMemcpyHostToDevice, ctx.stream()));
   d_spins_.resize(B * ne, false, ctx.stream());
   broadcast_spins_kernel<T>
-      <<<static_cast<unsigned int>((B * ne + 255) / 256), 256, 0, ctx.stream()>>>(
-          d_canon, B, ne, d_spins_.data());
+      <<<static_cast<unsigned int>((B * ne + 255) / 256), 256, 0, ctx.stream()>>>(d_canon, B, ne, d_spins_.data());
   FERMINET_CUDA_LAUNCH_CHECK();
   ctx.synchronize();
 }
 
 template <typename T>
-void GpuSpinorWavefunction<T>::upload_spins(CudaContext& ctx,
-                                            std::size_t B,
-                                            const double* h_spins_b_x_ne) {
+void GpuSpinorWavefunction<T>::upload_spins(CudaContext& ctx, std::size_t B, const double* h_spins_b_x_ne) {
   const std::size_t ne = system().num_electrons();
-  if (B == 0) return;
+  if (B == 0)
+    return;
   d_spins_.upload(h_spins_b_x_ne, B * ne, ctx.stream());
   ctx.synchronize();
 }
 
 template <typename T>
-void GpuSpinorWavefunction<T>::download_spins(CudaContext& ctx,
-                                              std::size_t B,
-                                              double* h_spins_b_x_ne_out) const {
+void GpuSpinorWavefunction<T>::download_spins(CudaContext& ctx, std::size_t B, double* h_spins_b_x_ne_out) const {
   const std::size_t ne = system().num_electrons();
-  if (B == 0) return;
+  if (B == 0)
+    return;
   ensure_default_spins(ctx, B);
   d_spins_.download(h_spins_b_x_ne_out, B * ne, ctx.stream());
   ctx.synchronize();
@@ -3480,35 +3540,36 @@ void GpuSpinorWavefunction<T>::eval_spinor_jastrow_batch(CudaContext& ctx,
                                                          double* d_j_val_out,
                                                          double* d_grad_j_out,
                                                          double* d_lap_j_out) const {
-  if (B == 0) return;
+  if (B == 0)
+    return;
   const auto& jm = ref_wf_.jas_meta();
   int jas_kind = 0;
-  if (jm.kind == net::JastrowKind::kSimpleEE) jas_kind = 1;
-  else if (jm.kind == net::JastrowKind::kSpatialEE) jas_kind = 2;
-  eval_spinor_jastrow_fp64_kernel<T>
-      <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
-          B, system().num_electrons(), jas_kind, jm.spatial_cusp, jm.off_ee_anti, jm.off_ee_par,
-          jm.off_ee_iso, d_params_.data(), d_R_b_x_3ne, d_spins_f64, d_metric_chol_LT, d_j_val_out,
-          d_grad_j_out, d_lap_j_out);
+  if (jm.kind == net::JastrowKind::kSimpleEE)
+    jas_kind = 1;
+  else if (jm.kind == net::JastrowKind::kSpatialEE)
+    jas_kind = 2;
+  eval_spinor_jastrow_fp64_kernel<T><<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
+      B, system().num_electrons(), jas_kind, jm.spatial_cusp, jm.off_ee_anti, jm.off_ee_par, jm.off_ee_iso,
+      d_params_.data(), d_R_b_x_3ne, d_spins_f64, d_metric_chol_LT, d_j_val_out, d_grad_j_out, d_lap_j_out);
   FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
-void GpuSpinorWavefunction<T>::eval_spin_flip_jastrow_deltas_batch(
-    CudaContext& ctx,
-    std::size_t B,
-    const T* d_R_b_x_3ne,
-    const double* d_spins_f64,
-    double* d_delta_j_b_ne_out,
-    double* d_grad_delta_j_b_ne_3n_out) const {
+void GpuSpinorWavefunction<T>::eval_spin_flip_jastrow_deltas_batch(CudaContext& ctx,
+                                                                   std::size_t B,
+                                                                   const T* d_R_b_x_3ne,
+                                                                   const double* d_spins_f64,
+                                                                   double* d_delta_j_b_ne_out,
+                                                                   double* d_grad_delta_j_b_ne_3n_out) const {
   const std::size_t ne = system().num_electrons();
-  if (B == 0) return;
+  if (B == 0)
+    return;
   const auto& jm = ref_wf_.jas_meta();
   const bool active = !is_continuous_spin() && (jm.kind == net::JastrowKind::kSimpleEE) && (ne > 1);
   eval_spin_flip_jastrow_deltas_fp64_kernel<T>
       <<<static_cast<unsigned int>((B * ne + 255) / 256), 256, 0, ctx.stream()>>>(
-          B, ne, active, jm.off_ee_anti, jm.off_ee_par, d_params_.data(), d_R_b_x_3ne, d_spins_f64,
-          d_delta_j_b_ne_out, d_grad_delta_j_b_ne_3n_out);
+          B, ne, active, jm.off_ee_anti, jm.off_ee_par, d_params_.data(), d_R_b_x_3ne, d_spins_f64, d_delta_j_b_ne_out,
+          d_grad_delta_j_b_ne_3n_out);
   FERMINET_CUDA_LAUNCH_CHECK();
 }
 
@@ -3520,24 +3581,24 @@ void GpuSpinorWavefunction<T>::eval_spinor_singularity_batch(CudaContext& ctx,
                                                              double* d_s_val_out,
                                                              double* d_grad_s_out,
                                                              double* d_lap_s_out) const {
-  if (B == 0) return;
+  if (B == 0)
+    return;
   const std::size_t na = system().num_atoms();
   const bool enabled = config().nuclear_singularity && (na > 0);
-  eval_spinor_singularity_fp64_kernel<T>
-      <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
-          B, system().num_electrons(), na, enabled, d_R_b_x_3ne, d_atoms_f64_.data(),
-          d_sing_atoms_.data(), d_metric_chol_LT, d_s_val_out, d_grad_s_out, d_lap_s_out);
+  eval_spinor_singularity_fp64_kernel<T><<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
+      B, system().num_electrons(), na, enabled, d_R_b_x_3ne, d_atoms_f64_.data(), d_sing_atoms_.data(),
+      d_metric_chol_LT, d_s_val_out, d_grad_s_out, d_lap_s_out);
   FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
-void GpuSpinorWavefunction<T>::eval_expanded_geoms_primal(
-    CudaContext& ctx,
-    std::size_t B_eff,
-    const T* d_R_eff,
-    const double* d_spins_eff_f64,
-    double* d_comp_eff_4_kb_n_n_out) const {
-  if (B_eff == 0) return;
+void GpuSpinorWavefunction<T>::eval_expanded_geoms_primal(CudaContext& ctx,
+                                                          std::size_t B_eff,
+                                                          const T* d_R_eff,
+                                                          const double* d_spins_eff_f64,
+                                                          double* d_comp_eff_4_kb_n_n_out) const {
+  if (B_eff == 0)
+    return;
   DeviceArenaScope scope(ctx.arena());
   const std::size_t ne = system().num_electrons();
   const std::size_t na = system().num_atoms();
@@ -3553,17 +3614,14 @@ void GpuSpinorWavefunction<T>::eval_expanded_geoms_primal(
   T* d_r_ae = (na > 0) ? ctx.arena().alloc<T>(B_eff * ne * na) : nullptr;
   T* d_ee = need_ee ? ctx.arena().alloc<T>(B_eff * ne * ne * 3) : nullptr;
   T* d_r_ee = need_ee ? ctx.arena().alloc<T>(B_eff * ne * ne) : nullptr;
-  detail::cuda_build_raw_coords_batch<T>(
-      ctx, B_eff, ne, na, d_R_eff, d_atoms_.data(), d_ae, d_r_ae, d_ee, d_r_ee);
+  detail::cuda_build_raw_coords_batch<T>(ctx, B_eff, ne, na, d_R_eff, d_atoms_.data(), d_ae, d_r_ae, d_ee, d_r_ee);
 
   double* d_r_exact = (na > 0) ? ctx.arena().alloc<double>(B_eff * ne * na) : nullptr;
   double* d_cs_tot = use_thomson ? ctx.arena().alloc<double>(B_eff * ne) : nullptr;
   double* d_cp_atoms = use_thomson ? ctx.arena().alloc<double>(B_eff * ne * na) : nullptr;
   if (na > 0) {
-    prepare_thomson_primal_kernel<T>
-        <<<static_cast<unsigned int>((B_eff * ne + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_eff, ne, na, use_thomson, d_thomson_atoms_.data(), d_r_ae, d_r_exact, d_cs_tot,
-            d_cp_atoms);
+    prepare_thomson_primal_kernel<T><<<static_cast<unsigned int>((B_eff * ne + 255) / 256), 256, 0, ctx.stream()>>>(
+        B_eff, ne, na, use_thomson, d_thomson_atoms_.data(), d_r_ae, d_r_exact, d_cs_tot, d_cp_atoms);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 
@@ -3574,16 +3632,15 @@ void GpuSpinorWavefunction<T>::eval_expanded_geoms_primal(
     const std::size_t d_attn = d_orb_in;
     const auto& emb = ref_wf_.embed_meta();
     T* d_ae_feat = (fp.d1_in > 0) ? ctx.arena().alloc<T>(B_eff * ne * fp.d1_in) : nullptr;
-    detail::cuda_eval_input_features_primal_batch<T>(
-        ctx, B_eff, fp, d_ae, d_r_ae, nullptr, nullptr, d_ae_feat, nullptr);
+    detail::cuda_eval_input_features_primal_batch<T>(ctx, B_eff, fp, d_ae, d_r_ae, nullptr, nullptr, d_ae_feat,
+                                                     nullptr);
 
     T* d_feat = d_ae_feat;
     if (ref_wf_.eff_spin_in_backbone()) {
       d_feat = ctx.arena().alloc<T>(B_eff * ne * emb.in_dim);
       append_per_walker_spins_1e_primal_kernel<T>
           <<<static_cast<unsigned int>((B_eff * ne * emb.in_dim + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_eff, ne, static_cast<std::size_t>(fp.d1_in), true, d_ae_feat, d_spins_eff_f64,
-              d_feat);
+              B_eff, ne, static_cast<std::size_t>(fp.d1_in), true, d_ae_feat, d_spins_eff_f64, d_feat);
       FERMINET_CUDA_LAUNCH_CHECK();
     }
     blas::gemm<T>(ctx, ConstDeviceMatrixView<T>(d_feat, B_eff * ne, emb.in_dim),
@@ -3591,22 +3648,19 @@ void GpuSpinorWavefunction<T>::eval_expanded_geoms_primal(
 
     const auto& cfg = config();
     const bool pre_norm =
-        (cfg.norm_type != net::SpinorNormKind::kNone) &&
-        (cfg.norm_position == net::SpinorNormPosition::kPre);
+        (cfg.norm_type != net::SpinorNormKind::kNone) && (cfg.norm_position == net::SpinorNormPosition::kPre);
     const bool post_norm =
-        (cfg.norm_type != net::SpinorNormKind::kNone) &&
-        (cfg.norm_position == net::SpinorNormPosition::kPost);
+        (cfg.norm_type != net::SpinorNormKind::kNone) && (cfg.norm_position == net::SpinorNormPosition::kPost);
     const std::size_t rows = B_eff * ne;
     const unsigned int norm_blk = static_cast<unsigned int>((rows * 32 + 127) / 128);
 
     auto run_norm = [&](const T* src, T* dst, const net::SpinorWavefunction::NormMeta& nm) {
       if (cfg.norm_type == net::SpinorNormKind::kLayerNorm) {
-        layernorm_primal_sp_warp_kernel<T><<<norm_blk, 128, 0, ctx.stream()>>>(
-            src, P + nm.off_scale, P + nm.off_offset, dst, rows, d_attn);
+        layernorm_primal_sp_warp_kernel<T>
+            <<<norm_blk, 128, 0, ctx.stream()>>>(src, P + nm.off_scale, P + nm.off_offset, dst, rows, d_attn);
         FERMINET_CUDA_LAUNCH_CHECK();
       } else {
-        rmsnorm_primal_sp_warp_kernel<T><<<norm_blk, 128, 0, ctx.stream()>>>(
-            src, P + nm.off_scale, dst, rows, d_attn);
+        rmsnorm_primal_sp_warp_kernel<T><<<norm_blk, 128, 0, ctx.stream()>>>(src, P + nm.off_scale, dst, rows, d_attn);
         FERMINET_CUDA_LAUNCH_CHECK();
       }
     };
@@ -3620,12 +3674,10 @@ void GpuSpinorWavefunction<T>::eval_expanded_geoms_primal(
         run_norm(h_to_orb.data(), h_sub.data(), ref_wf_.norm_metas()[l].first);
         attn_in = h_sub;
       }
-      eval_self_attn_primal_sp<T>(
-          ctx, B_eff, ne, cfg.num_heads, cfg.heads_dim, attn_in, ref_wf_.attn_metas()[l], P,
-          attn_out);
-      add_vec_sp_kernel<T>
-          <<<static_cast<unsigned int>((rows * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
-              h_to_orb.data(), attn_out.data(), h_to_orb.data(), rows * d_attn);
+      eval_self_attn_primal_sp<T>(ctx, B_eff, ne, cfg.num_heads, cfg.heads_dim, attn_in, ref_wf_.attn_metas()[l], P,
+                                  attn_out);
+      add_vec_sp_kernel<T><<<static_cast<unsigned int>((rows * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
+          h_to_orb.data(), attn_out.data(), h_to_orb.data(), rows * d_attn);
       FERMINET_CUDA_LAUNCH_CHECK();
       if (post_norm) {
         run_norm(h_to_orb.data(), h_to_orb.data(), ref_wf_.norm_metas()[l].first);
@@ -3640,8 +3692,7 @@ void GpuSpinorWavefunction<T>::eval_expanded_geoms_primal(
       for (std::size_t p = 0; p < mlp.size(); ++p) {
         const auto& mm = mlp[p];
         DeviceMatrixView<T> z_nxt = make_device_arena_matrix<T>(ctx.arena(), rows, mm.out_dim);
-        blas::gemm<T>(
-            ctx, z, ConstDeviceMatrixView<T>(P + mm.off_w, mm.in_dim, mm.out_dim), z_nxt);
+        blas::gemm<T>(ctx, z, ConstDeviceMatrixView<T>(P + mm.off_w, mm.in_dim, mm.out_dim), z_nxt);
         const bool omit_tanh = cfg.mlp_linear_out && (p + 1 == mlp.size());
         add_bias_or_tanh_sp_kernel<T>
             <<<static_cast<unsigned int>((rows * mm.out_dim + 255) / 256), 256, 0, ctx.stream()>>>(
@@ -3649,9 +3700,8 @@ void GpuSpinorWavefunction<T>::eval_expanded_geoms_primal(
         FERMINET_CUDA_LAUNCH_CHECK();
         z = z_nxt;
       }
-      add_vec_sp_kernel<T>
-          <<<static_cast<unsigned int>((rows * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
-              h_to_orb.data(), z.data(), h_to_orb.data(), rows * d_attn);
+      add_vec_sp_kernel<T><<<static_cast<unsigned int>((rows * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
+          h_to_orb.data(), z.data(), h_to_orb.data(), rows * d_attn);
       FERMINET_CUDA_LAUNCH_CHECK();
       if (post_norm) {
         run_norm(h_to_orb.data(), h_to_orb.data(), ref_wf_.norm_metas()[l].second);
@@ -3665,8 +3715,7 @@ void GpuSpinorWavefunction<T>::eval_expanded_geoms_primal(
     // Spinor-FermiNet primal:
     T* d_ae_feat = (fp.d1_in > 0) ? ctx.arena().alloc<T>(B_eff * ne * fp.d1_in) : nullptr;
     T* d_ee_feat = ctx.arena().alloc<T>(B_eff * ne * ne * fp.d2_in);
-    detail::cuda_eval_input_features_primal_batch<T>(
-        ctx, B_eff, fp, d_ae, d_r_ae, d_ee, d_r_ee, d_ae_feat, d_ee_feat);
+    detail::cuda_eval_input_features_primal_batch<T>(ctx, B_eff, fp, d_ae, d_r_ae, d_ee, d_r_ee, d_ae_feat, d_ee_feat);
 
     const std::size_t d1_0 = static_cast<std::size_t>(fp.d1_in) + 1;
     const std::size_t d2_0 = static_cast<std::size_t>(fp.d2_in) + 1;
@@ -3674,14 +3723,14 @@ void GpuSpinorWavefunction<T>::eval_expanded_geoms_primal(
     T* d_h2 = ctx.arena().alloc<T>(B_eff * ne * ne * d2_0);
     append_per_walker_spins_1e_primal_kernel<T>
         <<<static_cast<unsigned int>((B_eff * ne * d1_0 + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_eff, ne, static_cast<std::size_t>(fp.d1_in), ref_wf_.eff_spin_in_backbone(),
-            d_ae_feat, d_spins_eff_f64, d_h1);
+            B_eff, ne, static_cast<std::size_t>(fp.d1_in), ref_wf_.eff_spin_in_backbone(), d_ae_feat, d_spins_eff_f64,
+            d_h1);
     FERMINET_CUDA_LAUNCH_CHECK();
     append_per_walker_spins_2e_primal_kernel<T>
         <<<static_cast<unsigned int>((B_eff * ne * ne * d2_0 + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_eff, ne, static_cast<std::size_t>(fp.d2_in), ref_wf_.eff_spin_in_backbone(),
-            d_ee_feat, d_spins_eff_f64, d_h2);
-FERMINET_CUDA_LAUNCH_CHECK();
+            B_eff, ne, static_cast<std::size_t>(fp.d2_in), ref_wf_.eff_spin_in_backbone(), d_ee_feat, d_spins_eff_f64,
+            d_h2);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     const auto& fms = ref_wf_.fermi_metas();
     for (std::size_t l = 0; l < fms.size(); ++l) {
@@ -3689,19 +3738,16 @@ FERMINET_CUDA_LAUNCH_CHECK();
       T* d_sym = ctx.arena().alloc<T>(B_eff * ne * fm.d1_sym_in);
       build_spinor_sym_primal_kernel<T>
           <<<static_cast<unsigned int>((B_eff * ne * fm.d1_sym_in + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_eff, ne, fm.d1_in, fm.d2_in, ref_wf_.eff_spin_in_backbone(), d_h1, d_h2,
-              d_spins_eff_f64, d_sym);
+              B_eff, ne, fm.d1_in, fm.d2_in, ref_wf_.eff_spin_in_backbone(), d_h1, d_h2, d_spins_eff_f64, d_sym);
       FERMINET_CUDA_LAUNCH_CHECK();
 
-      T* d_h1_nxt =
-          (l + 1 == fms.size()) ? h_to_orb.data() : ctx.arena().alloc<T>(B_eff * ne * fm.d1_out);
+      T* d_h1_nxt = (l + 1 == fms.size()) ? h_to_orb.data() : ctx.arena().alloc<T>(B_eff * ne * fm.d1_out);
       blas::gemm<T>(ctx, ConstDeviceMatrixView<T>(d_sym, B_eff * ne, fm.d1_sym_in),
                     ConstDeviceMatrixView<T>(P + fm.single.off_w, fm.d1_sym_in, fm.d1_out),
                     DeviceMatrixView<T>(d_h1_nxt, B_eff * ne, fm.d1_out));
       tanh_bias_res_sp_kernel<T>
           <<<static_cast<unsigned int>((B_eff * ne * fm.d1_out + 255) / 256), 256, 0, ctx.stream()>>>(
-              d_h1_nxt, P + fm.single.off_b, d_h1, fm.d1_in == fm.d1_out, nullptr, d_h1_nxt,
-              B_eff * ne, fm.d1_out);
+              d_h1_nxt, P + fm.single.off_b, d_h1, fm.d1_in == fm.d1_out, nullptr, d_h1_nxt, B_eff * ne, fm.d1_out);
       FERMINET_CUDA_LAUNCH_CHECK();
       d_h1 = d_h1_nxt;
 
@@ -3712,8 +3758,8 @@ FERMINET_CUDA_LAUNCH_CHECK();
                       DeviceMatrixView<T>(d_h2_nxt, B_eff * ne * ne, fm.d2_out));
         tanh_bias_res_sp_kernel<T>
             <<<static_cast<unsigned int>((B_eff * ne * ne * fm.d2_out + 255) / 256), 256, 0, ctx.stream()>>>(
-                d_h2_nxt, P + fm.doubles.off_b, d_h2, fm.d2_in == fm.d2_out, nullptr, d_h2_nxt,
-                B_eff * ne * ne, fm.d2_out);
+                d_h2_nxt, P + fm.doubles.off_b, d_h2, fm.d2_in == fm.d2_out, nullptr, d_h2_nxt, B_eff * ne * ne,
+                fm.d2_out);
         FERMINET_CUDA_LAUNCH_CHECK();
         d_h2 = d_h2_nxt;
       }
@@ -3727,8 +3773,7 @@ FERMINET_CUDA_LAUNCH_CHECK();
   if (om.has_bias) {
     add_bias_or_tanh_sp_kernel<T>
         <<<static_cast<unsigned int>((B_eff * ne * 2 * n_orb + 255) / 256), 256, 0, ctx.stream()>>>(
-            raw_orb.data(), P + om.off_b, /*omit_tanh=*/true, raw_orb.data(), B_eff * ne,
-            2 * n_orb);
+            raw_orb.data(), P + om.off_b, /*omit_tanh=*/true, raw_orb.data(), B_eff * ne, 2 * n_orb);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 
@@ -3736,20 +3781,19 @@ FERMINET_CUDA_LAUNCH_CHECK();
   const std::size_t M_det = Kb * ne;
   assemble_spinor_channels_primal_kernel<T>
       <<<static_cast<unsigned int>((B_eff * ne * M_det + 255) / 256), 256, 0, ctx.stream()>>>(
-          B_eff, ne, na, so_atoms, Kb, n_orb, norm_env, ref_wf_.env_meta().off_pi,
-          ref_wf_.env_meta().off_sigma, P, raw_orb.data(), d_ae, d_r_ae, d_r_exact, d_cs_tot,
-          d_cp_atoms, d_comp_eff_4_kb_n_n_out);
+          B_eff, ne, na, so_atoms, Kb, n_orb, norm_env, ref_wf_.env_meta().off_pi, ref_wf_.env_meta().off_sigma, P,
+          raw_orb.data(), d_ae, d_r_ae, d_r_exact, d_cs_tot, d_cp_atoms, d_comp_eff_4_kb_n_n_out);
   FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
-void GpuSpinorWavefunction<T>::eval_spinor_components_batch(
-    CudaContext& ctx,
-    std::size_t B,
-    const T* d_R_b_x_3ne,
-    const double* d_spins_f64,
-    double* d_comp_b_4_keff_n_n_out) const {
-  if (B == 0) return;
+void GpuSpinorWavefunction<T>::eval_spinor_components_batch(CudaContext& ctx,
+                                                            std::size_t B,
+                                                            const T* d_R_b_x_3ne,
+                                                            const double* d_spins_f64,
+                                                            double* d_comp_b_4_keff_n_n_out) const {
+  if (B == 0)
+    return;
   const std::size_t ne = system().num_electrons();
   const std::size_t Kb = base_determinants();
   const std::size_t G = group_size();
@@ -3770,13 +3814,11 @@ void GpuSpinorWavefunction<T>::eval_spinor_components_batch(
       const std::size_t B_eff = B_c * G;
       T* d_R_eff = ctx.arena().alloc<T>(B_eff * 3 * ne);
       double* d_sp_eff =
-          (ref_wf_.eff_spin_in_backbone() && d_sp_c != nullptr)
-              ? ctx.arena().alloc<double>(B_eff * ne)
-              : nullptr;
+          (ref_wf_.eff_spin_in_backbone() && d_sp_c != nullptr) ? ctx.arena().alloc<double>(B_eff * ne) : nullptr;
       expand_group_coords_and_metric_kernel<T, GroupElemDev>
           <<<static_cast<unsigned int>((B_eff * ne + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_c, G, ne, sc[0], sc[1], sc[2], d_group_elems_.data(), d_R_c, d_sp_c, nullptr,
-              d_R_eff, d_sp_eff, nullptr);
+              B_c, G, ne, sc[0], sc[1], sc[2], d_group_elems_.data(), d_R_c, d_sp_c, nullptr, d_R_eff, d_sp_eff,
+              nullptr);
       FERMINET_CUDA_LAUNCH_CHECK();
       double* d_comp_eff = ctx.arena().alloc<double>(B_eff * 4 * kb_plane);
       eval_expanded_geoms_primal(ctx, B_eff, d_R_eff, d_sp_eff, d_comp_eff);
@@ -3797,7 +3839,8 @@ void GpuSpinorWavefunction<T>::eval_expanded_geoms_jet(CudaContext& ctx,
                                                        double* d_comp_eff_out,
                                                        double* d_jac_eff_out,
                                                        double* d_lap_eff_out) const {
-  if (B_eff == 0) return;
+  if (B_eff == 0)
+    return;
   DeviceArenaScope scope(ctx.arena());
   const std::size_t ne = system().num_electrons();
   const std::size_t na = system().num_atoms();
@@ -3809,52 +3852,41 @@ void GpuSpinorWavefunction<T>::eval_expanded_geoms_jet(CudaContext& ctx,
   const bool use_thomson = config().thomson_cusp && (na > 0);
   const std::size_t so_atoms = config().so_adapted_orbitals ? na : 0;
 
-  const std::size_t h1_cols = ref_wf_.is_psiformer()
-                                  ? ref_wf_.embed_meta().in_dim
-                                  : (static_cast<std::size_t>(fp.d1_in) + 1);
+  const std::size_t h1_cols =
+      ref_wf_.is_psiformer() ? ref_wf_.embed_meta().in_dim : (static_cast<std::size_t>(fp.d1_in) + 1);
   DeviceJetView<T> h1_jet =
       make_device_arena_jet<T>(ctx.arena(), B_eff, D, ne, h1_cols, /*zero_init=*/true, ctx.stream());
   double* d_rae_5p = (na > 0) ? ctx.arena().alloc<double>(B_eff * ne * na * 5) : nullptr;
   double* d_cs_5p = ctx.arena().alloc<double>(B_eff * ne * 5);
-  double* d_w_so_5p =
-      (so_atoms > 0) ? ctx.arena().alloc<double>(B_eff * ne * so_atoms * 15) : nullptr;
-  double* d_lca_5p =
-      (use_thomson && na > 0) ? ctx.arena().alloc<double>(B_eff * ne * na * 5) : nullptr;
+  double* d_w_so_5p = (so_atoms > 0) ? ctx.arena().alloc<double>(B_eff * ne * so_atoms * 15) : nullptr;
+  double* d_lca_5p = (use_thomson && na > 0) ? ctx.arena().alloc<double>(B_eff * ne * na * 5) : nullptr;
 
   build_spinor_1e_and_thomson_jet_kernel<T>
       <<<static_cast<unsigned int>((B_eff * ne + 255) / 256), 256, 0, ctx.stream()>>>(
-          B_eff, fp, so_atoms, use_thomson, ref_wf_.eff_spin_in_backbone(), d_R_eff,
-          d_spins_eff_f64, d_atoms_f64_.data(), d_thomson_atoms_.data(), d_L_eff, h1_jet, d_rae_5p,
-          d_cs_5p, d_w_so_5p, d_lca_5p);
+          B_eff, fp, so_atoms, use_thomson, ref_wf_.eff_spin_in_backbone(), d_R_eff, d_spins_eff_f64,
+          d_atoms_f64_.data(), d_thomson_atoms_.data(), d_L_eff, h1_jet, d_rae_5p, d_cs_5p, d_w_so_5p, d_lca_5p);
   FERMINET_CUDA_LAUNCH_CHECK();
 
   const T* P = d_params_.data();
-  DeviceJetView<T> h_to_orb_jet =
-      make_device_arena_jet<T>(ctx.arena(), B_eff, D, ne, d_orb_in, /*zero_init=*/false);
+  DeviceJetView<T> h_to_orb_jet = make_device_arena_jet<T>(ctx.arena(), B_eff, D, ne, d_orb_in, /*zero_init=*/false);
 
   if (ref_wf_.is_psiformer()) {
     const std::size_t d_attn = d_orb_in;
     const auto& emb = ref_wf_.embed_meta();
-    cuda_linear_jet<T>(
-        ctx, h1_jet, ConstDeviceMatrixView<T>(P + emb.off_w, emb.in_dim, d_attn), nullptr,
-        h_to_orb_jet);
+    cuda_linear_jet<T>(ctx, h1_jet, ConstDeviceMatrixView<T>(P + emb.off_w, emb.in_dim, d_attn), nullptr, h_to_orb_jet);
 
     const auto& cfg = config();
     const bool pre_norm =
-        (cfg.norm_type != net::SpinorNormKind::kNone) &&
-        (cfg.norm_position == net::SpinorNormPosition::kPre);
+        (cfg.norm_type != net::SpinorNormKind::kNone) && (cfg.norm_position == net::SpinorNormPosition::kPre);
     const bool post_norm =
-        (cfg.norm_type != net::SpinorNormKind::kNone) &&
-        (cfg.norm_position == net::SpinorNormPosition::kPost);
+        (cfg.norm_type != net::SpinorNormKind::kNone) && (cfg.norm_position == net::SpinorNormPosition::kPost);
 
     DeviceJetView<T> attn_jet = make_device_arena_jet<T>(ctx.arena(), B_eff, D, ne, d_attn);
-    DeviceJetView<T> norm_tmp =
-        (cfg.norm_type != net::SpinorNormKind::kNone)
-            ? make_device_arena_jet<T>(ctx.arena(), B_eff, D, ne, d_attn)
-            : DeviceJetView<T>{};
+    DeviceJetView<T> norm_tmp = (cfg.norm_type != net::SpinorNormKind::kNone)
+                                    ? make_device_arena_jet<T>(ctx.arena(), B_eff, D, ne, d_attn)
+                                    : DeviceJetView<T>{};
 
-    auto apply_norm_j = [&](ConstDeviceJetView<T> in_j,
-                            const net::SpinorWavefunction::NormMeta& nm,
+    auto apply_norm_j = [&](ConstDeviceJetView<T> in_j, const net::SpinorWavefunction::NormMeta& nm,
                             DeviceJetView<T> out_j) {
       if (cfg.norm_type == net::SpinorNormKind::kLayerNorm) {
         cuda_layernorm_jet<T>(ctx, in_j, P + nm.off_scale, P + nm.off_offset, kNormEps, out_j);
@@ -3870,13 +3902,11 @@ void GpuSpinorWavefunction<T>::eval_expanded_geoms_jet(CudaContext& ctx,
         attn_in = norm_tmp;
       }
       const auto& am = ref_wf_.attn_metas()[l];
-      cuda_attention_jet<T>(
-          ctx, attn_in, attn_in, attn_in,
-          ConstDeviceMatrixView<T>(P + am.q_w.off_w, d_attn, d_attn),
-          ConstDeviceMatrixView<T>(P + am.k_w.off_w, d_attn, d_attn),
-          ConstDeviceMatrixView<T>(P + am.v_w.off_w, d_attn, d_attn),
-          ConstDeviceMatrixView<T>(P + am.attn_output.off_w, d_attn, d_attn),
-          cfg.num_heads, cfg.heads_dim, attn_jet);
+      cuda_attention_jet<T>(ctx, attn_in, attn_in, attn_in, ConstDeviceMatrixView<T>(P + am.q_w.off_w, d_attn, d_attn),
+                            ConstDeviceMatrixView<T>(P + am.k_w.off_w, d_attn, d_attn),
+                            ConstDeviceMatrixView<T>(P + am.v_w.off_w, d_attn, d_attn),
+                            ConstDeviceMatrixView<T>(P + am.attn_output.off_w, d_attn, d_attn), cfg.num_heads,
+                            cfg.heads_dim, attn_jet);
       cuda_axpy_jet<T>(ctx, T(1), attn_jet, h_to_orb_jet);
       if (post_norm) {
         apply_norm_j(h_to_orb_jet, ref_wf_.norm_metas()[l].first, norm_tmp);
@@ -3892,9 +3922,8 @@ void GpuSpinorWavefunction<T>::eval_expanded_geoms_jet(CudaContext& ctx,
       for (std::size_t p = 0; p < mlp.size(); ++p) {
         const auto& mm = mlp[p];
         DeviceJetView<T> z_nxt = make_device_arena_jet<T>(ctx.arena(), B_eff, D, ne, mm.out_dim);
-        cuda_linear_jet<T>(
-            ctx, z_jet, ConstDeviceMatrixView<T>(P + mm.off_w, mm.in_dim, mm.out_dim),
-            P + mm.off_b, z_nxt);
+        cuda_linear_jet<T>(ctx, z_jet, ConstDeviceMatrixView<T>(P + mm.off_w, mm.in_dim, mm.out_dim), P + mm.off_b,
+                           z_nxt);
         if (!(cfg.mlp_linear_out && (p + 1 == mlp.size()))) {
           cuda_tanh_jet<T>(ctx, z_nxt, z_nxt);
         }
@@ -3915,36 +3944,28 @@ void GpuSpinorWavefunction<T>::eval_expanded_geoms_jet(CudaContext& ctx,
     // Spinor-FermiNet Jet:
     DeviceJetView<T> ee_full_jet =
         make_device_arena_jet<T>(ctx.arena(), B_eff, D, ne * ne, static_cast<std::size_t>(fp.d2_in), false);
-    detail::cuda_build_two_electron_full_feature_jet_batch<T>(
-        ctx, B_eff, fp, d_R_eff, d_L_eff, ee_full_jet);
+    detail::cuda_build_two_electron_full_feature_jet_batch<T>(ctx, B_eff, fp, d_R_eff, d_L_eff, ee_full_jet);
     const std::size_t d2_0 = static_cast<std::size_t>(fp.d2_in) + 1;
-    DeviceJetView<T> h2_jet =
-        make_device_arena_jet<T>(ctx.arena(), B_eff, D, ne * ne, d2_0, false);
+    DeviceJetView<T> h2_jet = make_device_arena_jet<T>(ctx.arena(), B_eff, D, ne * ne, d2_0, false);
     const std::size_t tot2 = B_eff * (D + 2) * ne * ne * d2_0;
-    append_per_walker_spins_2e_jet_kernel<T>
-        <<<static_cast<unsigned int>((tot2 + 255) / 256), 256, 0, ctx.stream()>>>(
-            ee_full_jet, ref_wf_.eff_spin_in_backbone(), d_spins_eff_f64, ne, h2_jet);
+    append_per_walker_spins_2e_jet_kernel<T><<<static_cast<unsigned int>((tot2 + 255) / 256), 256, 0, ctx.stream()>>>(
+        ee_full_jet, ref_wf_.eff_spin_in_backbone(), d_spins_eff_f64, ne, h2_jet);
     FERMINET_CUDA_LAUNCH_CHECK();
 
     DeviceJetView<T> h1_cur = h1_jet;
     const auto& fms = ref_wf_.fermi_metas();
     for (std::size_t l = 0; l < fms.size(); ++l) {
       const auto& fm = fms[l];
-      DeviceJetView<T> sym_jet =
-          make_device_arena_jet<T>(ctx.arena(), B_eff, D, ne, fm.d1_sym_in, false);
+      DeviceJetView<T> sym_jet = make_device_arena_jet<T>(ctx.arena(), B_eff, D, ne, fm.d1_sym_in, false);
       const std::size_t sym_tot = B_eff * (D + 2) * ne * fm.d1_sym_in;
-      build_spinor_sym_jet_kernel<T>
-          <<<static_cast<unsigned int>((sym_tot + 255) / 256), 256, 0, ctx.stream()>>>(
-              h1_cur, h2_jet, ref_wf_.eff_spin_in_backbone(), d_spins_eff_f64, sym_jet);
+      build_spinor_sym_jet_kernel<T><<<static_cast<unsigned int>((sym_tot + 255) / 256), 256, 0, ctx.stream()>>>(
+          h1_cur, h2_jet, ref_wf_.eff_spin_in_backbone(), d_spins_eff_f64, sym_jet);
       FERMINET_CUDA_LAUNCH_CHECK();
 
       DeviceJetView<T> h1_nxt =
-          (l + 1 == fms.size())
-              ? h_to_orb_jet
-              : make_device_arena_jet<T>(ctx.arena(), B_eff, D, ne, fm.d1_out, false);
-      cuda_linear_jet<T>(
-          ctx, sym_jet, ConstDeviceMatrixView<T>(P + fm.single.off_w, fm.d1_sym_in, fm.d1_out),
-          P + fm.single.off_b, h1_nxt);
+          (l + 1 == fms.size()) ? h_to_orb_jet : make_device_arena_jet<T>(ctx.arena(), B_eff, D, ne, fm.d1_out, false);
+      cuda_linear_jet<T>(ctx, sym_jet, ConstDeviceMatrixView<T>(P + fm.single.off_w, fm.d1_sym_in, fm.d1_out),
+                         P + fm.single.off_b, h1_nxt);
       cuda_tanh_jet<T>(ctx, h1_nxt, h1_nxt);
       if (fm.d1_in == fm.d1_out) {
         cuda_axpy_jet<T>(ctx, T(1), h1_cur, h1_nxt);
@@ -3953,11 +3974,9 @@ void GpuSpinorWavefunction<T>::eval_expanded_geoms_jet(CudaContext& ctx,
       h1_cur = h1_nxt;
 
       if (fm.has_double) {
-        DeviceJetView<T> h2_nxt =
-            make_device_arena_jet<T>(ctx.arena(), B_eff, D, ne * ne, fm.d2_out, false);
-        cuda_linear_jet<T>(
-            ctx, h2_jet, ConstDeviceMatrixView<T>(P + fm.doubles.off_w, fm.d2_in, fm.d2_out),
-            P + fm.doubles.off_b, h2_nxt);
+        DeviceJetView<T> h2_nxt = make_device_arena_jet<T>(ctx.arena(), B_eff, D, ne * ne, fm.d2_out, false);
+        cuda_linear_jet<T>(ctx, h2_jet, ConstDeviceMatrixView<T>(P + fm.doubles.off_w, fm.d2_in, fm.d2_out),
+                           P + fm.doubles.off_b, h2_nxt);
         cuda_tanh_jet<T>(ctx, h2_nxt, h2_nxt);
         if (fm.d2_in == fm.d2_out) {
           cuda_axpy_jet<T>(ctx, T(1), h2_jet, h2_nxt);
@@ -3969,33 +3988,30 @@ void GpuSpinorWavefunction<T>::eval_expanded_geoms_jet(CudaContext& ctx,
   }
 
   const auto& om = ref_wf_.orbital_meta();
-  DeviceJetView<T> raw_orb_jet =
-      make_device_arena_jet<T>(ctx.arena(), B_eff, D, ne, 2 * n_orb, false);
-  cuda_linear_jet<T>(
-      ctx, h_to_orb_jet, ConstDeviceMatrixView<T>(P + om.off_w, d_orb_in, 2 * n_orb),
-      om.has_bias ? (P + om.off_b) : nullptr, raw_orb_jet);
+  DeviceJetView<T> raw_orb_jet = make_device_arena_jet<T>(ctx.arena(), B_eff, D, ne, 2 * n_orb, false);
+  cuda_linear_jet<T>(ctx, h_to_orb_jet, ConstDeviceMatrixView<T>(P + om.off_w, d_orb_in, 2 * n_orb),
+                     om.has_bias ? (P + om.off_b) : nullptr, raw_orb_jet);
 
   const bool norm_env = use_thomson && (ne > 1);
   const std::size_t M_det = Kb * ne;
   assemble_spinor_channels_jet_kernel<T>
       <<<static_cast<unsigned int>((B_eff * ne * M_det + 255) / 256), 256, 0, ctx.stream()>>>(
-          B_eff, ne, na, so_atoms, Kb, n_orb, norm_env, ref_wf_.env_meta().off_pi,
-          ref_wf_.env_meta().off_sigma, P, raw_orb_jet, d_rae_5p, d_cs_5p, d_w_so_5p,
-          d_comp_eff_out, d_jac_eff_out, d_lap_eff_out);
+          B_eff, ne, na, so_atoms, Kb, n_orb, norm_env, ref_wf_.env_meta().off_pi, ref_wf_.env_meta().off_sigma, P,
+          raw_orb_jet, d_rae_5p, d_cs_5p, d_w_so_5p, d_comp_eff_out, d_jac_eff_out, d_lap_eff_out);
   FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
-void GpuSpinorWavefunction<T>::eval_spinor_components_jet_batch(
-    CudaContext& ctx,
-    std::size_t B_c,
-    const T* d_R_b_x_3ne,
-    const double* d_spins_f64,
-    const T* d_metric_chol_LT,
-    double* d_comp_out,
-    double* d_jac_out,
-    double* d_lap_out) const {
-  if (B_c == 0) return;
+void GpuSpinorWavefunction<T>::eval_spinor_components_jet_batch(CudaContext& ctx,
+                                                                std::size_t B_c,
+                                                                const T* d_R_b_x_3ne,
+                                                                const double* d_spins_f64,
+                                                                const T* d_metric_chol_LT,
+                                                                double* d_comp_out,
+                                                                double* d_jac_out,
+                                                                double* d_lap_out) const {
+  if (B_c == 0)
+    return;
   const std::size_t ne = system().num_electrons();
   const std::size_t D = 3 * ne;
   const std::size_t Kb = base_determinants();
@@ -4004,8 +4020,7 @@ void GpuSpinorWavefunction<T>::eval_spinor_components_jet_batch(
   const auto& sc = config().symmetry_center;
 
   if (G == 1) {
-    eval_expanded_geoms_jet(
-        ctx, B_c, d_R_b_x_3ne, d_spins_f64, d_metric_chol_LT, d_comp_out, d_jac_out, d_lap_out);
+    eval_expanded_geoms_jet(ctx, B_c, d_R_b_x_3ne, d_spins_f64, d_metric_chol_LT, d_comp_out, d_jac_out, d_lap_out);
     return;
   }
 
@@ -4014,24 +4029,19 @@ void GpuSpinorWavefunction<T>::eval_spinor_components_jet_batch(
   T* d_R_eff = ctx.arena().alloc<T>(B_eff * D);
   T* d_L_eff = ctx.arena().alloc<T>(B_eff * ne * 9);
   double* d_sp_eff =
-      (ref_wf_.eff_spin_in_backbone() && d_spins_f64 != nullptr)
-          ? ctx.arena().alloc<double>(B_eff * ne)
-          : nullptr;
+      (ref_wf_.eff_spin_in_backbone() && d_spins_f64 != nullptr) ? ctx.arena().alloc<double>(B_eff * ne) : nullptr;
 
   expand_group_coords_and_metric_kernel<T, GroupElemDev>
       <<<static_cast<unsigned int>((B_eff * ne + 255) / 256), 256, 0, ctx.stream()>>>(
-          B_c, G, ne, sc[0], sc[1], sc[2], d_group_elems_.data(), d_R_b_x_3ne, d_spins_f64,
-          d_metric_chol_LT, d_R_eff, d_sp_eff, d_L_eff);
+          B_c, G, ne, sc[0], sc[1], sc[2], d_group_elems_.data(), d_R_b_x_3ne, d_spins_f64, d_metric_chol_LT, d_R_eff,
+          d_sp_eff, d_L_eff);
   FERMINET_CUDA_LAUNCH_CHECK();
 
   double* d_comp_eff = ctx.arena().alloc<double>(B_eff * 4 * kb_plane);
-  double* d_jac_eff =
-      (d_jac_out != nullptr) ? ctx.arena().alloc<double>(B_eff * D * 4 * kb_plane) : nullptr;
-  double* d_lap_eff =
-      (d_lap_out != nullptr) ? ctx.arena().alloc<double>(B_eff * 4 * kb_plane) : nullptr;
+  double* d_jac_eff = (d_jac_out != nullptr) ? ctx.arena().alloc<double>(B_eff * D * 4 * kb_plane) : nullptr;
+  double* d_lap_eff = (d_lap_out != nullptr) ? ctx.arena().alloc<double>(B_eff * 4 * kb_plane) : nullptr;
 
-  eval_expanded_geoms_jet(
-      ctx, B_eff, d_R_eff, d_sp_eff, d_L_eff, d_comp_eff, d_jac_eff, d_lap_eff);
+  eval_expanded_geoms_jet(ctx, B_eff, d_R_eff, d_sp_eff, d_L_eff, d_comp_eff, d_jac_eff, d_lap_eff);
 
   const unsigned int p_blk = static_cast<unsigned int>((B_eff * kb_plane + 255) / 256);
   apply_group_su2_primal_kernel<GroupElemDev>
@@ -4051,24 +4061,20 @@ void GpuSpinorWavefunction<T>::eval_spinor_components_jet_batch(
 }
 
 template <typename T>
-void GpuSpinorWavefunction<T>::eval_log_psi_with_spins_fp64_batch(
-    CudaContext& ctx,
-    std::size_t B,
-    const T* d_R_b_x_3ne,
-    const double* d_spins_f64,
-    double* d_phase_out,
-    double* d_log_abs_out) const {
-  if (B == 0) return;
+void GpuSpinorWavefunction<T>::eval_log_psi_with_spins_fp64_batch(CudaContext& ctx,
+                                                                  std::size_t B,
+                                                                  const T* d_R_b_x_3ne,
+                                                                  const double* d_spins_f64,
+                                                                  double* d_phase_out,
+                                                                  double* d_log_abs_out) const {
+  if (B == 0)
+    return;
   const std::size_t ne = system().num_electrons();
   const std::size_t Keff = effective_determinants();
   const std::size_t keff_plane = Keff * ne * ne;
   const auto& sc = config().symmetry_center;
 
-  auto eval_branch = [&](std::size_t B_c,
-                         const T* d_R_br,
-                         const double* d_sp_c,
-                         double* d_ph_c,
-                         double* d_la_c) {
+  auto eval_branch = [&](std::size_t B_c, const T* d_R_br, const double* d_sp_c, double* d_ph_c, double* d_la_c) {
     DeviceArenaScope br_scope(ctx.arena());
     double* d_comp = ctx.arena().alloc<double>(B_c * 4 * keff_plane);
     eval_spinor_components_batch(ctx, B_c, d_R_br, d_sp_c, d_comp);
@@ -4076,9 +4082,9 @@ void GpuSpinorWavefunction<T>::eval_log_psi_with_spins_fp64_batch(
     const std::size_t M_mats = B_c * Keff;
     double* d_Are = ctx.arena().alloc<double>(M_mats * ne * ne);
     double* d_Aim = ctx.arena().alloc<double>(M_mats * ne * ne);
-    assemble_complex_slater_mats_fp64_kernel
-        <<<static_cast<unsigned int>((B_c * keff_plane + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_c, Keff, ne, is_continuous_spin(), d_comp, d_sp_c, d_Are, d_Aim);
+    assemble_complex_slater_mats_fp64_kernel<<<static_cast<unsigned int>((B_c * keff_plane + 255) / 256), 256, 0,
+                                               ctx.stream()>>>(B_c, Keff, ne, is_continuous_spin(), d_comp, d_sp_c,
+                                                               d_Are, d_Aim);
     FERMINET_CUDA_LAUNCH_CHECK();
 
     double* d_aug_re = (ne > 16) ? ctx.arena().alloc<double>(M_mats * ne * ne) : nullptr;
@@ -4088,10 +4094,8 @@ void GpuSpinorWavefunction<T>::eval_log_psi_with_spins_fp64_batch(
     double* d_ld = ctx.arena().alloc<double>(M_mats);
     int* d_sing = ctx.arena().alloc<int>(M_mats);
 
-    complex_slogdet_inv_per_matrix_fp64_kernel
-        <<<static_cast<unsigned int>(M_mats), 256, 0, ctx.stream()>>>(
-            M_mats, ne, /*need_inv=*/false, d_Are, d_Aim, d_aug_re, d_aug_im, d_pr, d_pi, d_ld,
-            d_sing, nullptr, nullptr);
+    complex_slogdet_inv_per_matrix_fp64_kernel<<<static_cast<unsigned int>(M_mats), 256, 0, ctx.stream()>>>(
+        M_mats, ne, /*need_inv=*/false, d_Are, d_Aim, d_aug_re, d_aug_im, d_pr, d_pi, d_ld, d_sing, nullptr, nullptr);
     FERMINET_CUDA_LAUNCH_CHECK();
 
     double* d_jv = ctx.arena().alloc<double>(B_c);
@@ -4099,9 +4103,8 @@ void GpuSpinorWavefunction<T>::eval_log_psi_with_spins_fp64_batch(
     eval_spinor_jastrow_batch(ctx, B_c, d_R_br, d_sp_c, nullptr, d_jv, nullptr, nullptr);
     eval_spinor_singularity_batch(ctx, B_c, d_R_br, nullptr, d_sv, nullptr, nullptr);
 
-    logsumexp_complex_dets_fp64_kernel
-        <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_c, Keff, d_pr, d_pi, d_ld, d_sing, d_jv, d_sv, d_ph_c, d_la_c, nullptr, nullptr);
+    logsumexp_complex_dets_fp64_kernel<<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
+        B_c, Keff, d_pr, d_pi, d_ld, d_sing, d_jv, d_sv, d_ph_c, d_la_c, nullptr, nullptr);
     FERMINET_CUDA_LAUNCH_CHECK();
   };
 
@@ -4127,45 +4130,36 @@ void GpuSpinorWavefunction<T>::eval_log_psi_with_spins_fp64_batch(
       FERMINET_CUDA_LAUNCH_CHECK();
       eval_branch(B_c, d_R_c, d_sp_c, p1, l1);
       eval_branch(B_c, d_R_inv, d_sp_c, p2, l2);
-      combine_parity_primal_fp64_kernel
-          <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_c, static_cast<double>(config().parity), p1, l1, p2, l2, d_ph_c, d_la_c, nullptr,
-              nullptr, nullptr, nullptr);
+      combine_parity_primal_fp64_kernel<<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
+          B_c, static_cast<double>(config().parity), p1, l1, p2, l2, d_ph_c, d_la_c, nullptr, nullptr, nullptr,
+          nullptr);
       FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 }
 
 template <typename T>
-void GpuSpinorWavefunction<T>::eval_jet_with_spins_fp64_batch(
-    CudaContext& ctx,
-    std::size_t B,
-    const T* d_R_b_x_3ne,
-    const double* d_spins_f64,
-    double* d_phase_out,
-    double* d_log_abs_out,
-    double* d_grad_log_abs_out,
-    double* d_grad_phase_out,
-    double* d_lap_log_abs_out,
-    double* d_lap_phase_out,
-    const T* d_metric_chol_LT) const {
-  if (B == 0) return;
+void GpuSpinorWavefunction<T>::eval_jet_with_spins_fp64_batch(CudaContext& ctx,
+                                                              std::size_t B,
+                                                              const T* d_R_b_x_3ne,
+                                                              const double* d_spins_f64,
+                                                              double* d_phase_out,
+                                                              double* d_log_abs_out,
+                                                              double* d_grad_log_abs_out,
+                                                              double* d_grad_phase_out,
+                                                              double* d_lap_log_abs_out,
+                                                              double* d_lap_phase_out,
+                                                              const T* d_metric_chol_LT) const {
+  if (B == 0)
+    return;
   const std::size_t ne = system().num_electrons();
   const std::size_t D = 3 * ne;
   const std::size_t Keff = effective_determinants();
   const std::size_t keff_plane = Keff * ne * ne;
   const auto& sc = config().symmetry_center;
 
-  auto eval_branch_jet = [&](std::size_t B_c,
-                             const T* d_R_br,
-                             const T* d_L_br,
-                             const double* d_sp_c,
-                             double* ph_out,
-                             double* la_out,
-                             double* gr_out,
-                             double* gi_out,
-                             double* lr_out,
-                             double* li_out) {
+  auto eval_branch_jet = [&](std::size_t B_c, const T* d_R_br, const T* d_L_br, const double* d_sp_c, double* ph_out,
+                             double* la_out, double* gr_out, double* gi_out, double* lr_out, double* li_out) {
     DeviceArenaScope br_scope(ctx.arena());
     double* d_comp = ctx.arena().alloc<double>(B_c * 4 * keff_plane);
     double* d_jac = ctx.arena().alloc<double>(B_c * D * 4 * keff_plane);
@@ -4175,9 +4169,9 @@ void GpuSpinorWavefunction<T>::eval_jet_with_spins_fp64_batch(
     const std::size_t M_mats = B_c * Keff;
     double* d_Are = ctx.arena().alloc<double>(M_mats * ne * ne);
     double* d_Aim = ctx.arena().alloc<double>(M_mats * ne * ne);
-    assemble_complex_slater_mats_fp64_kernel
-        <<<static_cast<unsigned int>((B_c * keff_plane + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_c, Keff, ne, is_continuous_spin(), d_comp, d_sp_c, d_Are, d_Aim);
+    assemble_complex_slater_mats_fp64_kernel<<<static_cast<unsigned int>((B_c * keff_plane + 255) / 256), 256, 0,
+                                               ctx.stream()>>>(B_c, Keff, ne, is_continuous_spin(), d_comp, d_sp_c,
+                                                               d_Are, d_Aim);
     FERMINET_CUDA_LAUNCH_CHECK();
 
     double* d_aug_re = (ne > 16) ? ctx.arena().alloc<double>(M_mats * ne * 2 * ne) : nullptr;
@@ -4189,10 +4183,8 @@ void GpuSpinorWavefunction<T>::eval_jet_with_spins_fp64_batch(
     double* d_Ai_re = ctx.arena().alloc<double>(M_mats * ne * ne);
     double* d_Ai_im = ctx.arena().alloc<double>(M_mats * ne * ne);
 
-    complex_slogdet_inv_per_matrix_fp64_kernel
-        <<<static_cast<unsigned int>(M_mats), 256, 0, ctx.stream()>>>(
-            M_mats, ne, /*need_inv=*/true, d_Are, d_Aim, d_aug_re, d_aug_im, d_pr, d_pi, d_ld,
-            d_sing, d_Ai_re, d_Ai_im);
+    complex_slogdet_inv_per_matrix_fp64_kernel<<<static_cast<unsigned int>(M_mats), 256, 0, ctx.stream()>>>(
+        M_mats, ne, /*need_inv=*/true, d_Are, d_Aim, d_aug_re, d_aug_im, d_pr, d_pi, d_ld, d_sing, d_Ai_re, d_Ai_im);
     FERMINET_CUDA_LAUNCH_CHECK();
 
     double* d_jv = ctx.arena().alloc<double>(B_c);
@@ -4208,9 +4200,8 @@ void GpuSpinorWavefunction<T>::eval_jet_with_spins_fp64_batch(
     double* d_la_loc = (la_out != nullptr) ? la_out : ctx.arena().alloc<double>(B_c);
     double* d_ar = ctx.arena().alloc<double>(M_mats);
     double* d_ai = ctx.arena().alloc<double>(M_mats);
-    logsumexp_complex_dets_fp64_kernel
-        <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_c, Keff, d_pr, d_pi, d_ld, d_sing, d_jv, d_sv, ph_out, d_la_loc, d_ar, d_ai);
+    logsumexp_complex_dets_fp64_kernel<<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
+        B_c, Keff, d_pr, d_pi, d_ld, d_sing, d_jv, d_sv, ph_out, d_la_loc, d_ar, d_ai);
     FERMINET_CUDA_LAUNCH_CHECK();
 
     double* d_H_re = (ne > 24) ? ctx.arena().alloc<double>(M_mats * ne * ne) : nullptr;
@@ -4220,17 +4211,15 @@ void GpuSpinorWavefunction<T>::eval_jet_with_spins_fp64_batch(
     double* d_dl_r = ctx.arena().alloc<double>(M_mats);
     double* d_dl_i = ctx.arena().alloc<double>(M_mats);
 
-    slater_det_grad_lap_fp64_kernel
-        <<<static_cast<unsigned int>(M_mats), 256, 0, ctx.stream()>>>(
-            B_c, Keff, ne, is_continuous_spin(), d_sing, d_Ai_re, d_Ai_im, d_jac, d_lap, d_sp_c,
-            d_H_re, d_H_im, d_dg_r, d_dg_i, d_dl_r, d_dl_i);
+    slater_det_grad_lap_fp64_kernel<<<static_cast<unsigned int>(M_mats), 256, 0, ctx.stream()>>>(
+        B_c, Keff, ne, is_continuous_spin(), d_sing, d_Ai_re, d_Ai_im, d_jac, d_lap, d_sp_c, d_H_re, d_H_im, d_dg_r,
+        d_dg_i, d_dl_r, d_dl_i);
     FERMINET_CUDA_LAUNCH_CHECK();
 
-    combine_multidet_jet_fp64_kernel
-        <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_c, Keff, D, d_sing, d_la_loc, d_ar, d_ai, d_dg_r, d_dg_i, d_dl_r, d_dl_i, d_gj,
-            d_gs, d_lj, d_ls, gr_out, gi_out, lr_out, li_out);
-FERMINET_CUDA_LAUNCH_CHECK();
+    combine_multidet_jet_fp64_kernel<<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
+        B_c, Keff, D, d_sing, d_la_loc, d_ar, d_ai, d_dg_r, d_dg_i, d_dl_r, d_dl_i, d_gj, d_gs, d_lj, d_ls, gr_out,
+        gi_out, lr_out, li_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   };
 
   for (std::size_t b0 = 0; b0 < B; b0 += this->jet_chunk_size_) {
@@ -4274,10 +4263,9 @@ FERMINET_CUDA_LAUNCH_CHECK();
       eval_branch_jet(B_c, d_R_c, d_L_c, d_sp_c, p1, l1, g1r, g1i, lp1r, lp1i);
       eval_branch_jet(B_c, d_R_inv, d_L_inv, d_sp_c, p2, l2, g2r, g2i, lp2r, lp2i);
 
-      combine_parity_jet_fp64_kernel
-          <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_c, D, static_cast<double>(config().parity), p1, l1, g1r, g1i, lp1r, lp1i, p2, l2,
-              g2r, g2i, lp2r, lp2i, ph_c, la_c, gr_c, gi_c, lr_c, li_c);
+      combine_parity_jet_fp64_kernel<<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
+          B_c, D, static_cast<double>(config().parity), p1, l1, g1r, g1i, lp1r, lp1i, p2, l2, g2r, g2i, lp2r, lp2i,
+          ph_c, la_c, gr_c, gi_c, lr_c, li_c);
       FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
@@ -4319,12 +4307,11 @@ void GpuSpinorWavefunction<T>::eval_branch_vjp_chunk(CudaContext& ctx,
   const double* d_sp_eff = d_spins_c_f64;
   if (G > 1) {
     T* d_Re = ctx.arena().alloc<T>(B_eff * 3 * ne);
-    double* d_se =
-        ref_wf_.eff_spin_in_backbone() ? ctx.arena().alloc<double>(B_eff * ne) : nullptr;
+    double* d_se = ref_wf_.eff_spin_in_backbone() ? ctx.arena().alloc<double>(B_eff * ne) : nullptr;
     expand_group_coords_and_metric_kernel<T, GroupElemDev>
         <<<static_cast<unsigned int>((B_eff * ne + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_c, G, ne, sc[0], sc[1], sc[2], d_group_elems_.data(), d_R_br, d_spins_c_f64,
-            nullptr, d_Re, d_se, nullptr);
+            B_c, G, ne, sc[0], sc[1], sc[2], d_group_elems_.data(), d_R_br, d_spins_c_f64, nullptr, d_Re, d_se,
+            nullptr);
     FERMINET_CUDA_LAUNCH_CHECK();
     d_R_eff = d_Re;
     d_sp_eff = d_se;
@@ -4336,17 +4323,14 @@ void GpuSpinorWavefunction<T>::eval_branch_vjp_chunk(CudaContext& ctx,
   T* d_r_ae = (na > 0) ? ctx.arena().alloc<T>(B_eff * ne * na) : nullptr;
   T* d_ee = need_ee ? ctx.arena().alloc<T>(B_eff * ne * ne * 3) : nullptr;
   T* d_r_ee = need_ee ? ctx.arena().alloc<T>(B_eff * ne * ne) : nullptr;
-  detail::cuda_build_raw_coords_batch<T>(
-      ctx, B_eff, ne, na, d_R_eff, d_atoms_.data(), d_ae, d_r_ae, d_ee, d_r_ee);
+  detail::cuda_build_raw_coords_batch<T>(ctx, B_eff, ne, na, d_R_eff, d_atoms_.data(), d_ae, d_r_ae, d_ee, d_r_ee);
 
   double* d_r_exact = (na > 0) ? ctx.arena().alloc<double>(B_eff * ne * na) : nullptr;
   double* d_cs_tot = use_thomson ? ctx.arena().alloc<double>(B_eff * ne) : nullptr;
   double* d_cp_atoms = use_thomson ? ctx.arena().alloc<double>(B_eff * ne * na) : nullptr;
   if (na > 0) {
-    prepare_thomson_primal_kernel<T>
-        <<<static_cast<unsigned int>((B_eff * ne + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_eff, ne, na, use_thomson, d_thomson_atoms_.data(), d_r_ae, d_r_exact, d_cs_tot,
-            d_cp_atoms);
+    prepare_thomson_primal_kernel<T><<<static_cast<unsigned int>((B_eff * ne + 255) / 256), 256, 0, ctx.stream()>>>(
+        B_eff, ne, na, use_thomson, d_thomson_atoms_.data(), d_r_ae, d_r_exact, d_cs_tot, d_cp_atoms);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 
@@ -4375,11 +4359,9 @@ void GpuSpinorWavefunction<T>::eval_branch_vjp_chunk(CudaContext& ctx,
 
   const auto& cfg = config();
   const bool pre_norm =
-      (cfg.norm_type != net::SpinorNormKind::kNone) &&
-      (cfg.norm_position == net::SpinorNormPosition::kPre);
+      (cfg.norm_type != net::SpinorNormKind::kNone) && (cfg.norm_position == net::SpinorNormPosition::kPre);
   const bool post_norm =
-      (cfg.norm_type != net::SpinorNormKind::kNone) &&
-      (cfg.norm_position == net::SpinorNormPosition::kPost);
+      (cfg.norm_type != net::SpinorNormKind::kNone) && (cfg.norm_position == net::SpinorNormPosition::kPost);
   const std::size_t rows = B_eff * ne;
   const unsigned int norm_blk = static_cast<unsigned int>((rows * 32 + 127) / 128);
 
@@ -4387,28 +4369,26 @@ void GpuSpinorWavefunction<T>::eval_branch_vjp_chunk(CudaContext& ctx,
     const std::size_t d_attn = d_orb_in;
     const auto& emb = ref_wf_.embed_meta();
     T* d_ae_feat = (fp.d1_in > 0) ? ctx.arena().alloc<T>(rows * fp.d1_in) : nullptr;
-    detail::cuda_eval_input_features_primal_batch<T>(
-        ctx, B_eff, fp, d_ae, d_r_ae, nullptr, nullptr, d_ae_feat, nullptr);
+    detail::cuda_eval_input_features_primal_batch<T>(ctx, B_eff, fp, d_ae, d_r_ae, nullptr, nullptr, d_ae_feat,
+                                                     nullptr);
 
     T* d_feat_ptr = d_ae_feat;
     if (ref_wf_.eff_spin_in_backbone()) {
       d_feat_ptr = ctx.arena().alloc<T>(rows * emb.in_dim);
       append_per_walker_spins_1e_primal_kernel<T>
           <<<static_cast<unsigned int>((rows * emb.in_dim + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_eff, ne, static_cast<std::size_t>(fp.d1_in), true, d_ae_feat, d_sp_eff,
-              d_feat_ptr);
+              B_eff, ne, static_cast<std::size_t>(fp.d1_in), true, d_ae_feat, d_sp_eff, d_feat_ptr);
       FERMINET_CUDA_LAUNCH_CHECK();
     }
     pf_feat = DeviceMatrixView<T>(d_feat_ptr, rows, emb.in_dim);
 
     auto run_norm = [&](const T* src, T* dst, const net::SpinorWavefunction::NormMeta& nm) {
       if (cfg.norm_type == net::SpinorNormKind::kLayerNorm) {
-        layernorm_primal_sp_warp_kernel<T><<<norm_blk, 128, 0, ctx.stream()>>>(
-            src, P + nm.off_scale, P + nm.off_offset, dst, rows, d_attn);
+        layernorm_primal_sp_warp_kernel<T>
+            <<<norm_blk, 128, 0, ctx.stream()>>>(src, P + nm.off_scale, P + nm.off_offset, dst, rows, d_attn);
         FERMINET_CUDA_LAUNCH_CHECK();
       } else {
-        rmsnorm_primal_sp_warp_kernel<T><<<norm_blk, 128, 0, ctx.stream()>>>(
-            src, P + nm.off_scale, dst, rows, d_attn);
+        rmsnorm_primal_sp_warp_kernel<T><<<norm_blk, 128, 0, ctx.stream()>>>(src, P + nm.off_scale, dst, rows, d_attn);
         FERMINET_CUDA_LAUNCH_CHECK();
       }
     };
@@ -4428,14 +4408,12 @@ void GpuSpinorWavefunction<T>::eval_branch_vjp_chunk(CudaContext& ctx,
       }
 
       DeviceMatrixView<T> attn_out = make_device_arena_matrix<T>(ctx.arena(), rows, d_attn);
-      eval_self_attn_primal_sp<T>(
-          ctx, B_eff, ne, cfg.num_heads, cfg.heads_dim, bc.attn_in, ref_wf_.attn_metas()[l], P,
-          attn_out);
+      eval_self_attn_primal_sp<T>(ctx, B_eff, ne, cfg.num_heads, cfg.heads_dim, bc.attn_in, ref_wf_.attn_metas()[l], P,
+                                  attn_out);
 
       bc.post_attn_res = make_device_arena_matrix<T>(ctx.arena(), rows, d_attn);
-      add_vec_sp_kernel<T>
-          <<<static_cast<unsigned int>((rows * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
-              x.data(), attn_out.data(), bc.post_attn_res.data(), rows * d_attn);
+      add_vec_sp_kernel<T><<<static_cast<unsigned int>((rows * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
+          x.data(), attn_out.data(), bc.post_attn_res.data(), rows * d_attn);
       FERMINET_CUDA_LAUNCH_CHECK();
 
       if (post_norm) {
@@ -4458,21 +4436,18 @@ void GpuSpinorWavefunction<T>::eval_branch_vjp_chunk(CudaContext& ctx,
       for (std::size_t p = 0; p < mlp.size(); ++p) {
         const auto& mm = mlp[p];
         bc.mlp_outs[p] = make_device_arena_matrix<T>(ctx.arena(), rows, mm.out_dim);
-        blas::gemm<T>(ctx, z, ConstDeviceMatrixView<T>(P + mm.off_w, mm.in_dim, mm.out_dim),
-                      bc.mlp_outs[p]);
+        blas::gemm<T>(ctx, z, ConstDeviceMatrixView<T>(P + mm.off_w, mm.in_dim, mm.out_dim), bc.mlp_outs[p]);
         const bool omit_tanh = cfg.mlp_linear_out && (p + 1 == mlp.size());
         add_bias_or_tanh_sp_kernel<T>
             <<<static_cast<unsigned int>((rows * mm.out_dim + 255) / 256), 256, 0, ctx.stream()>>>(
-                bc.mlp_outs[p].data(), P + mm.off_b, omit_tanh, bc.mlp_outs[p].data(), rows,
-                mm.out_dim);
+                bc.mlp_outs[p].data(), P + mm.off_b, omit_tanh, bc.mlp_outs[p].data(), rows, mm.out_dim);
         FERMINET_CUDA_LAUNCH_CHECK();
         z = bc.mlp_outs[p];
       }
 
       bc.post_mlp_res = make_device_arena_matrix<T>(ctx.arena(), rows, d_attn);
-      add_vec_sp_kernel<T>
-          <<<static_cast<unsigned int>((rows * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
-              bc.x_before_mlp.data(), z.data(), bc.post_mlp_res.data(), rows * d_attn);
+      add_vec_sp_kernel<T><<<static_cast<unsigned int>((rows * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
+          bc.x_before_mlp.data(), z.data(), bc.post_mlp_res.data(), rows * d_attn);
       FERMINET_CUDA_LAUNCH_CHECK();
 
       if (post_norm) {
@@ -4493,8 +4468,7 @@ void GpuSpinorWavefunction<T>::eval_branch_vjp_chunk(CudaContext& ctx,
   } else {
     T* d_ae_feat = (fp.d1_in > 0) ? ctx.arena().alloc<T>(rows * fp.d1_in) : nullptr;
     T* d_ee_feat = ctx.arena().alloc<T>(B_eff * ne * ne * fp.d2_in);
-    detail::cuda_eval_input_features_primal_batch<T>(
-        ctx, B_eff, fp, d_ae, d_r_ae, d_ee, d_r_ee, d_ae_feat, d_ee_feat);
+    detail::cuda_eval_input_features_primal_batch<T>(ctx, B_eff, fp, d_ae, d_r_ae, d_ee, d_r_ee, d_ae_feat, d_ee_feat);
 
     const std::size_t d1_0 = static_cast<std::size_t>(fp.d1_in) + 1;
     const std::size_t d2_0 = static_cast<std::size_t>(fp.d2_in) + 1;
@@ -4502,14 +4476,12 @@ void GpuSpinorWavefunction<T>::eval_branch_vjp_chunk(CudaContext& ctx,
     T* d_h2 = ctx.arena().alloc<T>(B_eff * ne * ne * d2_0);
     append_per_walker_spins_1e_primal_kernel<T>
         <<<static_cast<unsigned int>((rows * d1_0 + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_eff, ne, static_cast<std::size_t>(fp.d1_in), ref_wf_.eff_spin_in_backbone(),
-            d_ae_feat, d_sp_eff, d_h1);
+            B_eff, ne, static_cast<std::size_t>(fp.d1_in), ref_wf_.eff_spin_in_backbone(), d_ae_feat, d_sp_eff, d_h1);
     FERMINET_CUDA_LAUNCH_CHECK();
     append_per_walker_spins_2e_primal_kernel<T>
         <<<static_cast<unsigned int>((B_eff * ne * ne * d2_0 + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_eff, ne, static_cast<std::size_t>(fp.d2_in), ref_wf_.eff_spin_in_backbone(),
-            d_ee_feat, d_sp_eff, d_h2);
-FERMINET_CUDA_LAUNCH_CHECK();
+            B_eff, ne, static_cast<std::size_t>(fp.d2_in), ref_wf_.eff_spin_in_backbone(), d_ee_feat, d_sp_eff, d_h2);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     const auto& fms = ref_wf_.fermi_metas();
     fm_caches.resize(fms.size());
@@ -4521,20 +4493,16 @@ FERMINET_CUDA_LAUNCH_CHECK();
       fc.sym_in = ctx.arena().alloc<T>(rows * fm.d1_sym_in);
       build_spinor_sym_primal_kernel<T>
           <<<static_cast<unsigned int>((rows * fm.d1_sym_in + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_eff, ne, fm.d1_in, fm.d2_in, ref_wf_.eff_spin_in_backbone(), d_h1, d_h2, d_sp_eff,
-              fc.sym_in);
+              B_eff, ne, fm.d1_in, fm.d2_in, ref_wf_.eff_spin_in_backbone(), d_h1, d_h2, d_sp_eff, fc.sym_in);
       FERMINET_CUDA_LAUNCH_CHECK();
 
       fc.h1_tanh = ctx.arena().alloc<T>(rows * fm.d1_out);
-      T* d_h1_nxt =
-          (l + 1 == fms.size()) ? h_to_orb.data() : ctx.arena().alloc<T>(rows * fm.d1_out);
+      T* d_h1_nxt = (l + 1 == fms.size()) ? h_to_orb.data() : ctx.arena().alloc<T>(rows * fm.d1_out);
       blas::gemm<T>(ctx, ConstDeviceMatrixView<T>(fc.sym_in, rows, fm.d1_sym_in),
                     ConstDeviceMatrixView<T>(P + fm.single.off_w, fm.d1_sym_in, fm.d1_out),
                     DeviceMatrixView<T>(fc.h1_tanh, rows, fm.d1_out));
-      tanh_bias_res_sp_kernel<T>
-          <<<static_cast<unsigned int>((rows * fm.d1_out + 255) / 256), 256, 0, ctx.stream()>>>(
-              fc.h1_tanh, P + fm.single.off_b, d_h1, fm.d1_in == fm.d1_out, fc.h1_tanh, d_h1_nxt,
-              rows, fm.d1_out);
+      tanh_bias_res_sp_kernel<T><<<static_cast<unsigned int>((rows * fm.d1_out + 255) / 256), 256, 0, ctx.stream()>>>(
+          fc.h1_tanh, P + fm.single.off_b, d_h1, fm.d1_in == fm.d1_out, fc.h1_tanh, d_h1_nxt, rows, fm.d1_out);
       FERMINET_CUDA_LAUNCH_CHECK();
       d_h1 = d_h1_nxt;
 
@@ -4546,8 +4514,8 @@ FERMINET_CUDA_LAUNCH_CHECK();
                       DeviceMatrixView<T>(fc.h2_tanh, B_eff * ne * ne, fm.d2_out));
         tanh_bias_res_sp_kernel<T>
             <<<static_cast<unsigned int>((B_eff * ne * ne * fm.d2_out + 255) / 256), 256, 0, ctx.stream()>>>(
-                fc.h2_tanh, P + fm.doubles.off_b, d_h2, fm.d2_in == fm.d2_out, fc.h2_tanh, d_h2_nxt,
-                B_eff * ne * ne, fm.d2_out);
+                fc.h2_tanh, P + fm.doubles.off_b, d_h2, fm.d2_in == fm.d2_out, fc.h2_tanh, d_h2_nxt, B_eff * ne * ne,
+                fm.d2_out);
         FERMINET_CUDA_LAUNCH_CHECK();
         d_h2 = d_h2_nxt;
       }
@@ -4558,9 +4526,8 @@ FERMINET_CUDA_LAUNCH_CHECK();
   DeviceMatrixView<T> raw_orb = make_device_arena_matrix<T>(ctx.arena(), rows, 2 * n_orb);
   blas::gemm<T>(ctx, h_to_orb, ConstDeviceMatrixView<T>(P + om.off_w, d_orb_in, 2 * n_orb), raw_orb);
   if (om.has_bias) {
-    add_bias_or_tanh_sp_kernel<T>
-        <<<static_cast<unsigned int>((rows * 2 * n_orb + 255) / 256), 256, 0, ctx.stream()>>>(
-            raw_orb.data(), P + om.off_b, true, raw_orb.data(), rows, 2 * n_orb);
+    add_bias_or_tanh_sp_kernel<T><<<static_cast<unsigned int>((rows * 2 * n_orb + 255) / 256), 256, 0, ctx.stream()>>>(
+        raw_orb.data(), P + om.off_b, true, raw_orb.data(), rows, 2 * n_orb);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 
@@ -4569,9 +4536,8 @@ FERMINET_CUDA_LAUNCH_CHECK();
   double* d_comp_eff = ctx.arena().alloc<double>(B_eff * 4 * kb_plane);
   assemble_spinor_channels_primal_kernel<T>
       <<<static_cast<unsigned int>((rows * M_det + 255) / 256), 256, 0, ctx.stream()>>>(
-          B_eff, ne, na, so_atoms, Kb, n_orb, norm_env, ref_wf_.env_meta().off_pi,
-          ref_wf_.env_meta().off_sigma, P, raw_orb.data(), d_ae, d_r_ae, d_r_exact, d_cs_tot,
-          d_cp_atoms, d_comp_eff);
+          B_eff, ne, na, so_atoms, Kb, n_orb, norm_env, ref_wf_.env_meta().off_pi, ref_wf_.env_meta().off_sigma, P,
+          raw_orb.data(), d_ae, d_r_ae, d_r_exact, d_cs_tot, d_cp_atoms, d_comp_eff);
   FERMINET_CUDA_LAUNCH_CHECK();
 
   double* d_comp = d_comp_eff;
@@ -4587,15 +4553,13 @@ FERMINET_CUDA_LAUNCH_CHECK();
   const std::size_t M_mats = B_c * Keff;
   double* d_Are = ctx.arena().alloc<double>(M_mats * ne * ne);
   double* d_Aim = ctx.arena().alloc<double>(M_mats * ne * ne);
-  assemble_complex_slater_mats_fp64_kernel
-      <<<static_cast<unsigned int>((B_c * keff_plane + 255) / 256), 256, 0, ctx.stream()>>>(
-          B_c, Keff, ne, is_continuous_spin(), d_comp, d_spins_c_f64, d_Are, d_Aim);
+  assemble_complex_slater_mats_fp64_kernel<<<static_cast<unsigned int>((B_c * keff_plane + 255) / 256), 256, 0,
+                                             ctx.stream()>>>(B_c, Keff, ne, is_continuous_spin(), d_comp, d_spins_c_f64,
+                                                             d_Are, d_Aim);
   FERMINET_CUDA_LAUNCH_CHECK();
 
-  double* d_aug_re =
-      (ne > 16) ? ctx.arena().alloc<double>(M_mats * ne * (need_vjp ? 2 * ne : ne)) : nullptr;
-  double* d_aug_im =
-      (ne > 16) ? ctx.arena().alloc<double>(M_mats * ne * (need_vjp ? 2 * ne : ne)) : nullptr;
+  double* d_aug_re = (ne > 16) ? ctx.arena().alloc<double>(M_mats * ne * (need_vjp ? 2 * ne : ne)) : nullptr;
+  double* d_aug_im = (ne > 16) ? ctx.arena().alloc<double>(M_mats * ne * (need_vjp ? 2 * ne : ne)) : nullptr;
   double* d_pr = ctx.arena().alloc<double>(M_mats);
   double* d_pi = ctx.arena().alloc<double>(M_mats);
   double* d_ld = ctx.arena().alloc<double>(M_mats);
@@ -4603,10 +4567,8 @@ FERMINET_CUDA_LAUNCH_CHECK();
   double* d_Ai_re = need_vjp ? ctx.arena().alloc<double>(M_mats * ne * ne) : nullptr;
   double* d_Ai_im = need_vjp ? ctx.arena().alloc<double>(M_mats * ne * ne) : nullptr;
 
-  complex_slogdet_inv_per_matrix_fp64_kernel
-      <<<static_cast<unsigned int>(M_mats), 256, 0, ctx.stream()>>>(
-          M_mats, ne, need_vjp, d_Are, d_Aim, d_aug_re, d_aug_im, d_pr, d_pi, d_ld, d_sing,
-          d_Ai_re, d_Ai_im);
+  complex_slogdet_inv_per_matrix_fp64_kernel<<<static_cast<unsigned int>(M_mats), 256, 0, ctx.stream()>>>(
+      M_mats, ne, need_vjp, d_Are, d_Aim, d_aug_re, d_aug_im, d_pr, d_pi, d_ld, d_sing, d_Ai_re, d_Ai_im);
   FERMINET_CUDA_LAUNCH_CHECK();
 
   double* d_jv = ctx.arena().alloc<double>(B_c);
@@ -4614,16 +4576,15 @@ FERMINET_CUDA_LAUNCH_CHECK();
   eval_spinor_jastrow_batch(ctx, B_c, d_R_br, d_spins_c_f64, nullptr, d_jv, nullptr, nullptr);
   eval_spinor_singularity_batch(ctx, B_c, d_R_br, nullptr, d_sv, nullptr, nullptr);
 
-  double* d_la_loc =
-      (d_log_abs_c_out != nullptr) ? d_log_abs_c_out : ctx.arena().alloc<double>(B_c);
+  double* d_la_loc = (d_log_abs_c_out != nullptr) ? d_log_abs_c_out : ctx.arena().alloc<double>(B_c);
   double* d_ar = need_vjp ? ctx.arena().alloc<double>(M_mats) : nullptr;
   double* d_ai = need_vjp ? ctx.arena().alloc<double>(M_mats) : nullptr;
-  logsumexp_complex_dets_fp64_kernel
-      <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
-          B_c, Keff, d_pr, d_pi, d_ld, d_sing, d_jv, d_sv, d_phase_c_out, d_la_loc, d_ar, d_ai);
+  logsumexp_complex_dets_fp64_kernel<<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
+      B_c, Keff, d_pr, d_pi, d_ld, d_sing, d_jv, d_sv, d_phase_c_out, d_la_loc, d_ar, d_ai);
   FERMINET_CUDA_LAUNCH_CHECK();
 
-  if (!need_vjp) return;
+  if (!need_vjp)
+    return;
 
   // Zero `O_re_c_out` and `O_im_c_out`:
   const std::size_t P_cnt = num_params();
@@ -4633,29 +4594,27 @@ FERMINET_CUDA_LAUNCH_CHECK();
   // Jastrow unit-seed VJP (`O_re` only; `O_im` is 0 because `J` is real):
   const auto& jm = ref_wf_.jas_meta();
   int jas_kind = 0;
-  if (jm.kind == net::JastrowKind::kSimpleEE) jas_kind = 1;
-  else if (jm.kind == net::JastrowKind::kSpatialEE) jas_kind = 2;
+  if (jm.kind == net::JastrowKind::kSimpleEE)
+    jas_kind = 1;
+  else if (jm.kind == net::JastrowKind::kSpatialEE)
+    jas_kind = 2;
   if (jas_kind != 0 && ne > 1) {
-    spinor_jastrow_unit_vjp_kernel<T>
-        <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_c, ne, jas_kind, jm.spatial_cusp, jm.off_ee_anti, jm.off_ee_par, jm.off_ee_iso, P,
-            d_R_br, d_spins_c_f64, O_re_c_out);
+    spinor_jastrow_unit_vjp_kernel<T><<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
+        B_c, ne, jas_kind, jm.spatial_cusp, jm.off_ee_anti, jm.off_ee_par, jm.off_ee_iso, P, d_R_br, d_spins_c_f64,
+        O_re_c_out);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   // Determinant Wirtinger cotangents -> `[B_c, 4, Keff, ne, ne]`:
   double* d_cot_re = ctx.arena().alloc<double>(B_c * 4 * keff_plane);
   double* d_cot_im = ctx.arena().alloc<double>(B_c * 4 * keff_plane);
-  build_slater_wirtinger_cot_fp64_kernel
-      <<<static_cast<unsigned int>((B_c * keff_plane + 255) / 256), 256, 0, ctx.stream()>>>(
-          B_c, Keff, ne, is_continuous_spin(), d_sing, d_la_loc, d_ar, d_ai, d_Ai_re, d_Ai_im,
-          d_spins_c_f64, d_cot_re, d_cot_im);
+  build_slater_wirtinger_cot_fp64_kernel<<<static_cast<unsigned int>((B_c * keff_plane + 255) / 256), 256, 0,
+                                           ctx.stream()>>>(B_c, Keff, ne, is_continuous_spin(), d_sing, d_la_loc, d_ar,
+                                                           d_ai, d_Ai_re, d_Ai_im, d_spins_c_f64, d_cot_re, d_cot_im);
   FERMINET_CUDA_LAUNCH_CHECK();
 
   // Backprop helper for a single real cotangent plane (`re` seed or `im` seed):
-  auto run_bwd_seed = [&](const double* d_cot_keff,
-                          DeviceMatrixView<T> O_c,
-                          bool is_im_pass) {
+  auto run_bwd_seed = [&](const double* d_cot_keff, DeviceMatrixView<T> O_c, bool is_im_pass) {
     DeviceArenaScope bwd_scope(ctx.arena());
     const double* d_cot_eff = d_cot_keff;
     if (G > 1) {
@@ -4671,25 +4630,23 @@ FERMINET_CUDA_LAUNCH_CHECK();
     double* d_denv = (na > 0) ? ctx.arena().alloc<double>(rows * n_orb) : nullptr;
     unpack_cot_to_raw_and_denv_kernel<T>
         <<<static_cast<unsigned int>((rows * M_det + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_eff, ne, na, so_atoms, Kb, n_orb, norm_env, ref_wf_.env_meta().off_pi,
-            ref_wf_.env_meta().off_sigma, P, raw_orb.data(), d_ae, d_r_ae, d_r_exact, d_cs_tot,
-            d_cp_atoms, d_cot_eff, draw_orb.data(), d_denv);
+            B_eff, ne, na, so_atoms, Kb, n_orb, norm_env, ref_wf_.env_meta().off_pi, ref_wf_.env_meta().off_sigma, P,
+            raw_orb.data(), d_ae, d_r_ae, d_r_exact, d_cs_tot, d_cp_atoms, d_cot_eff, draw_orb.data(), d_denv);
     FERMINET_CUDA_LAUNCH_CHECK();
 
     if (na > 0) {
       reduce_env_vjp_per_walker_kernel<T>
           <<<static_cast<unsigned int>((B_c * na * n_orb + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_c, G_ne, na, n_orb, norm_env, ref_wf_.env_meta().off_pi,
-              ref_wf_.env_meta().off_sigma, P, d_r_ae, d_denv, O_c);
+              B_c, G_ne, na, n_orb, norm_env, ref_wf_.env_meta().off_pi, ref_wf_.env_meta().off_sigma, P, d_r_ae,
+              d_denv, O_c);
       FERMINET_CUDA_LAUNCH_CHECK();
     }
 
     DeviceMatrixView<T> dh_orb = make_device_arena_matrix<T>(ctx.arena(), rows, d_orb_in);
     ConstDeviceMatrixView<T> W_orb(P + om.off_w, d_orb_in, 2 * n_orb);
-    detail::linear_vjp_chunked<T>(
-        ctx, B_c, B_total, G_ne, h_to_orb, W_orb, draw_orb, dh_orb, DeviceMatrixView<T>{}, nullptr,
-        false, false, is_im_pass ? nullptr : kfac_stats, om.blk_idx, om.has_bias, O_c, om.off_w,
-        om.off_b);
+    detail::linear_vjp_chunked<T>(ctx, B_c, B_total, G_ne, h_to_orb, W_orb, draw_orb, dh_orb, DeviceMatrixView<T>{},
+                                  nullptr, false, false, is_im_pass ? nullptr : kfac_stats, om.blk_idx, om.has_bias,
+                                  O_c, om.off_w, om.off_b);
     if (is_im_pass) {
       accum_kfac_G_im_chunked<T>(ctx, B_c, B_total, G_ne, draw_orb, kfac_stats, om.blk_idx);
     }
@@ -4698,8 +4655,7 @@ FERMINET_CUDA_LAUNCH_CHECK();
       const std::size_t d_attn = d_orb_in;
       DeviceMatrixView<T> dx = dh_orb;
 
-      auto bwd_norm = [&](const net::SpinorWavefunction::NormMeta& nm,
-                          ConstDeviceMatrixView<T> ln_in,
+      auto bwd_norm = [&](const net::SpinorWavefunction::NormMeta& nm, ConstDeviceMatrixView<T> ln_in,
                           DeviceMatrixView<T>& dy_io) {
         T* dy_xh = ctx.arena().alloc<T>(rows * d_attn);
         DeviceMatrixView<T> din = make_device_arena_matrix<T>(ctx.arena(), rows, d_attn);
@@ -4714,8 +4670,7 @@ FERMINET_CUDA_LAUNCH_CHECK();
         }
         reduce_norm_params_per_walker_sp_kernel<T>
             <<<static_cast<unsigned int>((B_c * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
-                B_c, G_ne, d_attn, nm.has_offset, nm.off_offset, nm.off_scale, dy_io.data(), dy_xh,
-                O_c);
+                B_c, G_ne, d_attn, nm.has_offset, nm.off_offset, nm.off_scale, dy_io.data(), dy_xh, O_c);
         FERMINET_CUDA_LAUNCH_CHECK();
         dy_io = din;
       };
@@ -4747,20 +4702,17 @@ FERMINET_CUDA_LAUNCH_CHECK();
 
           DeviceMatrixView<T> dpre = make_device_arena_matrix<T>(ctx.arena(), rows, mm.out_dim);
           if (omit_tanh) {
-            FERMINET_CUDA_CHECK(cudaMemcpyAsync(dpre.data(), dz.data(),
-                                                rows * mm.out_dim * sizeof(T),
+            FERMINET_CUDA_CHECK(cudaMemcpyAsync(dpre.data(), dz.data(), rows * mm.out_dim * sizeof(T),
                                                 cudaMemcpyDeviceToDevice, ctx.stream()));
           } else {
-            cuda_tanh_vjp_from_output<T>(
-                ctx, z_out.data(), dz.data(), dpre.data(), rows * mm.out_dim, false);
+            cuda_tanh_vjp_from_output<T>(ctx, z_out.data(), dz.data(), dpre.data(), rows * mm.out_dim, false);
           }
 
           DeviceMatrixView<T> dz_prev = make_device_arena_matrix<T>(ctx.arena(), rows, mm.in_dim);
           ConstDeviceMatrixView<T> W(P + mm.off_w, mm.in_dim, mm.out_dim);
-          detail::linear_vjp_chunked<T>(
-              ctx, B_c, B_total, G_ne, z_in, W, dpre, dz_prev, DeviceMatrixView<T>{}, nullptr,
-              false, false, is_im_pass ? nullptr : kfac_stats, mm.blk_idx, true, O_c, mm.off_w,
-              mm.off_b);
+          detail::linear_vjp_chunked<T>(ctx, B_c, B_total, G_ne, z_in, W, dpre, dz_prev, DeviceMatrixView<T>{}, nullptr,
+                                        false, false, is_im_pass ? nullptr : kfac_stats, mm.blk_idx, true, O_c,
+                                        mm.off_w, mm.off_b);
           if (is_im_pass) {
             accum_kfac_G_im_chunked<T>(ctx, B_c, B_total, G_ne, dpre, kfac_stats, mm.blk_idx);
           }
@@ -4770,9 +4722,8 @@ FERMINET_CUDA_LAUNCH_CHECK();
         if (pre_norm) {
           bwd_norm(ref_wf_.norm_metas()[l].second, bc.x_before_mlp, dz);
         }
-        add_vec_sp_kernel<T>
-            <<<static_cast<unsigned int>((rows * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
-                dx_skip.data(), dz.data(), dx_skip.data(), rows * d_attn);
+        add_vec_sp_kernel<T><<<static_cast<unsigned int>((rows * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
+            dx_skip.data(), dz.data(), dx_skip.data(), rows * d_attn);
         FERMINET_CUDA_LAUNCH_CHECK();
         dx = dx_skip;
 
@@ -4781,33 +4732,28 @@ FERMINET_CUDA_LAUNCH_CHECK();
         }
 
         DeviceMatrixView<T> dx_attn_skip = make_device_arena_matrix<T>(ctx.arena(), rows, d_attn);
-        FERMINET_CUDA_CHECK(cudaMemcpyAsync(dx_attn_skip.data(), dx.data(),
-                                            rows * d_attn * sizeof(T), cudaMemcpyDeviceToDevice,
-                                            ctx.stream()));
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(dx_attn_skip.data(), dx.data(), rows * d_attn * sizeof(T),
+                                            cudaMemcpyDeviceToDevice, ctx.stream()));
 
         DeviceMatrixView<T> dattn_in = make_device_arena_matrix<T>(ctx.arena(), rows, d_attn);
-        FERMINET_CUDA_CHECK(
-            cudaMemsetAsync(dattn_in.data(), 0, rows * d_attn * sizeof(T), ctx.stream()));
-        eval_self_attn_vjp_sp<T>(
-            ctx, B_c, B_total, G, ne, cfg.num_heads, cfg.heads_dim, bc.attn_in,
-            ref_wf_.attn_metas()[l], P, dx, dattn_in, O_c, kfac_stats, is_im_pass);
+        FERMINET_CUDA_CHECK(cudaMemsetAsync(dattn_in.data(), 0, rows * d_attn * sizeof(T), ctx.stream()));
+        eval_self_attn_vjp_sp<T>(ctx, B_c, B_total, G, ne, cfg.num_heads, cfg.heads_dim, bc.attn_in,
+                                 ref_wf_.attn_metas()[l], P, dx, dattn_in, O_c, kfac_stats, is_im_pass);
 
         if (pre_norm) {
           bwd_norm(ref_wf_.norm_metas()[l].first, bc.x_before_attn, dattn_in);
         }
-        add_vec_sp_kernel<T>
-            <<<static_cast<unsigned int>((rows * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
-                dx_attn_skip.data(), dattn_in.data(), dx_attn_skip.data(), rows * d_attn);
+        add_vec_sp_kernel<T><<<static_cast<unsigned int>((rows * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
+            dx_attn_skip.data(), dattn_in.data(), dx_attn_skip.data(), rows * d_attn);
         FERMINET_CUDA_LAUNCH_CHECK();
         dx = dx_attn_skip;
       }
 
       const auto& emb = ref_wf_.embed_meta();
       ConstDeviceMatrixView<T> W_emb(P + emb.off_w, emb.in_dim, d_attn);
-      detail::linear_vjp_chunked<T>(
-          ctx, B_c, B_total, G_ne, pf_feat, W_emb, dx, DeviceMatrixView<T>{}, DeviceMatrixView<T>{},
-          nullptr, false, false, is_im_pass ? nullptr : kfac_stats, emb.blk_idx, false, O_c,
-          emb.off_w, 0);
+      detail::linear_vjp_chunked<T>(ctx, B_c, B_total, G_ne, pf_feat, W_emb, dx, DeviceMatrixView<T>{},
+                                    DeviceMatrixView<T>{}, nullptr, false, false, is_im_pass ? nullptr : kfac_stats,
+                                    emb.blk_idx, false, O_c, emb.off_w, 0);
       if (is_im_pass) {
         accum_kfac_G_im_chunked<T>(ctx, B_c, B_total, G_ne, dx, kfac_stats, emb.blk_idx);
       }
@@ -4823,34 +4769,30 @@ FERMINET_CUDA_LAUNCH_CHECK();
 
         const double res1 = (fm.d1_in == fm.d1_out) ? kInvSqrt2 : 1.0;
         DeviceMatrixView<T> dpre1 = make_device_arena_matrix<T>(ctx.arena(), rows, fm.d1_out);
-        tanh_res_vjp_sp_kernel<T>
-            <<<static_cast<unsigned int>((rows * fm.d1_out + 255) / 256), 256, 0, ctx.stream()>>>(
-                fc.h1_tanh, dh1, res1, dpre1.data(), rows * fm.d1_out);
+        tanh_res_vjp_sp_kernel<T><<<static_cast<unsigned int>((rows * fm.d1_out + 255) / 256), 256, 0, ctx.stream()>>>(
+            fc.h1_tanh, dh1, res1, dpre1.data(), rows * fm.d1_out);
         FERMINET_CUDA_LAUNCH_CHECK();
 
         DeviceMatrixView<T> dsym = make_device_arena_matrix<T>(ctx.arena(), rows, fm.d1_sym_in);
         ConstDeviceMatrixView<T> sym_in_m(fc.sym_in, rows, fm.d1_sym_in);
         ConstDeviceMatrixView<T> W1(P + fm.single.off_w, fm.d1_sym_in, fm.d1_out);
-        detail::linear_vjp_chunked<T>(
-            ctx, B_c, B_total, G_ne, sym_in_m, W1, dpre1, dsym, DeviceMatrixView<T>{}, nullptr,
-            false, false, is_im_pass ? nullptr : kfac_stats, fm.single.blk_idx, true, O_c,
-            fm.single.off_w, fm.single.off_b);
+        detail::linear_vjp_chunked<T>(ctx, B_c, B_total, G_ne, sym_in_m, W1, dpre1, dsym, DeviceMatrixView<T>{},
+                                      nullptr, false, false, is_im_pass ? nullptr : kfac_stats, fm.single.blk_idx, true,
+                                      O_c, fm.single.off_w, fm.single.off_b);
         if (is_im_pass) {
           accum_kfac_G_im_chunked<T>(ctx, B_c, B_total, G_ne, dpre1, kfac_stats, fm.single.blk_idx);
         }
 
         T* dh1_prev = ctx.arena().alloc<T>(rows * fm.d1_in);
         T* dh2_prev = ctx.arena().alloc<T>(B_eff * ne * ne * fm.d2_in);
-        spinor_sym_vjp_h1_kernel<T>
-            <<<static_cast<unsigned int>((rows * fm.d1_in + 255) / 256), 256, 0, ctx.stream()>>>(
-                B_eff, ne, fm.d1_in, fm.d2_in, ref_wf_.eff_spin_in_backbone(), dsym.data(),
-                d_sp_eff, dh1, fm.d1_in == fm.d1_out, dh1_prev);
+        spinor_sym_vjp_h1_kernel<T><<<static_cast<unsigned int>((rows * fm.d1_in + 255) / 256), 256, 0, ctx.stream()>>>(
+            B_eff, ne, fm.d1_in, fm.d2_in, ref_wf_.eff_spin_in_backbone(), dsym.data(), d_sp_eff, dh1,
+            fm.d1_in == fm.d1_out, dh1_prev);
         FERMINET_CUDA_LAUNCH_CHECK();
         spinor_sym_vjp_h2_kernel<T>
             <<<static_cast<unsigned int>((B_eff * ne * ne * fm.d2_in + 255) / 256), 256, 0, ctx.stream()>>>(
-                B_eff, ne, fm.d1_in, fm.d2_in, ref_wf_.eff_spin_in_backbone(), dsym.data(),
-                d_sp_eff, dh2_prev);
-FERMINET_CUDA_LAUNCH_CHECK();
+                B_eff, ne, fm.d1_in, fm.d2_in, ref_wf_.eff_spin_in_backbone(), dsym.data(), d_sp_eff, dh2_prev);
+        FERMINET_CUDA_LAUNCH_CHECK();
 
         if (fm.has_double) {
           const double res2 = (fm.d2_in == fm.d2_out) ? kInvSqrt2 : 1.0;
@@ -4864,18 +4806,15 @@ FERMINET_CUDA_LAUNCH_CHECK();
           ConstDeviceMatrixView<T> h2_in_m(fc.h2_in, rows2, fm.d2_in);
           DeviceMatrixView<T> dh2_prev_m(dh2_prev, rows2, fm.d2_in);
           ConstDeviceMatrixView<T> W2(P + fm.doubles.off_w, fm.d2_in, fm.d2_out);
-          detail::linear_vjp_chunked<T>(
-              ctx, B_c, B_total, G_npairs, h2_in_m, W2, dpre2, dh2_prev_m, DeviceMatrixView<T>{},
-              nullptr, false, true, is_im_pass ? nullptr : kfac_stats, fm.doubles.blk_idx, true,
-              O_c, fm.doubles.off_w, fm.doubles.off_b);
+          detail::linear_vjp_chunked<T>(ctx, B_c, B_total, G_npairs, h2_in_m, W2, dpre2, dh2_prev_m,
+                                        DeviceMatrixView<T>{}, nullptr, false, true, is_im_pass ? nullptr : kfac_stats,
+                                        fm.doubles.blk_idx, true, O_c, fm.doubles.off_w, fm.doubles.off_b);
           if (is_im_pass) {
-            accum_kfac_G_im_chunked<T>(
-                ctx, B_c, B_total, G_npairs, dpre2, kfac_stats, fm.doubles.blk_idx);
+            accum_kfac_G_im_chunked<T>(ctx, B_c, B_total, G_npairs, dpre2, kfac_stats, fm.doubles.blk_idx);
           }
           if (fm.d2_in == fm.d2_out) {
-            axpy_vec_sp_kernel<T>
-                <<<static_cast<unsigned int>((rows2 * fm.d2_in + 255) / 256), 256, 0, ctx.stream()>>>(
-                    kInvSqrt2, dh2, dh2_prev, rows2 * fm.d2_in);
+            axpy_vec_sp_kernel<T><<<static_cast<unsigned int>((rows2 * fm.d2_in + 255) / 256), 256, 0, ctx.stream()>>>(
+                kInvSqrt2, dh2, dh2_prev, rows2 * fm.d2_in);
             FERMINET_CUDA_LAUNCH_CHECK();
           }
         }
@@ -4893,7 +4832,8 @@ FERMINET_CUDA_LAUNCH_CHECK();
     const double inv_b_tot = 1.0 / static_cast<double>(B_total);
     for (std::size_t bi = 0; bi < kfac_stats->num_blocks(); ++bi) {
       auto& st = (*kfac_stats)[bi];
-      if (!st.has_diagonal() || st.meta.size == 0) continue;
+      if (!st.has_diagonal() || st.meta.size == 0)
+        continue;
       accum_kfac_diag_complex_kernel<T>
           <<<static_cast<unsigned int>((st.meta.size + 255) / 256), 256, 0, ctx.stream()>>>(
               O_re_c_out, O_im_c_out, st.meta.offset, st.meta.size, inv_b_tot, st.d_diag.data(),
@@ -4904,19 +4844,18 @@ FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
-void GpuSpinorWavefunction<T>::eval_param_grad_complex_batch(
-    CudaContext& ctx,
-    std::size_t B,
-    const T* d_R_b_x_3ne,
-    const double* d_spins_f64,
-    const double* d_w_re_f64,
-    const double* d_w_im_f64,
-    T* d_grad_params_out,
-    DeviceMatrixView<T> d_O_re_out,
-    DeviceMatrixView<T> d_O_im_out,
-    DeviceKfacStats<T>* kfac_stats,
-    double* d_phase_out,
-    double* d_log_abs_out) const {
+void GpuSpinorWavefunction<T>::eval_param_grad_complex_batch(CudaContext& ctx,
+                                                             std::size_t B,
+                                                             const T* d_R_b_x_3ne,
+                                                             const double* d_spins_f64,
+                                                             const double* d_w_re_f64,
+                                                             const double* d_w_im_f64,
+                                                             T* d_grad_params_out,
+                                                             DeviceMatrixView<T> d_O_re_out,
+                                                             DeviceMatrixView<T> d_O_im_out,
+                                                             DeviceKfacStats<T>* kfac_stats,
+                                                             double* d_phase_out,
+                                                             double* d_log_abs_out) const {
   const std::size_t P = num_params();
   if (d_grad_params_out != nullptr && P > 0) {
     FERMINET_CUDA_CHECK(cudaMemsetAsync(d_grad_params_out, 0, P * sizeof(T), ctx.stream()));
@@ -4924,18 +4863,17 @@ void GpuSpinorWavefunction<T>::eval_param_grad_complex_batch(
   if (kfac_stats != nullptr) {
     kfac_stats->zero_async(ctx);
   }
-  if (B == 0 || P == 0) return;
+  if (B == 0 || P == 0)
+    return;
 
   const std::size_t ne = system().num_electrons();
   const auto& sc = config().symmetry_center;
   const bool need_vjp =
-      (d_grad_params_out != nullptr) || !d_O_re_out.empty() || !d_O_im_out.empty() ||
-      (kfac_stats != nullptr);
+      (d_grad_params_out != nullptr) || !d_O_re_out.empty() || !d_O_im_out.empty() || (kfac_stats != nullptr);
 
   // Cap chunk size so `2 * B_c * P * sizeof(T)` stays <= 256 MB in `ctx.arena()`:
   const std::size_t max_o_chunk =
-      std::max<std::size_t>(1, (256ULL * 1024ULL * 1024ULL) /
-                                   std::max<std::size_t>(2 * P * sizeof(T), 1));
+      std::max<std::size_t>(1, (256ULL * 1024ULL * 1024ULL) / std::max<std::size_t>(2 * P * sizeof(T), 1));
   const std::size_t step_b = std::min(this->vjp_chunk_size_, max_o_chunk);
 
   for (std::size_t b0 = 0; b0 < B; b0 += step_b) {
@@ -4959,8 +4897,7 @@ void GpuSpinorWavefunction<T>::eval_param_grad_complex_batch(
             : (need_vjp ? make_device_arena_matrix<T>(ctx.arena(), B_c, P) : DeviceMatrixView<T>{});
 
     if (config().parity == 0) {
-      eval_branch_vjp_chunk(
-          ctx, B_c, B, d_R_c, d_sp_c, ph_c, la_c, need_vjp, O_re_c, O_im_c, kfac_stats);
+      eval_branch_vjp_chunk(ctx, B_c, B, d_R_c, d_sp_c, ph_c, la_c, need_vjp, O_re_c, O_im_c, kfac_stats);
     } else {
       double* p1 = ctx.arena().alloc<double>(B_c);
       double* l1 = ctx.arena().alloc<double>(B_c);
@@ -4972,14 +4909,10 @@ void GpuSpinorWavefunction<T>::eval_param_grad_complex_batch(
               B_c, ne, 2.0 * sc[0], 2.0 * sc[1], 2.0 * sc[2], d_R_c, nullptr, d_R_inv, nullptr);
       FERMINET_CUDA_LAUNCH_CHECK();
 
-      DeviceMatrixView<T> O1_re =
-          need_vjp ? make_device_arena_matrix<T>(ctx.arena(), B_c, P) : DeviceMatrixView<T>{};
-      DeviceMatrixView<T> O1_im =
-          need_vjp ? make_device_arena_matrix<T>(ctx.arena(), B_c, P) : DeviceMatrixView<T>{};
-      DeviceMatrixView<T> O2_re =
-          need_vjp ? make_device_arena_matrix<T>(ctx.arena(), B_c, P) : DeviceMatrixView<T>{};
-      DeviceMatrixView<T> O2_im =
-          need_vjp ? make_device_arena_matrix<T>(ctx.arena(), B_c, P) : DeviceMatrixView<T>{};
+      DeviceMatrixView<T> O1_re = need_vjp ? make_device_arena_matrix<T>(ctx.arena(), B_c, P) : DeviceMatrixView<T>{};
+      DeviceMatrixView<T> O1_im = need_vjp ? make_device_arena_matrix<T>(ctx.arena(), B_c, P) : DeviceMatrixView<T>{};
+      DeviceMatrixView<T> O2_re = need_vjp ? make_device_arena_matrix<T>(ctx.arena(), B_c, P) : DeviceMatrixView<T>{};
+      DeviceMatrixView<T> O2_im = need_vjp ? make_device_arena_matrix<T>(ctx.arena(), B_c, P) : DeviceMatrixView<T>{};
 
       eval_branch_vjp_chunk(ctx, B_c, B, d_R_c, d_sp_c, p1, l1, need_vjp, O1_re, O1_im, kfac_stats);
       eval_branch_vjp_chunk(ctx, B_c, B, d_R_inv, d_sp_c, p2, l2, need_vjp, O2_re, O2_im, nullptr);
@@ -4988,34 +4921,30 @@ void GpuSpinorWavefunction<T>::eval_param_grad_complex_batch(
       double* w1_i = need_vjp ? ctx.arena().alloc<double>(B_c) : nullptr;
       double* w2_r = need_vjp ? ctx.arena().alloc<double>(B_c) : nullptr;
       double* w2_i = need_vjp ? ctx.arena().alloc<double>(B_c) : nullptr;
-      combine_parity_primal_fp64_kernel
-          <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_c, static_cast<double>(config().parity), p1, l1, p2, l2, ph_c, la_c, w1_r, w1_i,
-              w2_r, w2_i);
+      combine_parity_primal_fp64_kernel<<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
+          B_c, static_cast<double>(config().parity), p1, l1, p2, l2, ph_c, la_c, w1_r, w1_i, w2_r, w2_i);
       FERMINET_CUDA_LAUNCH_CHECK();
       if (need_vjp) {
-        combine_parity_O_chunk_kernel<T>
-            <<<static_cast<unsigned int>((B_c * P + 255) / 256), 256, 0, ctx.stream()>>>(
-                B_c, P, w1_r, w1_i, w2_r, w2_i, O1_re, O1_im, O2_re, O2_im, O_re_c, O_im_c);
+        combine_parity_O_chunk_kernel<T><<<static_cast<unsigned int>((B_c * P + 255) / 256), 256, 0, ctx.stream()>>>(
+            B_c, P, w1_r, w1_i, w2_r, w2_i, O1_re, O1_im, O2_re, O2_im, O_re_c, O_im_c);
         FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
 
     if (need_vjp) {
       if (!d_O_re_out.empty() && !d_O_re_out.is_contiguous()) {
-        FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
-            d_O_re_out.row_ptr(b0), d_O_re_out.ld() * sizeof(T), O_re_c.data(), P * sizeof(T),
-            P * sizeof(T), B_c, cudaMemcpyDeviceToDevice, ctx.stream()));
+        FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(d_O_re_out.row_ptr(b0), d_O_re_out.ld() * sizeof(T), O_re_c.data(),
+                                              P * sizeof(T), P * sizeof(T), B_c, cudaMemcpyDeviceToDevice,
+                                              ctx.stream()));
       }
       if (!d_O_im_out.empty() && !d_O_im_out.is_contiguous()) {
-        FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
-            d_O_im_out.row_ptr(b0), d_O_im_out.ld() * sizeof(T), O_im_c.data(), P * sizeof(T),
-            P * sizeof(T), B_c, cudaMemcpyDeviceToDevice, ctx.stream()));
+        FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(d_O_im_out.row_ptr(b0), d_O_im_out.ld() * sizeof(T), O_im_c.data(),
+                                              P * sizeof(T), P * sizeof(T), B_c, cudaMemcpyDeviceToDevice,
+                                              ctx.stream()));
       }
       if (d_grad_params_out != nullptr) {
-        accum_weighted_complex_grad_kernel<T>
-            <<<static_cast<unsigned int>((P + 255) / 256), 256, 0, ctx.stream()>>>(
-                O_re_c, O_im_c, d_wr_c, d_wi_c, d_grad_params_out);
+        accum_weighted_complex_grad_kernel<T><<<static_cast<unsigned int>((P + 255) / 256), 256, 0, ctx.stream()>>>(
+            O_re_c, O_im_c, d_wr_c, d_wi_c, d_grad_params_out);
         FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
@@ -5023,19 +4952,19 @@ void GpuSpinorWavefunction<T>::eval_param_grad_complex_batch(
 }
 
 template <typename T>
-double GpuSpinorWavefunction<T>::eval_ghf_orbitals_mse_grad_batch(
-    CudaContext& ctx,
-    std::size_t B,
-    const T* d_R_b_x_3ne,
-    const double* d_spins_f64,
-    const double* d_target_ghf_re_b_n_n,
-    const double* d_target_ghf_im_b_n_n,
-    T* d_grad_params_out) const {
+double GpuSpinorWavefunction<T>::eval_ghf_orbitals_mse_grad_batch(CudaContext& ctx,
+                                                                  std::size_t B,
+                                                                  const T* d_R_b_x_3ne,
+                                                                  const double* d_spins_f64,
+                                                                  const double* d_target_ghf_re_b_n_n,
+                                                                  const double* d_target_ghf_im_b_n_n,
+                                                                  T* d_grad_params_out) const {
   const std::size_t P = num_params();
   if (d_grad_params_out != nullptr && P > 0) {
     FERMINET_CUDA_CHECK(cudaMemsetAsync(d_grad_params_out, 0, P * sizeof(T), ctx.stream()));
   }
-  if (B == 0 || P == 0) return 0.0;
+  if (B == 0 || P == 0)
+    return 0.0;
 
   const std::size_t ne = system().num_electrons();
   const std::size_t na = system().num_atoms();
@@ -5053,15 +4982,12 @@ double GpuSpinorWavefunction<T>::eval_ghf_orbitals_mse_grad_batch(
   const T* params = d_params_.data();
   const auto& cfg = config();
   const bool pre_norm =
-      (cfg.norm_type != net::SpinorNormKind::kNone) &&
-      (cfg.norm_position == net::SpinorNormPosition::kPre);
+      (cfg.norm_type != net::SpinorNormKind::kNone) && (cfg.norm_position == net::SpinorNormPosition::kPre);
   const bool post_norm =
-      (cfg.norm_type != net::SpinorNormKind::kNone) &&
-      (cfg.norm_position == net::SpinorNormPosition::kPost);
+      (cfg.norm_type != net::SpinorNormKind::kNone) && (cfg.norm_position == net::SpinorNormPosition::kPost);
 
   const std::size_t max_o_chunk =
-      std::max<std::size_t>(1, (256ULL * 1024ULL * 1024ULL) /
-                                   std::max<std::size_t>(P * sizeof(T), 1));
+      std::max<std::size_t>(1, (256ULL * 1024ULL * 1024ULL) / std::max<std::size_t>(P * sizeof(T), 1));
   const std::size_t step_b = std::min(this->vjp_chunk_size_, max_o_chunk);
   const double inv_b_tot = 1.0 / static_cast<double>(B);
   double total_loss = 0.0;
@@ -5081,12 +5007,10 @@ double GpuSpinorWavefunction<T>::eval_ghf_orbitals_mse_grad_batch(
     const double* d_sp_eff = d_sp_c;
     if (G > 1) {
       T* d_Re = ctx.arena().alloc<T>(B_eff * 3 * ne);
-      double* d_se =
-          ref_wf_.eff_spin_in_backbone() ? ctx.arena().alloc<double>(B_eff * ne) : nullptr;
+      double* d_se = ref_wf_.eff_spin_in_backbone() ? ctx.arena().alloc<double>(B_eff * ne) : nullptr;
       expand_group_coords_and_metric_kernel<T, GroupElemDev>
           <<<static_cast<unsigned int>((B_eff * ne + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_c, G, ne, sc[0], sc[1], sc[2], d_group_elems_.data(), d_R_c, d_sp_c, nullptr,
-              d_Re, d_se, nullptr);
+              B_c, G, ne, sc[0], sc[1], sc[2], d_group_elems_.data(), d_R_c, d_sp_c, nullptr, d_Re, d_se, nullptr);
       FERMINET_CUDA_LAUNCH_CHECK();
       d_R_eff = d_Re;
       d_sp_eff = d_se;
@@ -5097,17 +5021,14 @@ double GpuSpinorWavefunction<T>::eval_ghf_orbitals_mse_grad_batch(
     T* d_r_ae = (na > 0) ? ctx.arena().alloc<T>(rows * na) : nullptr;
     T* d_ee = need_ee ? ctx.arena().alloc<T>(B_eff * ne * ne * 3) : nullptr;
     T* d_r_ee = need_ee ? ctx.arena().alloc<T>(B_eff * ne * ne) : nullptr;
-    detail::cuda_build_raw_coords_batch<T>(
-        ctx, B_eff, ne, na, d_R_eff, d_atoms_.data(), d_ae, d_r_ae, d_ee, d_r_ee);
+    detail::cuda_build_raw_coords_batch<T>(ctx, B_eff, ne, na, d_R_eff, d_atoms_.data(), d_ae, d_r_ae, d_ee, d_r_ee);
 
     double* d_r_exact = (na > 0) ? ctx.arena().alloc<double>(rows * na) : nullptr;
     double* d_cs_tot = use_thomson ? ctx.arena().alloc<double>(rows) : nullptr;
     double* d_cp_atoms = use_thomson ? ctx.arena().alloc<double>(rows * na) : nullptr;
     if (na > 0) {
-      prepare_thomson_primal_kernel<T>
-          <<<static_cast<unsigned int>((rows + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_eff, ne, na, use_thomson, d_thomson_atoms_.data(), d_r_ae, d_r_exact, d_cs_tot,
-              d_cp_atoms);
+      prepare_thomson_primal_kernel<T><<<static_cast<unsigned int>((rows + 255) / 256), 256, 0, ctx.stream()>>>(
+          B_eff, ne, na, use_thomson, d_thomson_atoms_.data(), d_r_ae, d_r_exact, d_cs_tot, d_cp_atoms);
       FERMINET_CUDA_LAUNCH_CHECK();
     }
 
@@ -5127,15 +5048,14 @@ double GpuSpinorWavefunction<T>::eval_ghf_orbitals_mse_grad_batch(
       const std::size_t d_attn = d_orb_in;
       const auto& emb = ref_wf_.embed_meta();
       T* d_ae_feat = (fp.d1_in > 0) ? ctx.arena().alloc<T>(rows * fp.d1_in) : nullptr;
-      detail::cuda_eval_input_features_primal_batch<T>(
-          ctx, B_eff, fp, d_ae, d_r_ae, nullptr, nullptr, d_ae_feat, nullptr);
+      detail::cuda_eval_input_features_primal_batch<T>(ctx, B_eff, fp, d_ae, d_r_ae, nullptr, nullptr, d_ae_feat,
+                                                       nullptr);
       T* d_feat_ptr = d_ae_feat;
       if (ref_wf_.eff_spin_in_backbone()) {
         d_feat_ptr = ctx.arena().alloc<T>(rows * emb.in_dim);
         append_per_walker_spins_1e_primal_kernel<T>
             <<<static_cast<unsigned int>((rows * emb.in_dim + 255) / 256), 256, 0, ctx.stream()>>>(
-                B_eff, ne, static_cast<std::size_t>(fp.d1_in), true, d_ae_feat, d_sp_eff,
-                d_feat_ptr);
+                B_eff, ne, static_cast<std::size_t>(fp.d1_in), true, d_ae_feat, d_sp_eff, d_feat_ptr);
         FERMINET_CUDA_LAUNCH_CHECK();
       }
       pf_feat = DeviceMatrixView<T>(d_feat_ptr, rows, emb.in_dim);
@@ -5146,8 +5066,8 @@ double GpuSpinorWavefunction<T>::eval_ghf_orbitals_mse_grad_batch(
               src, params + nm.off_scale, params + nm.off_offset, dst, rows, d_attn);
           FERMINET_CUDA_LAUNCH_CHECK();
         } else {
-          rmsnorm_primal_sp_warp_kernel<T><<<norm_blk, 128, 0, ctx.stream()>>>(
-              src, params + nm.off_scale, dst, rows, d_attn);
+          rmsnorm_primal_sp_warp_kernel<T>
+              <<<norm_blk, 128, 0, ctx.stream()>>>(src, params + nm.off_scale, dst, rows, d_attn);
           FERMINET_CUDA_LAUNCH_CHECK();
         }
       };
@@ -5159,21 +5079,22 @@ double GpuSpinorWavefunction<T>::eval_ghf_orbitals_mse_grad_batch(
         PfCache& bc = pf_caches[l];
         bc.x_before_attn = x;
         bc.attn_in = pre_norm ? make_device_arena_matrix<T>(ctx.arena(), rows, d_attn) : x;
-        if (pre_norm) run_norm(x.data(), bc.attn_in.data(), ref_wf_.norm_metas()[l].first);
+        if (pre_norm)
+          run_norm(x.data(), bc.attn_in.data(), ref_wf_.norm_metas()[l].first);
 
         DeviceMatrixView<T> attn_out = make_device_arena_matrix<T>(ctx.arena(), rows, d_attn);
-        eval_self_attn_primal_sp<T>(
-            ctx, B_eff, ne, cfg.num_heads, cfg.heads_dim, bc.attn_in, ref_wf_.attn_metas()[l],
-            params, attn_out);
+        eval_self_attn_primal_sp<T>(ctx, B_eff, ne, cfg.num_heads, cfg.heads_dim, bc.attn_in, ref_wf_.attn_metas()[l],
+                                    params, attn_out);
         bc.post_attn_res = make_device_arena_matrix<T>(ctx.arena(), rows, d_attn);
-        add_vec_sp_kernel<T>
-            <<<static_cast<unsigned int>((rows * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
-                x.data(), attn_out.data(), bc.post_attn_res.data(), rows * d_attn);
+        add_vec_sp_kernel<T><<<static_cast<unsigned int>((rows * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
+            x.data(), attn_out.data(), bc.post_attn_res.data(), rows * d_attn);
         FERMINET_CUDA_LAUNCH_CHECK();
         bc.x_before_mlp = post_norm ? make_device_arena_matrix<T>(ctx.arena(), rows, d_attn) : bc.post_attn_res;
-        if (post_norm) run_norm(bc.post_attn_res.data(), bc.x_before_mlp.data(), ref_wf_.norm_metas()[l].first);
+        if (post_norm)
+          run_norm(bc.post_attn_res.data(), bc.x_before_mlp.data(), ref_wf_.norm_metas()[l].first);
         bc.mlp_in = pre_norm ? make_device_arena_matrix<T>(ctx.arena(), rows, d_attn) : bc.x_before_mlp;
-        if (pre_norm) run_norm(bc.x_before_mlp.data(), bc.mlp_in.data(), ref_wf_.norm_metas()[l].second);
+        if (pre_norm)
+          run_norm(bc.x_before_mlp.data(), bc.mlp_in.data(), ref_wf_.norm_metas()[l].second);
 
         const auto& mlp = ref_wf_.mlp_metas()[l];
         bc.mlp_outs.resize(mlp.size());
@@ -5181,22 +5102,21 @@ double GpuSpinorWavefunction<T>::eval_ghf_orbitals_mse_grad_batch(
         for (std::size_t p = 0; p < mlp.size(); ++p) {
           const auto& mm = mlp[p];
           bc.mlp_outs[p] = make_device_arena_matrix<T>(ctx.arena(), rows, mm.out_dim);
-          blas::gemm<T>(
-              ctx, z, ConstDeviceMatrixView<T>(params + mm.off_w, mm.in_dim, mm.out_dim), bc.mlp_outs[p]);
+          blas::gemm<T>(ctx, z, ConstDeviceMatrixView<T>(params + mm.off_w, mm.in_dim, mm.out_dim), bc.mlp_outs[p]);
           add_bias_or_tanh_sp_kernel<T>
               <<<static_cast<unsigned int>((rows * mm.out_dim + 255) / 256), 256, 0, ctx.stream()>>>(
-                  bc.mlp_outs[p].data(), params + mm.off_b,
-                  cfg.mlp_linear_out && (p + 1 == mlp.size()), bc.mlp_outs[p].data(), rows, mm.out_dim);
+                  bc.mlp_outs[p].data(), params + mm.off_b, cfg.mlp_linear_out && (p + 1 == mlp.size()),
+                  bc.mlp_outs[p].data(), rows, mm.out_dim);
           FERMINET_CUDA_LAUNCH_CHECK();
           z = bc.mlp_outs[p];
         }
         bc.post_mlp_res = make_device_arena_matrix<T>(ctx.arena(), rows, d_attn);
-        add_vec_sp_kernel<T>
-            <<<static_cast<unsigned int>((rows * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
-                bc.x_before_mlp.data(), z.data(), bc.post_mlp_res.data(), rows * d_attn);
+        add_vec_sp_kernel<T><<<static_cast<unsigned int>((rows * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
+            bc.x_before_mlp.data(), z.data(), bc.post_mlp_res.data(), rows * d_attn);
         FERMINET_CUDA_LAUNCH_CHECK();
         x = post_norm ? make_device_arena_matrix<T>(ctx.arena(), rows, d_attn) : bc.post_mlp_res;
-        if (post_norm) run_norm(bc.post_mlp_res.data(), x.data(), ref_wf_.norm_metas()[l].second);
+        if (post_norm)
+          run_norm(bc.post_mlp_res.data(), x.data(), ref_wf_.norm_metas()[l].second);
       }
       pf_pre_final = x;
       if (cfg.norm_type != net::SpinorNormKind::kNone && cfg.final_norm) {
@@ -5208,22 +5128,20 @@ double GpuSpinorWavefunction<T>::eval_ghf_orbitals_mse_grad_batch(
     } else {
       T* d_ae_feat = (fp.d1_in > 0) ? ctx.arena().alloc<T>(rows * fp.d1_in) : nullptr;
       T* d_ee_feat = ctx.arena().alloc<T>(B_eff * ne * ne * fp.d2_in);
-      detail::cuda_eval_input_features_primal_batch<T>(
-          ctx, B_eff, fp, d_ae, d_r_ae, d_ee, d_r_ee, d_ae_feat, d_ee_feat);
+      detail::cuda_eval_input_features_primal_batch<T>(ctx, B_eff, fp, d_ae, d_r_ae, d_ee, d_r_ee, d_ae_feat,
+                                                       d_ee_feat);
       const std::size_t d1_0 = static_cast<std::size_t>(fp.d1_in) + 1;
       const std::size_t d2_0 = static_cast<std::size_t>(fp.d2_in) + 1;
       T* d_h1 = ctx.arena().alloc<T>(rows * d1_0);
       T* d_h2 = ctx.arena().alloc<T>(B_eff * ne * ne * d2_0);
       append_per_walker_spins_1e_primal_kernel<T>
           <<<static_cast<unsigned int>((rows * d1_0 + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_eff, ne, static_cast<std::size_t>(fp.d1_in), ref_wf_.eff_spin_in_backbone(),
-              d_ae_feat, d_sp_eff, d_h1);
+              B_eff, ne, static_cast<std::size_t>(fp.d1_in), ref_wf_.eff_spin_in_backbone(), d_ae_feat, d_sp_eff, d_h1);
       FERMINET_CUDA_LAUNCH_CHECK();
       append_per_walker_spins_2e_primal_kernel<T>
           <<<static_cast<unsigned int>((B_eff * ne * ne * d2_0 + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_eff, ne, static_cast<std::size_t>(fp.d2_in), ref_wf_.eff_spin_in_backbone(),
-              d_ee_feat, d_sp_eff, d_h2);
-FERMINET_CUDA_LAUNCH_CHECK();
+              B_eff, ne, static_cast<std::size_t>(fp.d2_in), ref_wf_.eff_spin_in_backbone(), d_ee_feat, d_sp_eff, d_h2);
+      FERMINET_CUDA_LAUNCH_CHECK();
       const auto& fms = ref_wf_.fermi_metas();
       fm_caches.resize(fms.size());
       for (std::size_t l = 0; l < fms.size(); ++l) {
@@ -5234,19 +5152,15 @@ FERMINET_CUDA_LAUNCH_CHECK();
         fc.sym_in = ctx.arena().alloc<T>(rows * fm.d1_sym_in);
         build_spinor_sym_primal_kernel<T>
             <<<static_cast<unsigned int>((rows * fm.d1_sym_in + 255) / 256), 256, 0, ctx.stream()>>>(
-                B_eff, ne, fm.d1_in, fm.d2_in, ref_wf_.eff_spin_in_backbone(), d_h1, d_h2, d_sp_eff,
-                fc.sym_in);
+                B_eff, ne, fm.d1_in, fm.d2_in, ref_wf_.eff_spin_in_backbone(), d_h1, d_h2, d_sp_eff, fc.sym_in);
         FERMINET_CUDA_LAUNCH_CHECK();
         fc.h1_tanh = ctx.arena().alloc<T>(rows * fm.d1_out);
-        T* d_h1_nxt =
-            (l + 1 == fms.size()) ? h_to_orb.data() : ctx.arena().alloc<T>(rows * fm.d1_out);
+        T* d_h1_nxt = (l + 1 == fms.size()) ? h_to_orb.data() : ctx.arena().alloc<T>(rows * fm.d1_out);
         blas::gemm<T>(ctx, ConstDeviceMatrixView<T>(fc.sym_in, rows, fm.d1_sym_in),
                       ConstDeviceMatrixView<T>(params + fm.single.off_w, fm.d1_sym_in, fm.d1_out),
                       DeviceMatrixView<T>(fc.h1_tanh, rows, fm.d1_out));
-        tanh_bias_res_sp_kernel<T>
-            <<<static_cast<unsigned int>((rows * fm.d1_out + 255) / 256), 256, 0, ctx.stream()>>>(
-                fc.h1_tanh, params + fm.single.off_b, d_h1, fm.d1_in == fm.d1_out, fc.h1_tanh,
-                d_h1_nxt, rows, fm.d1_out);
+        tanh_bias_res_sp_kernel<T><<<static_cast<unsigned int>((rows * fm.d1_out + 255) / 256), 256, 0, ctx.stream()>>>(
+            fc.h1_tanh, params + fm.single.off_b, d_h1, fm.d1_in == fm.d1_out, fc.h1_tanh, d_h1_nxt, rows, fm.d1_out);
         FERMINET_CUDA_LAUNCH_CHECK();
         d_h1 = d_h1_nxt;
         if (fm.has_double) {
@@ -5257,8 +5171,8 @@ FERMINET_CUDA_LAUNCH_CHECK();
                         DeviceMatrixView<T>(fc.h2_tanh, B_eff * ne * ne, fm.d2_out));
           tanh_bias_res_sp_kernel<T>
               <<<static_cast<unsigned int>((B_eff * ne * ne * fm.d2_out + 255) / 256), 256, 0, ctx.stream()>>>(
-                  fc.h2_tanh, params + fm.doubles.off_b, d_h2, fm.d2_in == fm.d2_out, fc.h2_tanh,
-                  d_h2_nxt, B_eff * ne * ne, fm.d2_out);
+                  fc.h2_tanh, params + fm.doubles.off_b, d_h2, fm.d2_in == fm.d2_out, fc.h2_tanh, d_h2_nxt,
+                  B_eff * ne * ne, fm.d2_out);
           FERMINET_CUDA_LAUNCH_CHECK();
           d_h2 = d_h2_nxt;
         }
@@ -5267,8 +5181,7 @@ FERMINET_CUDA_LAUNCH_CHECK();
 
     const auto& om = ref_wf_.orbital_meta();
     DeviceMatrixView<T> raw_orb = make_device_arena_matrix<T>(ctx.arena(), rows, 2 * n_orb);
-    blas::gemm<T>(
-        ctx, h_to_orb, ConstDeviceMatrixView<T>(params + om.off_w, d_orb_in, 2 * n_orb), raw_orb);
+    blas::gemm<T>(ctx, h_to_orb, ConstDeviceMatrixView<T>(params + om.off_w, d_orb_in, 2 * n_orb), raw_orb);
     if (om.has_bias) {
       add_bias_or_tanh_sp_kernel<T>
           <<<static_cast<unsigned int>((rows * 2 * n_orb + 255) / 256), 256, 0, ctx.stream()>>>(
@@ -5281,9 +5194,8 @@ FERMINET_CUDA_LAUNCH_CHECK();
     double* d_comp_eff = ctx.arena().alloc<double>(B_eff * 4 * kb_plane);
     assemble_spinor_channels_primal_kernel<T>
         <<<static_cast<unsigned int>((rows * M_det + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_eff, ne, na, so_atoms, Kb, n_orb, norm_env, ref_wf_.env_meta().off_pi,
-            ref_wf_.env_meta().off_sigma, params, raw_orb.data(), d_ae, d_r_ae, d_r_exact,
-            d_cs_tot, d_cp_atoms, d_comp_eff);
+            B_eff, ne, na, so_atoms, Kb, n_orb, norm_env, ref_wf_.env_meta().off_pi, ref_wf_.env_meta().off_sigma,
+            params, raw_orb.data(), d_ae, d_r_ae, d_r_exact, d_cs_tot, d_cp_atoms, d_comp_eff);
     FERMINET_CUDA_LAUNCH_CHECK();
 
     double* d_comp = d_comp_eff;
@@ -5302,40 +5214,39 @@ FERMINET_CUDA_LAUNCH_CHECK();
 
     double* d_loss_b = ctx.arena().alloc<double>(B_c);
     double* d_dj_sc = (d_grad_params_out != nullptr) ? ctx.arena().alloc<double>(B_c) : nullptr;
-    double* d_cot_comp =
-        (d_grad_params_out != nullptr) ? ctx.arena().alloc<double>(B_c * 4 * keff_plane) : nullptr;
+    double* d_cot_comp = (d_grad_params_out != nullptr) ? ctx.arena().alloc<double>(B_c * 4 * keff_plane) : nullptr;
 
-    build_ghf_mse_cot_fp64_kernel
-        <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_c, Keff, ne, is_continuous_spin(), has_jas, inv_b_tot, d_comp, d_sp_c, d_jv,
-            d_target_ghf_re_b_n_n + b0 * ne * ne, d_target_ghf_im_b_n_n + b0 * ne * ne, d_loss_b,
-            d_dj_sc, d_cot_comp);
+    build_ghf_mse_cot_fp64_kernel<<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
+        B_c, Keff, ne, is_continuous_spin(), has_jas, inv_b_tot, d_comp, d_sp_c, d_jv,
+        d_target_ghf_re_b_n_n + b0 * ne * ne, d_target_ghf_im_b_n_n + b0 * ne * ne, d_loss_b, d_dj_sc, d_cot_comp);
     FERMINET_CUDA_LAUNCH_CHECK();
 
     std::vector<double> h_loss(B_c);
-    FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_loss.data(), d_loss_b, B_c * sizeof(double),
-                                        cudaMemcpyDeviceToHost, ctx.stream()));
+    FERMINET_CUDA_CHECK(
+        cudaMemcpyAsync(h_loss.data(), d_loss_b, B_c * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
     ctx.synchronize();
-    for (double lv : h_loss) total_loss += lv;
+    for (double lv : h_loss)
+      total_loss += lv;
 
-    if (d_grad_params_out == nullptr) continue;
+    if (d_grad_params_out == nullptr)
+      continue;
 
     DeviceMatrixView<T> O_mse = make_device_arena_matrix<T>(ctx.arena(), B_c, P);
     FERMINET_CUDA_CHECK(cudaMemsetAsync(O_mse.data(), 0, B_c * P * sizeof(T), ctx.stream()));
 
     int jas_kind = 0;
-    if (jm.kind == net::JastrowKind::kSimpleEE) jas_kind = 1;
-    else if (jm.kind == net::JastrowKind::kSpatialEE) jas_kind = 2;
+    if (jm.kind == net::JastrowKind::kSimpleEE)
+      jas_kind = 1;
+    else if (jm.kind == net::JastrowKind::kSpatialEE)
+      jas_kind = 2;
     if (has_jas) {
-      spinor_jastrow_unit_vjp_kernel<T>
-          <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_c, ne, jas_kind, jm.spatial_cusp, jm.off_ee_anti, jm.off_ee_par, jm.off_ee_iso,
-              params, d_R_c, d_sp_c, O_mse);
+      spinor_jastrow_unit_vjp_kernel<T><<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
+          B_c, ne, jas_kind, jm.spatial_cusp, jm.off_ee_anti, jm.off_ee_par, jm.off_ee_iso, params, d_R_c, d_sp_c,
+          O_mse);
       FERMINET_CUDA_LAUNCH_CHECK();
-      scale_jastrow_col_in_O_kernel<T>
-          <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_c, jas_kind, jm.off_ee_anti, jm.off_ee_par, jm.off_ee_iso, d_dj_sc, O_mse);
-FERMINET_CUDA_LAUNCH_CHECK();
+      scale_jastrow_col_in_O_kernel<T><<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
+          B_c, jas_kind, jm.off_ee_anti, jm.off_ee_par, jm.off_ee_iso, d_dj_sc, O_mse);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
 
     const double* d_cot_eff = d_cot_comp;
@@ -5352,30 +5263,27 @@ FERMINET_CUDA_LAUNCH_CHECK();
     double* d_denv = (na > 0) ? ctx.arena().alloc<double>(rows * n_orb) : nullptr;
     unpack_cot_to_raw_and_denv_kernel<T>
         <<<static_cast<unsigned int>((rows * M_det + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_eff, ne, na, so_atoms, Kb, n_orb, norm_env, ref_wf_.env_meta().off_pi,
-            ref_wf_.env_meta().off_sigma, params, raw_orb.data(), d_ae, d_r_ae, d_r_exact,
-            d_cs_tot, d_cp_atoms, d_cot_eff, draw_orb.data(), d_denv);
+            B_eff, ne, na, so_atoms, Kb, n_orb, norm_env, ref_wf_.env_meta().off_pi, ref_wf_.env_meta().off_sigma,
+            params, raw_orb.data(), d_ae, d_r_ae, d_r_exact, d_cs_tot, d_cp_atoms, d_cot_eff, draw_orb.data(), d_denv);
     FERMINET_CUDA_LAUNCH_CHECK();
 
     if (na > 0) {
       reduce_env_vjp_per_walker_kernel<T>
           <<<static_cast<unsigned int>((B_c * na * n_orb + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_c, G_ne, na, n_orb, norm_env, ref_wf_.env_meta().off_pi,
-              ref_wf_.env_meta().off_sigma, params, d_r_ae, d_denv, O_mse);
+              B_c, G_ne, na, n_orb, norm_env, ref_wf_.env_meta().off_pi, ref_wf_.env_meta().off_sigma, params, d_r_ae,
+              d_denv, O_mse);
       FERMINET_CUDA_LAUNCH_CHECK();
     }
 
     DeviceMatrixView<T> dh_orb = make_device_arena_matrix<T>(ctx.arena(), rows, d_orb_in);
     ConstDeviceMatrixView<T> W_orb(params + om.off_w, d_orb_in, 2 * n_orb);
-    detail::linear_vjp_chunked<T>(
-        ctx, B_c, B, G_ne, h_to_orb, W_orb, draw_orb, dh_orb, DeviceMatrixView<T>{}, nullptr,
-        false, false, nullptr, om.blk_idx, om.has_bias, O_mse, om.off_w, om.off_b);
+    detail::linear_vjp_chunked<T>(ctx, B_c, B, G_ne, h_to_orb, W_orb, draw_orb, dh_orb, DeviceMatrixView<T>{}, nullptr,
+                                  false, false, nullptr, om.blk_idx, om.has_bias, O_mse, om.off_w, om.off_b);
 
     if (ref_wf_.is_psiformer()) {
       const std::size_t d_attn = d_orb_in;
       DeviceMatrixView<T> dx = dh_orb;
-      auto bwd_norm = [&](const net::SpinorWavefunction::NormMeta& nm,
-                          ConstDeviceMatrixView<T> ln_in,
+      auto bwd_norm = [&](const net::SpinorWavefunction::NormMeta& nm, ConstDeviceMatrixView<T> ln_in,
                           DeviceMatrixView<T>& dy_io) {
         T* dy_xh = ctx.arena().alloc<T>(rows * d_attn);
         DeviceMatrixView<T> din = make_device_arena_matrix<T>(ctx.arena(), rows, d_attn);
@@ -5390,8 +5298,7 @@ FERMINET_CUDA_LAUNCH_CHECK();
         }
         reduce_norm_params_per_walker_sp_kernel<T>
             <<<static_cast<unsigned int>((B_c * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
-                B_c, G_ne, d_attn, nm.has_offset, nm.off_offset, nm.off_scale, dy_io.data(), dy_xh,
-                O_mse);
+                B_c, G_ne, d_attn, nm.has_offset, nm.off_offset, nm.off_scale, dy_io.data(), dy_xh, O_mse);
         FERMINET_CUDA_LAUNCH_CHECK();
         dy_io = din;
       };
@@ -5402,7 +5309,8 @@ FERMINET_CUDA_LAUNCH_CHECK();
       for (std::size_t ll = cfg.num_layers; ll > 0; --ll) {
         const std::size_t l = ll - 1;
         const PfCache& bc = pf_caches[l];
-        if (post_norm) bwd_norm(ref_wf_.norm_metas()[l].second, bc.post_mlp_res, dx);
+        if (post_norm)
+          bwd_norm(ref_wf_.norm_metas()[l].second, bc.post_mlp_res, dx);
 
         DeviceMatrixView<T> dx_skip = make_device_arena_matrix<T>(ctx.arena(), rows, d_attn);
         FERMINET_CUDA_CHECK(cudaMemcpyAsync(dx_skip.data(), dx.data(), rows * d_attn * sizeof(T),
@@ -5417,51 +5325,46 @@ FERMINET_CUDA_LAUNCH_CHECK();
           ConstDeviceMatrixView<T> z_out = bc.mlp_outs[p];
           DeviceMatrixView<T> dpre = make_device_arena_matrix<T>(ctx.arena(), rows, mm.out_dim);
           if (omit_tanh) {
-            FERMINET_CUDA_CHECK(cudaMemcpyAsync(dpre.data(), dz.data(),
-                                                rows * mm.out_dim * sizeof(T),
+            FERMINET_CUDA_CHECK(cudaMemcpyAsync(dpre.data(), dz.data(), rows * mm.out_dim * sizeof(T),
                                                 cudaMemcpyDeviceToDevice, ctx.stream()));
           } else {
-            cuda_tanh_vjp_from_output<T>(
-                ctx, z_out.data(), dz.data(), dpre.data(), rows * mm.out_dim, false);
+            cuda_tanh_vjp_from_output<T>(ctx, z_out.data(), dz.data(), dpre.data(), rows * mm.out_dim, false);
           }
           DeviceMatrixView<T> dz_prev = make_device_arena_matrix<T>(ctx.arena(), rows, mm.in_dim);
-          detail::linear_vjp_chunked<T>(
-              ctx, B_c, B, G_ne, z_in, ConstDeviceMatrixView<T>(params + mm.off_w, mm.in_dim, mm.out_dim),
-              dpre, dz_prev, DeviceMatrixView<T>{}, nullptr, false, false, nullptr, mm.blk_idx,
-              true, O_mse, mm.off_w, mm.off_b);
+          detail::linear_vjp_chunked<T>(ctx, B_c, B, G_ne, z_in,
+                                        ConstDeviceMatrixView<T>(params + mm.off_w, mm.in_dim, mm.out_dim), dpre,
+                                        dz_prev, DeviceMatrixView<T>{}, nullptr, false, false, nullptr, mm.blk_idx,
+                                        true, O_mse, mm.off_w, mm.off_b);
           dz = dz_prev;
         }
-        if (pre_norm) bwd_norm(ref_wf_.norm_metas()[l].second, bc.x_before_mlp, dz);
-        add_vec_sp_kernel<T>
-            <<<static_cast<unsigned int>((rows * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
-                dx_skip.data(), dz.data(), dx_skip.data(), rows * d_attn);
+        if (pre_norm)
+          bwd_norm(ref_wf_.norm_metas()[l].second, bc.x_before_mlp, dz);
+        add_vec_sp_kernel<T><<<static_cast<unsigned int>((rows * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
+            dx_skip.data(), dz.data(), dx_skip.data(), rows * d_attn);
         FERMINET_CUDA_LAUNCH_CHECK();
         dx = dx_skip;
-        if (post_norm) bwd_norm(ref_wf_.norm_metas()[l].first, bc.post_attn_res, dx);
+        if (post_norm)
+          bwd_norm(ref_wf_.norm_metas()[l].first, bc.post_attn_res, dx);
 
         DeviceMatrixView<T> dx_attn_skip = make_device_arena_matrix<T>(ctx.arena(), rows, d_attn);
-        FERMINET_CUDA_CHECK(cudaMemcpyAsync(dx_attn_skip.data(), dx.data(),
-                                            rows * d_attn * sizeof(T), cudaMemcpyDeviceToDevice,
-                                            ctx.stream()));
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(dx_attn_skip.data(), dx.data(), rows * d_attn * sizeof(T),
+                                            cudaMemcpyDeviceToDevice, ctx.stream()));
         DeviceMatrixView<T> dattn_in = make_device_arena_matrix<T>(ctx.arena(), rows, d_attn);
-        FERMINET_CUDA_CHECK(
-            cudaMemsetAsync(dattn_in.data(), 0, rows * d_attn * sizeof(T), ctx.stream()));
-        eval_self_attn_vjp_sp<T>(
-            ctx, B_c, B, G, ne, cfg.num_heads, cfg.heads_dim, bc.attn_in, ref_wf_.attn_metas()[l],
-            params, dx, dattn_in, O_mse, nullptr, false);
-        if (pre_norm) bwd_norm(ref_wf_.norm_metas()[l].first, bc.x_before_attn, dattn_in);
-        add_vec_sp_kernel<T>
-            <<<static_cast<unsigned int>((rows * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
-                dx_attn_skip.data(), dattn_in.data(), dx_attn_skip.data(), rows * d_attn);
+        FERMINET_CUDA_CHECK(cudaMemsetAsync(dattn_in.data(), 0, rows * d_attn * sizeof(T), ctx.stream()));
+        eval_self_attn_vjp_sp<T>(ctx, B_c, B, G, ne, cfg.num_heads, cfg.heads_dim, bc.attn_in, ref_wf_.attn_metas()[l],
+                                 params, dx, dattn_in, O_mse, nullptr, false);
+        if (pre_norm)
+          bwd_norm(ref_wf_.norm_metas()[l].first, bc.x_before_attn, dattn_in);
+        add_vec_sp_kernel<T><<<static_cast<unsigned int>((rows * d_attn + 255) / 256), 256, 0, ctx.stream()>>>(
+            dx_attn_skip.data(), dattn_in.data(), dx_attn_skip.data(), rows * d_attn);
         FERMINET_CUDA_LAUNCH_CHECK();
         dx = dx_attn_skip;
       }
       const auto& emb = ref_wf_.embed_meta();
-      detail::linear_vjp_chunked<T>(
-          ctx, B_c, B, G_ne, pf_feat,
-          ConstDeviceMatrixView<T>(params + emb.off_w, emb.in_dim, d_attn), dx,
-          DeviceMatrixView<T>{}, DeviceMatrixView<T>{}, nullptr, false, false, nullptr,
-          emb.blk_idx, false, O_mse, emb.off_w, 0);
+      detail::linear_vjp_chunked<T>(ctx, B_c, B, G_ne, pf_feat,
+                                    ConstDeviceMatrixView<T>(params + emb.off_w, emb.in_dim, d_attn), dx,
+                                    DeviceMatrixView<T>{}, DeviceMatrixView<T>{}, nullptr, false, false, nullptr,
+                                    emb.blk_idx, false, O_mse, emb.off_w, 0);
     } else {
       T* dh1 = dh_orb.data();
       T* dh2 = nullptr;
@@ -5472,28 +5375,24 @@ FERMINET_CUDA_LAUNCH_CHECK();
         const FmCache& fc = fm_caches[l];
         const double res1 = (fm.d1_in == fm.d1_out) ? kInvSqrt2 : 1.0;
         DeviceMatrixView<T> dpre1 = make_device_arena_matrix<T>(ctx.arena(), rows, fm.d1_out);
-        tanh_res_vjp_sp_kernel<T>
-            <<<static_cast<unsigned int>((rows * fm.d1_out + 255) / 256), 256, 0, ctx.stream()>>>(
-                fc.h1_tanh, dh1, res1, dpre1.data(), rows * fm.d1_out);
+        tanh_res_vjp_sp_kernel<T><<<static_cast<unsigned int>((rows * fm.d1_out + 255) / 256), 256, 0, ctx.stream()>>>(
+            fc.h1_tanh, dh1, res1, dpre1.data(), rows * fm.d1_out);
         FERMINET_CUDA_LAUNCH_CHECK();
         DeviceMatrixView<T> dsym = make_device_arena_matrix<T>(ctx.arena(), rows, fm.d1_sym_in);
-        detail::linear_vjp_chunked<T>(
-            ctx, B_c, B, G_ne, ConstDeviceMatrixView<T>(fc.sym_in, rows, fm.d1_sym_in),
-            ConstDeviceMatrixView<T>(params + fm.single.off_w, fm.d1_sym_in, fm.d1_out), dpre1,
-            dsym, DeviceMatrixView<T>{}, nullptr, false, false, nullptr, fm.single.blk_idx, true,
-            O_mse, fm.single.off_w, fm.single.off_b);
+        detail::linear_vjp_chunked<T>(ctx, B_c, B, G_ne, ConstDeviceMatrixView<T>(fc.sym_in, rows, fm.d1_sym_in),
+                                      ConstDeviceMatrixView<T>(params + fm.single.off_w, fm.d1_sym_in, fm.d1_out),
+                                      dpre1, dsym, DeviceMatrixView<T>{}, nullptr, false, false, nullptr,
+                                      fm.single.blk_idx, true, O_mse, fm.single.off_w, fm.single.off_b);
         T* dh1_prev = ctx.arena().alloc<T>(rows * fm.d1_in);
         T* dh2_prev = ctx.arena().alloc<T>(B_eff * ne * ne * fm.d2_in);
-        spinor_sym_vjp_h1_kernel<T>
-            <<<static_cast<unsigned int>((rows * fm.d1_in + 255) / 256), 256, 0, ctx.stream()>>>(
-                B_eff, ne, fm.d1_in, fm.d2_in, ref_wf_.eff_spin_in_backbone(), dsym.data(),
-                d_sp_eff, dh1, fm.d1_in == fm.d1_out, dh1_prev);
+        spinor_sym_vjp_h1_kernel<T><<<static_cast<unsigned int>((rows * fm.d1_in + 255) / 256), 256, 0, ctx.stream()>>>(
+            B_eff, ne, fm.d1_in, fm.d2_in, ref_wf_.eff_spin_in_backbone(), dsym.data(), d_sp_eff, dh1,
+            fm.d1_in == fm.d1_out, dh1_prev);
         FERMINET_CUDA_LAUNCH_CHECK();
         spinor_sym_vjp_h2_kernel<T>
             <<<static_cast<unsigned int>((B_eff * ne * ne * fm.d2_in + 255) / 256), 256, 0, ctx.stream()>>>(
-                B_eff, ne, fm.d1_in, fm.d2_in, ref_wf_.eff_spin_in_backbone(), dsym.data(),
-                d_sp_eff, dh2_prev);
-FERMINET_CUDA_LAUNCH_CHECK();
+                B_eff, ne, fm.d1_in, fm.d2_in, ref_wf_.eff_spin_in_backbone(), dsym.data(), d_sp_eff, dh2_prev);
+        FERMINET_CUDA_LAUNCH_CHECK();
         if (fm.has_double) {
           const double res2 = (fm.d2_in == fm.d2_out) ? kInvSqrt2 : 1.0;
           const std::size_t rows2 = B_eff * ne * ne;
@@ -5502,16 +5401,14 @@ FERMINET_CUDA_LAUNCH_CHECK();
               <<<static_cast<unsigned int>((rows2 * fm.d2_out + 255) / 256), 256, 0, ctx.stream()>>>(
                   fc.h2_tanh, dh2, res2, dpre2.data(), rows2 * fm.d2_out);
           FERMINET_CUDA_LAUNCH_CHECK();
-          detail::linear_vjp_chunked<T>(
-              ctx, B_c, B, G_npairs, ConstDeviceMatrixView<T>(fc.h2_in, rows2, fm.d2_in),
-              ConstDeviceMatrixView<T>(params + fm.doubles.off_w, fm.d2_in, fm.d2_out), dpre2,
-              DeviceMatrixView<T>(dh2_prev, rows2, fm.d2_in), DeviceMatrixView<T>{}, nullptr,
-              false, true, nullptr, fm.doubles.blk_idx, true, O_mse, fm.doubles.off_w,
-              fm.doubles.off_b);
+          detail::linear_vjp_chunked<T>(ctx, B_c, B, G_npairs, ConstDeviceMatrixView<T>(fc.h2_in, rows2, fm.d2_in),
+                                        ConstDeviceMatrixView<T>(params + fm.doubles.off_w, fm.d2_in, fm.d2_out), dpre2,
+                                        DeviceMatrixView<T>(dh2_prev, rows2, fm.d2_in), DeviceMatrixView<T>{}, nullptr,
+                                        false, true, nullptr, fm.doubles.blk_idx, true, O_mse, fm.doubles.off_w,
+                                        fm.doubles.off_b);
           if (fm.d2_in == fm.d2_out) {
-            axpy_vec_sp_kernel<T>
-                <<<static_cast<unsigned int>((rows2 * fm.d2_in + 255) / 256), 256, 0, ctx.stream()>>>(
-                    kInvSqrt2, dh2, dh2_prev, rows2 * fm.d2_in);
+            axpy_vec_sp_kernel<T><<<static_cast<unsigned int>((rows2 * fm.d2_in + 255) / 256), 256, 0, ctx.stream()>>>(
+                kInvSqrt2, dh2, dh2_prev, rows2 * fm.d2_in);
             FERMINET_CUDA_LAUNCH_CHECK();
           }
         }
@@ -5520,9 +5417,8 @@ FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
 
-    accum_weighted_complex_grad_kernel<T>
-        <<<static_cast<unsigned int>((P + 255) / 256), 256, 0, ctx.stream()>>>(
-            O_mse, DeviceMatrixView<T>{}, nullptr, nullptr, d_grad_params_out);
+    accum_weighted_complex_grad_kernel<T><<<static_cast<unsigned int>((P + 255) / 256), 256, 0, ctx.stream()>>>(
+        O_mse, DeviceMatrixView<T>{}, nullptr, nullptr, d_grad_params_out);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 
@@ -5539,7 +5435,8 @@ void GpuSpinorWavefunction<T>::eval_log_psi_batch(CudaContext& ctx,
                                                   const T* d_R,
                                                   T* d_sign,
                                                   T* d_log_abs) const {
-  if (B == 0) return;
+  if (B == 0)
+    return;
   ensure_default_spins(ctx, B);
   if constexpr (std::is_same_v<T, double>) {
     eval_log_psi_with_spins_fp64_batch(ctx, B, d_R, d_spins_.data(), d_sign, d_log_abs);
@@ -5569,20 +5466,21 @@ void GpuSpinorWavefunction<T>::eval_jet_batch(CudaContext& ctx,
                                               T* d_grad_r,
                                               T* d_lap_r,
                                               const T* d_metric_chol_LT) const {
-  if (B == 0) return;
+  if (B == 0)
+    return;
   ensure_default_spins(ctx, B);
   const std::size_t D = 3 * system().num_electrons();
   if constexpr (std::is_same_v<T, double>) {
-    eval_jet_with_spins_fp64_batch(ctx, B, d_R, d_spins_.data(), d_sign, d_log_abs, d_grad_r,
-                                   nullptr, d_lap_r, nullptr, d_metric_chol_LT);
+    eval_jet_with_spins_fp64_batch(ctx, B, d_R, d_spins_.data(), d_sign, d_log_abs, d_grad_r, nullptr, d_lap_r, nullptr,
+                                   d_metric_chol_LT);
   } else {
     DeviceArenaScope scope(ctx.arena());
     double* d_ph = (d_sign != nullptr) ? ctx.arena().alloc<double>(B) : nullptr;
     double* d_la = (d_log_abs != nullptr) ? ctx.arena().alloc<double>(B) : nullptr;
     double* d_gr = (d_grad_r != nullptr) ? ctx.arena().alloc<double>(B * D) : nullptr;
     double* d_lr = (d_lap_r != nullptr) ? ctx.arena().alloc<double>(B) : nullptr;
-    eval_jet_with_spins_fp64_batch(ctx, B, d_R, d_spins_.data(), d_ph, d_la, d_gr, nullptr, d_lr,
-                                   nullptr, d_metric_chol_LT);
+    eval_jet_with_spins_fp64_batch(ctx, B, d_R, d_spins_.data(), d_ph, d_la, d_gr, nullptr, d_lr, nullptr,
+                                   d_metric_chol_LT);
     const unsigned int b_blk = static_cast<unsigned int>((B + 255) / 256);
     if (d_sign != nullptr) {
       cast_arr_sp_kernel<double, T><<<b_blk, 256, 0, ctx.stream()>>>(d_ph, d_sign, B);
@@ -5614,7 +5512,8 @@ void GpuSpinorWavefunction<T>::eval_param_grad_batch_view(CudaContext& ctx,
                                                           DeviceKfacStats<T>* kfac_stats,
                                                           T* d_sign_out,
                                                           T* d_log_abs_out) const {
-  if (B == 0) return;
+  if (B == 0)
+    return;
   ensure_default_spins(ctx, B);
   DeviceArenaScope scope(ctx.arena());
   double* d_wr = nullptr;
@@ -5630,8 +5529,8 @@ void GpuSpinorWavefunction<T>::eval_param_grad_batch_view(CudaContext& ctx,
   }
   double* d_ph = (d_sign_out != nullptr) ? ctx.arena().alloc<double>(B) : nullptr;
   double* d_la = (d_log_abs_out != nullptr) ? ctx.arena().alloc<double>(B) : nullptr;
-  eval_param_grad_complex_batch(ctx, B, d_R, d_spins_.data(), d_wr, nullptr, d_grad_params_out,
-                                d_spring_O_out, DeviceMatrixView<T>{}, kfac_stats, d_ph, d_la);
+  eval_param_grad_complex_batch(ctx, B, d_R, d_spins_.data(), d_wr, nullptr, d_grad_params_out, d_spring_O_out,
+                                DeviceMatrixView<T>{}, kfac_stats, d_ph, d_la);
   const unsigned int blk = static_cast<unsigned int>((B + 255) / 256);
   if (d_sign_out != nullptr) {
     cast_arr_sp_kernel<double, T><<<blk, 256, 0, ctx.stream()>>>(d_ph, d_sign_out, B);
@@ -5650,7 +5549,8 @@ double GpuSpinorWavefunction<T>::eval_orbitals_mse_grad_batch(CudaContext& ctx,
                                                               const T* d_target_alpha,
                                                               const T* d_target_beta,
                                                               T* d_grad_params_out) const {
-  if (B == 0) return 0.0;
+  if (B == 0)
+    return 0.0;
   ensure_default_spins(ctx, B);
   const std::size_t nn = system().num_electrons() * system().num_electrons();
   DeviceArenaScope scope(ctx.arena());
@@ -5670,8 +5570,7 @@ double GpuSpinorWavefunction<T>::eval_orbitals_mse_grad_batch(CudaContext& ctx,
   } else {
     FERMINET_CUDA_CHECK(cudaMemsetAsync(d_ti, 0, B * nn * sizeof(double), ctx.stream()));
   }
-  return eval_ghf_orbitals_mse_grad_batch(
-      ctx, B, d_R, d_spins_.data(), d_tr, d_ti, d_grad_params_out);
+  return eval_ghf_orbitals_mse_grad_batch(ctx, B, d_R, d_spins_.data(), d_tr, d_ti, d_grad_params_out);
 }
 
 template class GpuNuclearSingularityWavefunction<float>;

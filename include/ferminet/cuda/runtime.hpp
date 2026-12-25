@@ -22,11 +22,9 @@ void check_cublas_call(cublasStatus_t st, const char* expr, const char* file, in
 void check_cusolver_call(cusolverStatus_t st, const char* expr, const char* file, int line);
 }  // namespace detail
 
-#define FERMINET_CUBLAS_CHECK(expr) \
-  ::ferminet::cuda::detail::check_cublas_call((expr), #expr, __FILE__, __LINE__)
+#define FERMINET_CUBLAS_CHECK(expr) ::ferminet::cuda::detail::check_cublas_call((expr), #expr, __FILE__, __LINE__)
 
-#define FERMINET_CUSOLVER_CHECK(expr) \
-  ::ferminet::cuda::detail::check_cusolver_call((expr), #expr, __FILE__, __LINE__)
+#define FERMINET_CUSOLVER_CHECK(expr) ::ferminet::cuda::detail::check_cusolver_call((expr), #expr, __FILE__, __LINE__)
 
 enum class MatmulPrecision {
   kPedanticFp32 = 0,  ///< Strict IEEE-754 FP32 FMA (`CUBLAS_PEDANTIC_MATH`, 82.6 TFLOPS on RTX 4090!)
@@ -84,8 +82,7 @@ class CudaContext {
 
   // Execute per-walker projections `[planes * tokens, in_dim] x [in_dim, out_dim]` in a single
   // zero-copy `cublasSgemmStridedBatched` launch (`strideW = 0`), safe inside or outside stream capture.
-  void project_walkers_fp32(ConstDeviceJetView<float> x, ConstDeviceMatrixView<float> w,
-                            DeviceJetView<float> y);
+  void project_walkers_fp32(ConstDeviceJetView<float> x, ConstDeviceMatrixView<float> w, DeviceJetView<float> y);
 
   void set_matmul_precision(MatmulPrecision mode);
   bool set_matmul_precision_nothrow(MatmulPrecision mode) noexcept;
@@ -124,9 +121,7 @@ class CudaContext {
 /// RAII guard that locks `ctx.mutex()` and binds the calling thread to `ctx.device_id()`.
 class ScopedCudaContextLock {
  public:
-  explicit ScopedCudaContextLock(const CudaContext& ctx) : lock_(ctx.mutex()) {
-    ctx.bind_device();
-  }
+  explicit ScopedCudaContextLock(const CudaContext& ctx) : lock_(ctx.mutex()) { ctx.bind_device(); }
 
   ScopedCudaContextLock(const ScopedCudaContextLock&) = delete;
   ScopedCudaContextLock& operator=(const ScopedCudaContextLock&) = delete;
@@ -138,9 +133,9 @@ class ScopedCudaContextLock {
 /// RAII guard that temporarily switches `ctx` to `mode` if different.
 class ScopedMatmulPrecision {
  public:
-  ScopedMatmulPrecision(CudaContext& ctx, MatmulPrecision mode)
-      : ctx_(ctx), prev_(ctx.matmul_precision()) {
-    if (prev_ != mode) ctx_.set_matmul_precision(mode);
+  ScopedMatmulPrecision(CudaContext& ctx, MatmulPrecision mode) : ctx_(ctx), prev_(ctx.matmul_precision()) {
+    if (prev_ != mode)
+      ctx_.set_matmul_precision(mode);
   }
   ~ScopedMatmulPrecision() noexcept {
     if (ctx_.matmul_precision() != prev_) {
@@ -159,8 +154,7 @@ class ScopedMatmulPrecision {
 /// GEMMs (matching JAX `lax.Precision.HIGHEST`), while remaining a zero-cost no-op in FP32/FP64 modes.
 class ScopedHighPrecisionMatmul {
  public:
-  explicit ScopedHighPrecisionMatmul(CudaContext& ctx)
-      : ctx_(ctx), prev_(ctx.matmul_precision()) {
+  explicit ScopedHighPrecisionMatmul(CudaContext& ctx) : ctx_(ctx), prev_(ctx.matmul_precision()) {
     if (prev_ == MatmulPrecision::kTensorTf32) {
       ctx_.set_matmul_precision(MatmulPrecision::kDefaultFp32);
     }
@@ -242,9 +236,7 @@ class CudaGraphHandle {
   explicit CudaGraphHandle(cudaGraph_t g) noexcept : graph_(g) {}
   ~CudaGraphHandle() noexcept { reset(); }
 
-  CudaGraphHandle(CudaGraphHandle&& other) noexcept : graph_(other.graph_) {
-    other.graph_ = nullptr;
-  }
+  CudaGraphHandle(CudaGraphHandle&& other) noexcept : graph_(other.graph_) { other.graph_ = nullptr; }
   CudaGraphHandle& operator=(CudaGraphHandle&& other) noexcept {
     if (this != &other) {
       reset();
@@ -285,8 +277,7 @@ class CudaGraphHandle {
 /// Exception-safe RAII guard for CUDA stream capture (`cudaStreamBeginCapture` / `EndCapture`).
 class CudaGraphCapture {
  public:
-  explicit CudaGraphCapture(cudaStream_t stream,
-                            cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed)
+  explicit CudaGraphCapture(cudaStream_t stream, cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed)
       : stream_(stream), active_(true) {
     FERMINET_CUDA_CHECK(cudaStreamBeginCapture(stream_, mode));
   }
@@ -306,7 +297,8 @@ class CudaGraphCapture {
   CudaGraphCapture& operator=(const CudaGraphCapture&) = delete;
 
   CudaGraphHandle finish() {
-    if (!active_) return CudaGraphHandle{};
+    if (!active_)
+      return CudaGraphHandle{};
     cudaGraph_t graph = nullptr;
     active_ = false;
     FERMINET_CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
@@ -329,8 +321,7 @@ inline bool configure_kernel_smem(const CudaContext& ctx,
                                   KernelFn kernel_fn,
                                   std::size_t smem_bytes,
                                   bool max_carveout = true) {
-  return configure_kernel_smem_raw(ctx, reinterpret_cast<const void*>(kernel_fn), smem_bytes,
-                                   max_carveout);
+  return configure_kernel_smem_raw(ctx, reinterpret_cast<const void*>(kernel_fn), smem_bytes, max_carveout);
 }
 
 }  // namespace ferminet::cuda

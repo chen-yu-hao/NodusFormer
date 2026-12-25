@@ -25,14 +25,13 @@ constexpr std::size_t kTileSize = 64;  // 64 doubles = 512B = 8 ZMM registers (f
 ///   - Streams across `d = 0..D-1` with 8-wide AVX-512 FMAs (`out_g = d1 * g`, `gn2 += g * g`),
 ///   - Writes `out_lap = d1 * in_lap + d2 * gn2` (`in` and `out` may alias safely!).
 template <typename PointwiseFn>
-inline void apply_unary_nonlinearity_jet(ConstJetView in,
-                                         JetView<double> out,
-                                         PointwiseFn&& fn) noexcept {
+inline void apply_unary_nonlinearity_jet(ConstJetView in, JetView<double> out, PointwiseFn&& fn) noexcept {
   assert(in.coord_dim() == out.coord_dim());
   assert(in.flat_dim() == out.flat_dim());
   const std::size_t D = in.coord_dim();
   const std::size_t M = in.flat_dim();
-  if (M == 0) return;
+  if (M == 0)
+    return;
 
   const double* in_val = in.val_ptr();
   const double* in_lap = in.lap_ptr();
@@ -122,7 +121,8 @@ inline double stable_sigmoid(double x) noexcept {
 void seed_coordinates_jet(const double* r, std::size_t D, JetView<double> out) noexcept {
   assert(out.coord_dim() == D && out.flat_dim() == D);
   out.set_zero();
-  if (D == 0) return;
+  if (D == 0)
+    return;
   std::memcpy(out.val_ptr(), r, D * sizeof(double));
   for (std::size_t d = 0; d < D; ++d) {
     out.grad_ptr(d)[d] = 1.0;
@@ -134,7 +134,8 @@ void seed_metric_coordinates_jet(const double* r, ConstMatrixView L, JetView<dou
   const std::size_t D = L.cols();
   assert(out.coord_dim() == D && out.flat_dim() == M);
   out.set_zero();
-  if (M == 0) return;
+  if (M == 0)
+    return;
   std::memcpy(out.val_ptr(), r, M * sizeof(double));
   for (std::size_t d = 0; d < D; ++d) {
     double* gd = out.grad_ptr(d);
@@ -184,7 +185,8 @@ void scale_jet(double alpha, JetView<double> x) noexcept {
 }
 
 void add_bias_jet(const double* bias, JetView<double> x) noexcept {
-  if (bias == nullptr || x.empty()) return;
+  if (bias == nullptr || x.empty())
+    return;
   const std::size_t T = x.num_tokens();
   const std::size_t C = x.channels();
   MatrixView<double> val = x.val_matrix();
@@ -197,7 +199,8 @@ void add_bias_jet(const double* bias, JetView<double> x) noexcept {
 }
 
 void concat_channels_jet(const ConstJetView* ins, std::size_t count, JetView<double> out) noexcept {
-  if (count == 0 || out.empty()) return;
+  if (count == 0 || out.empty())
+    return;
   const std::size_t D = out.coord_dim();
   const std::size_t T = out.num_tokens();
   const std::size_t C_out = out.channels();
@@ -225,17 +228,15 @@ void concat_channels_jet(const ConstJetView* ins, std::size_t count, JetView<dou
   }
 }
 
-void mean_tokens_jet(ConstJetView in,
-                     std::size_t t_begin,
-                     std::size_t t_end,
-                     JetView<double> out) noexcept {
+void mean_tokens_jet(ConstJetView in, std::size_t t_begin, std::size_t t_end, JetView<double> out) noexcept {
   assert(in.coord_dim() == out.coord_dim());
   assert(out.num_tokens() == 1 && out.channels() == in.channels());
   assert(t_begin <= t_end && t_end <= in.num_tokens());
 
   out.set_zero();
   const std::size_t count = t_end - t_begin;
-  if (count == 0) return;
+  if (count == 0)
+    return;
 
   const double inv_n = 1.0 / static_cast<double>(count);
   const std::size_t planes = in.num_planes();
@@ -264,7 +265,8 @@ void l2_norm_3d_jet(ConstJetView vec3_in, JetView<double> norm_out) {
 
   const std::size_t D = vec3_in.coord_dim();
   const std::size_t T = vec3_in.num_tokens();
-  if (T == 0) return;
+  if (T == 0)
+    return;
 
   const double* u_val = vec3_in.val_ptr();
   const double* u_lap = vec3_in.lap_ptr();
@@ -314,10 +316,7 @@ void l2_norm_3d_jet(ConstJetView vec3_in, JetView<double> norm_out) {
   }
 }
 
-void linear_jet(ConstJetView in,
-                ConstMatrixView W,
-                const double* bias,
-                JetView<double> out) noexcept {
+void linear_jet(ConstJetView in, ConstMatrixView W, const double* bias, JetView<double> out) noexcept {
   assert(in.coord_dim() == out.coord_dim());
   assert(in.num_tokens() == out.num_tokens());
   assert(in.channels() == W.rows() && out.channels() == W.cols());
@@ -345,7 +344,8 @@ void matmul_jet(ConstJetView A,
   assert(K == K_b && C.num_tokens() == M && C.channels() == N);
   (void)K_b;
 
-  if (M == 0 || N == 0) return;
+  if (M == 0 || N == 0)
+    return;
   if (K == 0 || alpha == 0.0) {
     C.set_zero();
     return;
@@ -363,13 +363,11 @@ void matmul_jet(ConstJetView A,
   //    Part 1: [D * M, K] * op(B_val) -> [D * M, N] in ONE GEMM!
   ConstMatrixView A_grads_stacked(A.all_grads_ptr(), D * M, K, K);
   MatrixView<double> C_grads_stacked(C.all_grads_ptr(), D * M, N, N);
-  linalg::gemm(A_grads_stacked, B_val, C_grads_stacked, alpha, 0.0,
-               linalg::Transpose::kNoTrans, trans_b);
+  linalg::gemm(A_grads_stacked, B_val, C_grads_stacked, alpha, 0.0, linalg::Transpose::kNoTrans, trans_b);
 
   //    Part 2: C_grad[d] += alpha * A_val * op(B_grad[d])
   for (std::size_t d = 0; d < D; ++d) {
-    linalg::gemm(A_val, B.grad_matrix(d), C.grad_matrix(d), alpha, 1.0,
-                 linalg::Transpose::kNoTrans, trans_b);
+    linalg::gemm(A_val, B.grad_matrix(d), C.grad_matrix(d), alpha, 1.0, linalg::Transpose::kNoTrans, trans_b);
   }
 
   // 3. Laplacian:
@@ -428,8 +426,8 @@ void matmul_jet(ConstJetView A,
       }
       ConstMatrixView A_pack_view(a_pack, M, DK, DK);
       ConstMatrixView B_pack_view(b_pack, N, DK, DK);
-      linalg::gemm(A_pack_view, B_pack_view, C_lap, 2.0 * alpha, 1.0,
-                   linalg::Transpose::kNoTrans, linalg::Transpose::kTrans);
+      linalg::gemm(A_pack_view, B_pack_view, C_lap, 2.0 * alpha, 1.0, linalg::Transpose::kNoTrans,
+                   linalg::Transpose::kTrans);
     }
   }
 }
@@ -497,7 +495,8 @@ void mul_jet(ConstJetView a, ConstJetView b, JetView<double> out) noexcept {
   assert(a.flat_dim() == b.flat_dim() && a.flat_dim() == out.flat_dim());
   const std::size_t D = a.coord_dim();
   const std::size_t M = a.flat_dim();
-  if (M == 0) return;
+  if (M == 0)
+    return;
 
   const double* a_val = a.val_ptr();
   const double* b_val = b.val_ptr();
@@ -557,23 +556,19 @@ void mul_jet(ConstJetView a, ConstJetView b, JetView<double> out) noexcept {
 
     for (std::size_t k = 0; k < blk; ++k) {
       out_val[m0 + k] = av_tile[k] * bv_tile[k];
-      out_lap[m0 + k] = a_lap[m0 + k] * bv_tile[k] + av_tile[k] * b_lap[m0 + k]
-                        + 2.0 * gdot_tile[k];
+      out_lap[m0 + k] = a_lap[m0 + k] * bv_tile[k] + av_tile[k] * b_lap[m0 + k] + 2.0 * gdot_tile[k];
     }
   }
 }
 
-void layernorm_jet(ConstJetView in,
-                   const double* gamma,
-                   const double* beta,
-                   double eps,
-                   JetView<double> out) {
+void layernorm_jet(ConstJetView in, const double* gamma, const double* beta, double eps, JetView<double> out) {
   assert(in.coord_dim() == out.coord_dim());
   assert(in.num_tokens() == out.num_tokens() && in.channels() == out.channels());
   const std::size_t D = in.coord_dim();
   const std::size_t T = in.num_tokens();
   const std::size_t C = in.channels();
-  if (T == 0 || C == 0) return;
+  if (T == 0 || C == 0)
+    return;
 
   const double inv_c = 1.0 / static_cast<double>(C);
   constexpr std::size_t kSmallBuf = 256;
@@ -662,16 +657,14 @@ void layernorm_jet(ConstJetView in,
   }
 }
 
-void rmsnorm_jet(ConstJetView in,
-                 const double* gamma,
-                 double eps,
-                 JetView<double> out) {
+void rmsnorm_jet(ConstJetView in, const double* gamma, double eps, JetView<double> out) {
   assert(in.coord_dim() == out.coord_dim());
   assert(in.num_tokens() == out.num_tokens() && in.channels() == out.channels());
   const std::size_t D = in.coord_dim();
   const std::size_t T = in.num_tokens();
   const std::size_t C = in.channels();
-  if (T == 0 || C == 0) return;
+  if (T == 0 || C == 0)
+    return;
 
   const double inv_c = 1.0 / static_cast<double>(C);
   constexpr std::size_t kSmallBuf = 256;
@@ -751,7 +744,8 @@ void softmax_jet(ConstJetView in, JetView<double> out) {
   const std::size_t D = in.coord_dim();
   const std::size_t T = in.num_tokens();
   const std::size_t K = in.channels();
-  if (T == 0 || K == 0) return;
+  if (T == 0 || K == 0)
+    return;
 
   constexpr std::size_t kSmallBuf = 256;
   std::array<double, kSmallBuf * 2> stack_buf{};
@@ -770,7 +764,8 @@ void softmax_jet(ConstJetView in, JetView<double> out) {
 
     double max_s = s_val[0];
     for (std::size_t k = 1; k < K; ++k) {
-      if (s_val[k] > max_s) max_s = s_val[k];
+      if (s_val[k] > max_s)
+        max_s = s_val[k];
     }
     double sum_e = 0.0;
     for (std::size_t k = 0; k < K; ++k) {
@@ -832,7 +827,8 @@ void scaled_dot_product_attention_jet(ConstJetView Q,
   assert(V.channels() == qkv_dim && out.channels() == qkv_dim);
   assert(out.data() != Q.data() && out.data() != K.data() && out.data() != V.data());
 
-  if (T_q == 0 || qkv_dim == 0) return;
+  if (T_q == 0 || qkv_dim == 0)
+    return;
   const double eff_scale = (scale > 0.0) ? scale : (1.0 / std::sqrt(static_cast<double>(head_dim)));
 
   Arena local_arena(0);
@@ -1008,10 +1004,7 @@ void slater_slogdet_jet(ConstMatrixView A,
   out.lap = tr_ainv_lap - sum_tr_h2;
 }
 
-void slater_slogdet_jet(ConstJetView A_jet,
-                        std::size_t N,
-                        SlaterSlogdetJetOutput& out,
-                        Arena* scratch) {
+void slater_slogdet_jet(ConstJetView A_jet, std::size_t N, SlaterSlogdetJetOutput& out, Arena* scratch) {
   assert(A_jet.flat_dim() == N * N);
   ConstMatrixView A_mat(A_jet.val_ptr(), N, N, N);
   ConstMatrixView lap_mat(A_jet.lap_ptr(), N, N, N);

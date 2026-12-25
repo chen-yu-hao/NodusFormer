@@ -41,56 +41,74 @@ constexpr double kCuspAnti3D = 0.50;
 
 template <typename T>
 __device__ __forceinline__ T se_fma(T a, T b, T c) {
-  if constexpr (std::is_same_v<T, float>) return fmaf(a, b, c);
-  else return fma(a, b, c);
+  if constexpr (std::is_same_v<T, float>)
+    return fmaf(a, b, c);
+  else
+    return fma(a, b, c);
 }
 
 template <typename T>
 __device__ __forceinline__ T se_exp(T x) {
-  if constexpr (std::is_same_v<T, float>) return expf(x);
-  else return exp(x);
+  if constexpr (std::is_same_v<T, float>)
+    return expf(x);
+  else
+    return exp(x);
 }
 
 template <typename T>
 __device__ __forceinline__ T se_tanh(T x) {
-  if constexpr (std::is_same_v<T, float>) return tanhf(x);
-  else return tanh(x);
+  if constexpr (std::is_same_v<T, float>)
+    return tanhf(x);
+  else
+    return tanh(x);
 }
 
 template <typename T>
 __device__ __forceinline__ T se_sqrt(T x) {
-  if constexpr (std::is_same_v<T, float>) return sqrtf(x);
-  else return sqrt(x);
+  if constexpr (std::is_same_v<T, float>)
+    return sqrtf(x);
+  else
+    return sqrt(x);
 }
 
 template <typename T>
 __device__ __forceinline__ T se_rsqrt(T x) {
-  if constexpr (std::is_same_v<T, float>) return rsqrtf(x);
-  else return rsqrt(x);
+  if constexpr (std::is_same_v<T, float>)
+    return rsqrtf(x);
+  else
+    return rsqrt(x);
 }
 
 template <typename T>
 __device__ __forceinline__ T se_fabs(T x) {
-  if constexpr (std::is_same_v<T, float>) return fabsf(x);
-  else return fabs(x);
+  if constexpr (std::is_same_v<T, float>)
+    return fabsf(x);
+  else
+    return fabs(x);
 }
 
 template <typename T>
 __device__ __forceinline__ T se_log(T x) {
-  if constexpr (std::is_same_v<T, float>) return logf(x);
-  else return log(x);
+  if constexpr (std::is_same_v<T, float>)
+    return logf(x);
+  else
+    return log(x);
 }
 
 template <typename T>
 __device__ __forceinline__ T se_log1p(T x) {
-  if constexpr (std::is_same_v<T, float>) return log1pf(x);
-  else return log1p(x);
+  if constexpr (std::is_same_v<T, float>)
+    return log1pf(x);
+  else
+    return log1p(x);
 }
 
 template <typename T>
 __device__ __forceinline__ T se_fmax(T a, T b) {
-  if constexpr (std::is_same_v<T, float>) return fmaxf(a, b);
-  else return fmax(a, b);
+  if constexpr (std::is_same_v<T, float>)
+    return fmaxf(a, b);
+  else
+    return fmax(a, b);
 }
 
 template <typename T>
@@ -112,7 +130,8 @@ __device__ __forceinline__ T warp_max_se(T val) {
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) {
     const T other = __shfl_xor_sync(kFullMask, val, offset);
-    if (other > val) val = other;
+    if (other > val)
+      val = other;
   }
   return val;
 }
@@ -186,27 +205,35 @@ __device__ __forceinline__ SeDf64 df_div(SeDf64 a, SeDf64 b) {
 
 template <typename InvT>
 __device__ __forceinline__ InvT inv_zero() {
-  if constexpr (std::is_same_v<InvT, SeDf64>) return df_make(0.0f, 0.0f);
-  else return InvT(0);
+  if constexpr (std::is_same_v<InvT, SeDf64>)
+    return df_make(0.0f, 0.0f);
+  else
+    return InvT(0);
 }
 
 template <typename InvT>
 __device__ __forceinline__ InvT inv_one() {
-  if constexpr (std::is_same_v<InvT, SeDf64>) return df_make(1.0f, 0.0f);
-  else return InvT(1);
+  if constexpr (std::is_same_v<InvT, SeDf64>)
+    return df_make(1.0f, 0.0f);
+  else
+    return InvT(1);
 }
 
 template <typename InvT>
 __device__ __forceinline__ InvT inv_from_f64(double x) {
-  if constexpr (std::is_same_v<InvT, SeDf64>) return df_from_f64(x);
-  else return static_cast<InvT>(x);
+  if constexpr (std::is_same_v<InvT, SeDf64>)
+    return df_from_f64(x);
+  else
+    return static_cast<InvT>(x);
 }
 
 template <typename InvT, typename T>
 __device__ __forceinline__ InvT inv_from_t(T x) {
   if constexpr (std::is_same_v<InvT, SeDf64>) {
-    if constexpr (std::is_same_v<T, float>) return df_make(x, 0.0f);
-    else return df_from_f64(static_cast<double>(x));
+    if constexpr (std::is_same_v<T, float>)
+      return df_make(x, 0.0f);
+    else
+      return df_from_f64(static_cast<double>(x));
   } else {
     return static_cast<InvT>(x);
   }
@@ -224,8 +251,10 @@ __device__ __forceinline__ double inv_to_f64(InvT x) {
 template <typename T, typename InvT>
 __device__ __forceinline__ T inv_to_t(InvT x) {
   if constexpr (std::is_same_v<InvT, SeDf64>) {
-    if constexpr (std::is_same_v<T, float>) return x.hi;
-    else return static_cast<T>(static_cast<double>(x.hi) + static_cast<double>(x.lo));
+    if constexpr (std::is_same_v<T, float>)
+      return x.hi;
+    else
+      return static_cast<T>(static_cast<double>(x.hi) + static_cast<double>(x.lo));
   } else {
     return static_cast<T>(x);
   }
@@ -233,38 +262,50 @@ __device__ __forceinline__ T inv_to_t(InvT x) {
 
 template <typename InvT>
 __device__ __forceinline__ InvT inv_neg(InvT x) {
-  if constexpr (std::is_same_v<InvT, SeDf64>) return df_make(-x.hi, -x.lo);
-  else return -x;
+  if constexpr (std::is_same_v<InvT, SeDf64>)
+    return df_make(-x.hi, -x.lo);
+  else
+    return -x;
 }
 
 template <typename InvT>
 __device__ __forceinline__ InvT inv_add(InvT a, InvT b) {
-  if constexpr (std::is_same_v<InvT, SeDf64>) return df_add(a, b);
-  else return a + b;
+  if constexpr (std::is_same_v<InvT, SeDf64>)
+    return df_add(a, b);
+  else
+    return a + b;
 }
 
 template <typename InvT>
 __device__ __forceinline__ InvT inv_sub(InvT a, InvT b) {
-  if constexpr (std::is_same_v<InvT, SeDf64>) return df_sub(a, b);
-  else return a - b;
+  if constexpr (std::is_same_v<InvT, SeDf64>)
+    return df_sub(a, b);
+  else
+    return a - b;
 }
 
 template <typename InvT>
 __device__ __forceinline__ InvT inv_mul(InvT a, InvT b) {
-  if constexpr (std::is_same_v<InvT, SeDf64>) return df_mul(a, b);
-  else return a * b;
+  if constexpr (std::is_same_v<InvT, SeDf64>)
+    return df_mul(a, b);
+  else
+    return a * b;
 }
 
 template <typename InvT>
 __device__ __forceinline__ InvT inv_div(InvT a, InvT b) {
-  if constexpr (std::is_same_v<InvT, SeDf64>) return df_div(a, b);
-  else return a / b;
+  if constexpr (std::is_same_v<InvT, SeDf64>)
+    return df_div(a, b);
+  else
+    return a / b;
 }
 
 template <typename InvT>
 __device__ __forceinline__ InvT inv_fma(InvT a, InvT b, InvT c) {
-  if constexpr (std::is_same_v<InvT, SeDf64>) return df_add(c, df_mul(a, b));
-  else return fma(a, b, c);
+  if constexpr (std::is_same_v<InvT, SeDf64>)
+    return df_add(c, df_mul(a, b));
+  else
+    return fma(a, b, c);
 }
 
 template <typename InvT, typename T>
@@ -278,33 +319,40 @@ __device__ __forceinline__ InvT inv_fma_f(InvT a, T b, InvT c) {
 
 template <typename InvT>
 __device__ __forceinline__ bool inv_isfinite(InvT x) {
-  if constexpr (std::is_same_v<InvT, SeDf64>) return isfinite(x.hi) && isfinite(x.lo);
-  else return isfinite(x);
+  if constexpr (std::is_same_v<InvT, SeDf64>)
+    return isfinite(x.hi) && isfinite(x.lo);
+  else
+    return isfinite(x);
 }
 
 template <typename InvT>
 __device__ __forceinline__ bool inv_is_neg(InvT x) {
-  if constexpr (std::is_same_v<InvT, SeDf64>) return (x.hi < 0.0f) || (x.hi == 0.0f && x.lo < 0.0f);
-  else return x < InvT(0);
+  if constexpr (std::is_same_v<InvT, SeDf64>)
+    return (x.hi < 0.0f) || (x.hi == 0.0f && x.lo < 0.0f);
+  else
+    return x < InvT(0);
 }
 
 template <typename InvT>
 __device__ __forceinline__ float inv_abs_f32(InvT x) {
-  if constexpr (std::is_same_v<InvT, SeDf64>) return fabsf(x.hi);
-  else return static_cast<float>(fabs(x));
+  if constexpr (std::is_same_v<InvT, SeDf64>)
+    return fabsf(x.hi);
+  else
+    return static_cast<float>(fabs(x));
 }
 
 template <typename InvT>
 __device__ __forceinline__ double inv_abs_f64(InvT x) {
-  if constexpr (std::is_same_v<InvT, SeDf64>) return fabs(inv_to_f64(x));
-  else return fabs(x);
+  if constexpr (std::is_same_v<InvT, SeDf64>)
+    return fabs(inv_to_f64(x));
+  else
+    return fabs(x);
 }
 
 template <typename InvT>
 __device__ __forceinline__ InvT inv_shfl_xor(InvT v, int mask_lane) {
   if constexpr (std::is_same_v<InvT, SeDf64>) {
-    return df_make(__shfl_xor_sync(kFullMask, v.hi, mask_lane),
-                   __shfl_xor_sync(kFullMask, v.lo, mask_lane));
+    return df_make(__shfl_xor_sync(kFullMask, v.hi, mask_lane), __shfl_xor_sync(kFullMask, v.lo, mask_lane));
   } else {
     return __shfl_xor_sync(kFullMask, v, mask_lane);
   }
@@ -327,22 +375,16 @@ __device__ __forceinline__ void atomic_add_f64_se(double* addr, double val) {
   unsigned long long int old = *address_as_ull, assumed;
   do {
     assumed = old;
-    old = atomicCAS(address_as_ull, assumed,
-                    __double_as_longlong(val + __longlong_as_double(assumed)));
+    old = atomicCAS(address_as_ull, assumed, __double_as_longlong(val + __longlong_as_double(assumed)));
   } while (assumed != old);
 #endif
 }
 
-__device__ __forceinline__ std::size_t upair_index_se(std::size_t a,
-                                                      std::size_t b,
-                                                      std::size_t ne) {
+__device__ __forceinline__ std::size_t upair_index_se(std::size_t a, std::size_t b, std::size_t ne) {
   return (a * (2 * ne - 1 - a)) / 2 + (b - a - 1);
 }
 
-__device__ __forceinline__ void unpack_upair_se(std::size_t p,
-                                                std::size_t ne,
-                                                std::size_t& i_out,
-                                                std::size_t& j_out) {
+__device__ __forceinline__ void unpack_upair_se(std::size_t p, std::size_t ne, std::size_t& i_out, std::size_t& j_out) {
   nf_attn_fast::unpack_upair_fast_dev(p, ne, i_out, j_out);
 }
 
@@ -351,33 +393,92 @@ __host__ __device__ __forceinline__ std::size_t align_up_se(std::size_t x, std::
 }
 
 template <int KernelTag, typename T, typename KernelFn>
-inline bool configure_se_smem(const CudaContext& ctx,
-                              KernelFn kernel,
-                              std::size_t smem_bytes) {
+inline bool configure_se_smem(const CudaContext& ctx, KernelFn kernel, std::size_t smem_bytes) {
   return configure_kernel_smem(ctx, kernel, smem_bytes, true);
 }
 
 template <typename T>
 __device__ __forceinline__ void rbf_shell_params_se(int m, T& mu, T& inv_sig2) {
   switch (m) {
-    case 0:  { constexpr T s = T(0.25); mu = T(0.30); inv_sig2 = T(1) / (s * s); break; }
-    case 1:  { constexpr T s = T(0.28); mu = T(0.50); inv_sig2 = T(1) / (s * s); break; }
-    case 2:  { constexpr T s = T(0.32); mu = T(0.75); inv_sig2 = T(1) / (s * s); break; }
-    case 3:  { constexpr T s = T(0.38); mu = T(1.05); inv_sig2 = T(1) / (s * s); break; }
-    case 4:  { constexpr T s = T(0.45); mu = T(1.40); inv_sig2 = T(1) / (s * s); break; }
-    case 5:  { constexpr T s = T(0.52); mu = T(1.80); inv_sig2 = T(1) / (s * s); break; }
-    case 6:  { constexpr T s = T(0.62); mu = T(2.30); inv_sig2 = T(1) / (s * s); break; }
-    case 7:  { constexpr T s = T(0.72); mu = T(2.90); inv_sig2 = T(1) / (s * s); break; }
-    case 8:  { constexpr T s = T(0.85); mu = T(3.60); inv_sig2 = T(1) / (s * s); break; }
-    case 9:  { constexpr T s = T(1.00); mu = T(4.40); inv_sig2 = T(1) / (s * s); break; }
-    case 10: { constexpr T s = T(1.15); mu = T(5.40); inv_sig2 = T(1) / (s * s); break; }
-    default: { constexpr T s = T(1.35); mu = T(6.60); inv_sig2 = T(1) / (s * s); break; }
+    case 0: {
+      constexpr T s = T(0.25);
+      mu = T(0.30);
+      inv_sig2 = T(1) / (s * s);
+      break;
+    }
+    case 1: {
+      constexpr T s = T(0.28);
+      mu = T(0.50);
+      inv_sig2 = T(1) / (s * s);
+      break;
+    }
+    case 2: {
+      constexpr T s = T(0.32);
+      mu = T(0.75);
+      inv_sig2 = T(1) / (s * s);
+      break;
+    }
+    case 3: {
+      constexpr T s = T(0.38);
+      mu = T(1.05);
+      inv_sig2 = T(1) / (s * s);
+      break;
+    }
+    case 4: {
+      constexpr T s = T(0.45);
+      mu = T(1.40);
+      inv_sig2 = T(1) / (s * s);
+      break;
+    }
+    case 5: {
+      constexpr T s = T(0.52);
+      mu = T(1.80);
+      inv_sig2 = T(1) / (s * s);
+      break;
+    }
+    case 6: {
+      constexpr T s = T(0.62);
+      mu = T(2.30);
+      inv_sig2 = T(1) / (s * s);
+      break;
+    }
+    case 7: {
+      constexpr T s = T(0.72);
+      mu = T(2.90);
+      inv_sig2 = T(1) / (s * s);
+      break;
+    }
+    case 8: {
+      constexpr T s = T(0.85);
+      mu = T(3.60);
+      inv_sig2 = T(1) / (s * s);
+      break;
+    }
+    case 9: {
+      constexpr T s = T(1.00);
+      mu = T(4.40);
+      inv_sig2 = T(1) / (s * s);
+      break;
+    }
+    case 10: {
+      constexpr T s = T(1.15);
+      mu = T(5.40);
+      inv_sig2 = T(1) / (s * s);
+      break;
+    }
+    default: {
+      constexpr T s = T(1.35);
+      mu = T(6.60);
+      inv_sig2 = T(1) / (s * s);
+      break;
+    }
   }
 }
 
 template <typename T>
 __device__ __forceinline__ T eval_rbf_single_se(int k, T u) {
-  if (k == 0) return T(1);
+  if (k == 0)
+    return T(1);
   if (k <= static_cast<int>(kNumRbfShells)) {
     constexpr T kC2 = static_cast<T>(kRbfCoreC * kRbfCoreC);
     const T u_c2 = u + kC2;
@@ -391,7 +492,8 @@ __device__ __forceinline__ T eval_rbf_single_se(int k, T u) {
   const int m = k - 13;
   const T a = (m == 0) ? T(0.30) : ((m == 1) ? T(0.50) : T(1.00));
   const T q = u + a * a;
-  if (m == 1) return T(1) / q;
+  if (m == 1)
+    return T(1) / q;
   return se_rsqrt(q);
 }
 
@@ -448,7 +550,8 @@ __global__ void se_pack_pair_weights_kernel(const T* P,
                                             T* dst_32_x_htot) {
   const std::size_t h_tot = n_pair_layers * H;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= kPairFeatDim * h_tot) return;
+  if (idx >= kPairFeatDim * h_tot)
+    return;
   const std::size_t m = idx / h_tot;
   const std::size_t col = idx % h_tot;
   const std::size_t l = col / H;
@@ -470,7 +573,8 @@ __global__ void se_pack_qkv_weights_kernel(std::size_t rows,
                                            T* dst) {
   const std::size_t total_cols = c0 + c1 + c2 + c3;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= rows * total_cols) return;
+  if (idx >= rows * total_cols)
+    return;
   const std::size_t r = idx / total_cols;
   const std::size_t c = idx % total_cols;
   if (c < c0) {
@@ -487,7 +591,8 @@ __global__ void se_pack_qkv_weights_kernel(std::size_t rows,
 template <typename T>
 __global__ void se_cast_to_f64_kernel(std::size_t n, const T* src, double* dst) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx < n) dst[idx] = static_cast<double>(src[idx]);
+  if (idx < n)
+    dst[idx] = static_cast<double>(src[idx]);
 }
 
 template <typename T>
@@ -503,11 +608,13 @@ __global__ void se_build_1e_feat_rae_base_kernel(std::size_t B_c,
   const std::size_t d1 = 4 * na;
   const std::size_t d_in = d1 + 1;
   const std::size_t bi = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (bi >= B_c * ne) return;
+  if (bi >= B_c * ne)
+    return;
   const std::size_t i = bi % ne;
   T* dst_row = feat_out + bi * d_in;
   dst_row[d1] = d_spins[i];
-  if (na == 0) return;
+  if (na == 0)
+    return;
   const T* ri = d_R + bi * 3;
   const T rix = ri[0], riy = ri[1], riz = ri[2];
   for (std::size_t I = 0; I < na; ++I) {
@@ -520,7 +627,8 @@ __global__ void se_build_1e_feat_rae_base_kernel(std::size_t B_c,
     const double uz_d = static_cast<double>(uz);
     const double r_d = sqrt(ux_d * ux_d + uy_d * uy_d + uz_d * uz_d);
     const T r = static_cast<T>(r_d);
-    if (r_ae_out != nullptr) r_ae_out[bi * na + I] = r;
+    if (r_ae_out != nullptr)
+      r_ae_out[bi * na + I] = r;
     T* dst = dst_row + I * 4;
     if (!rescale_inputs) {
       dst[0] = r;
@@ -552,13 +660,15 @@ __global__ void se_build_1e_feat_rae_moves_kernel(std::size_t Q_c,
   const std::size_t d1 = 4 * na;
   const std::size_t d_in = d1 + 1;
   const std::size_t ql = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (ql >= Q_c) return;
+  if (ql >= Q_c)
+    return;
   const std::size_t q = q0 + ql;
   const int g = d_move_group[q];
   const int e = d_group_elec[g];
   T* dst_row = feat_out + ql * d_in;
   dst_row[d1] = d_spins[e];
-  if (na == 0) return;
+  if (na == 0)
+    return;
   const T* ri = d_move_pos_3 + q * 3;
   const T rix = ri[0], riy = ri[1], riz = ri[2];
   for (std::size_t I = 0; I < na; ++I) {
@@ -571,7 +681,8 @@ __global__ void se_build_1e_feat_rae_moves_kernel(std::size_t Q_c,
     const double uz_d = static_cast<double>(uz);
     const double r_d = sqrt(ux_d * ux_d + uy_d * uy_d + uz_d * uz_d);
     const T r = static_cast<T>(r_d);
-    if (r_ae_out != nullptr) r_ae_out[ql * na + I] = r;
+    if (r_ae_out != nullptr)
+      r_ae_out[ql * na + I] = r;
     T* dst = dst_row + I * 4;
     if (!rescale_inputs) {
       dst[0] = r;
@@ -589,13 +700,10 @@ __global__ void se_build_1e_feat_rae_moves_kernel(std::size_t Q_c,
 }
 
 template <typename T>
-__global__ void se_tanh_bias_kernel(const T* lin,
-                                    const T* bias,
-                                    T* out,
-                                    std::size_t rows,
-                                    std::size_t cols) {
+__global__ void se_tanh_bias_kernel(const T* lin, const T* bias, T* out, std::size_t rows, std::size_t cols) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= rows * cols) return;
+  if (idx >= rows * cols)
+    return;
   out[idx] = se_tanh(lin[idx] + bias[idx % cols]);
 }
 
@@ -611,7 +719,8 @@ __global__ void se_fused_tanh_res_g0_rmsnorm_kernel(const T* x_in,
                                                     std::size_t C) {
   const std::size_t row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   const int lane = static_cast<int>(threadIdx.x & 31);
-  if (row >= rows || C == 0) return;
+  if (row >= rows || C == 0)
+    return;
 
   const std::size_t base = row * C;
   T ms = T(0);
@@ -634,7 +743,8 @@ __global__ void se_fused_tanh_res_g0_rmsnorm_kernel(const T* x_in,
         }
       }
     }
-    if (norm_scale == nullptr) return;
+    if (norm_scale == nullptr)
+      return;
     const T s = se_rsqrt(warp_sum_se<T>(ms) / static_cast<T>(C) + static_cast<T>(kRmsNormEps));
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
@@ -651,9 +761,11 @@ __global__ void se_fused_tanh_res_g0_rmsnorm_kernel(const T* x_in,
         pre = se_fma(g0_scale[c], g0[base + c], pre);
       }
       out[base + c] = pre;
-      if (norm_scale != nullptr) ms = se_fma(pre, pre, ms);
+      if (norm_scale != nullptr)
+        ms = se_fma(pre, pre, ms);
     }
-    if (norm_scale == nullptr) return;
+    if (norm_scale == nullptr)
+      return;
     const T s = se_rsqrt(warp_sum_se<T>(ms) / static_cast<T>(C) + static_cast<T>(kRmsNormEps));
     for (std::size_t c = static_cast<std::size_t>(lane); c < C; c += 32) {
       out[base + c] = norm_scale[c] * out[base + c] * s;
@@ -662,14 +774,11 @@ __global__ void se_fused_tanh_res_g0_rmsnorm_kernel(const T* x_in,
 }
 
 template <typename T>
-__global__ void se_rmsnorm_warp_kernel(const T* X,
-                                       const T* scale,
-                                       T* Y,
-                                       std::size_t rows,
-                                       std::size_t C) {
+__global__ void se_rmsnorm_warp_kernel(const T* X, const T* scale, T* Y, std::size_t rows, std::size_t C) {
   const std::size_t row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   const int lane = static_cast<int>(threadIdx.x & 31);
-  if (row >= rows || C == 0) return;
+  if (row >= rows || C == 0)
+    return;
 
   const T* xr = X + row * C;
   T* yr = Y + row * C;
@@ -694,7 +803,8 @@ __global__ void se_build_upair_rbf_base_kernel(std::size_t B_c,
                                                std::size_t up_offset = 0) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t up_tot = idx >> 5;
-  if (up_tot >= B_c * n_upairs) return;
+  if (up_tot >= B_c * n_upairs)
+    return;
   const int m = static_cast<int>(idx & 31);
   const std::size_t b = up_tot / n_upairs;
   const std::size_t up = up_offset + (up_tot % n_upairs);
@@ -747,7 +857,8 @@ __global__ void se_base_biased_attn_kernel(std::size_t B_c,
   const int w = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * 4 + static_cast<std::size_t>(w);
-  if (idx >= B_c * H * ne) return;
+  if (idx >= B_c * H * ne)
+    return;
 
   const std::size_t i = idx % ne;
   std::size_t rem = idx / ne;
@@ -778,15 +889,18 @@ __global__ void se_base_biased_attn_kernel(std::size_t B_c,
       z = b_u_all[(b * n_upairs + up) * bias_ld + h_col];
     }
     if (qk_dim <= 64) {
-      for (std::size_t m = 0; m < qk_dim; ++m) z = se_fma(s_qi[w][m], kj[m], z);
+      for (std::size_t m = 0; m < qk_dim; ++m)
+        z = se_fma(s_qi[w][m], kj[m], z);
     } else {
-      for (std::size_t m = 0; m < qk_dim; ++m) z = se_fma(qi_g[m], kj[m], z);
+      for (std::size_t m = 0; m < qk_dim; ++m)
+        z = se_fma(qi_g[m], kj[m], z);
     }
     if (logits_out != nullptr) {
       logits_out[((b * H + h) * ne + i) * ne + j] = z;
     }
     s_w[j] = z;
-    if (z > max_z) max_z = z;
+    if (z > max_z)
+      max_z = z;
   }
   max_z = warp_max_se<T>(max_z);
 
@@ -799,8 +913,10 @@ __global__ void se_base_biased_attn_kernel(std::size_t B_c,
   const T s_tot = warp_sum_se<T>(sum_e);
   const T inv_s = T(1) / s_tot;
   if (lane == 0) {
-    if (m_out != nullptr) m_out[(b * H + h) * ne + i] = max_z;
-    if (S_out != nullptr) S_out[(b * H + h) * ne + i] = s_tot;
+    if (m_out != nullptr)
+      m_out[(b * H + h) * ne + i] = max_z;
+    if (S_out != nullptr)
+      S_out[(b * H + h) * ne + i] = s_tot;
   }
   const bool save_unnorm = (O_unnorm_out != nullptr);
   if (!save_unnorm) {
@@ -824,7 +940,8 @@ __global__ void se_base_biased_attn_kernel(std::size_t B_c,
     }
     acc += __shfl_xor_sync(kFullMask, acc, 16);
     if (sub_id == 0 && sub_lane < v_dim) {
-      if (ou != nullptr) ou[sub_lane] = acc;
+      if (ou != nullptr)
+        ou[sub_lane] = acc;
       const T v = acc * post_sc;
       oi[sub_lane] = accum_out ? (oi[sub_lane] + v) : v;
     }
@@ -863,7 +980,8 @@ __global__ void se_base_biased_attn_kernel(std::size_t B_c,
       for (std::size_t j = 0; j < ne; ++j) {
         acc = se_fma(s_w[j], V[(b * ne + j) * v_ld + h * v_dim + d], acc);
       }
-      if (ou != nullptr) ou[d] = acc;
+      if (ou != nullptr)
+        ou[d] = acc;
       const T v = acc * post_sc;
       oi[d] = accum_out ? (oi[d] + v) : v;
     }
@@ -880,7 +998,8 @@ __global__ void se_deinterleave_spins_kernel(std::size_t B_c,
                                              const T* src,
                                              T* dst_spin) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= B_c * ne * d_in) return;
+  if (idx >= B_c * ne * d_in)
+    return;
   const std::size_t c = idx % d_in;
   const std::size_t bi = idx / d_in;
   const std::size_t b = bi / ne;
@@ -914,7 +1033,8 @@ __global__ void se_base_env_plr_kernel(std::size_t B_c,
   const std::size_t mr_act = K * rank;
   const std::size_t mr_full = k_tot * rank;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= B_c * ne * mr_act) return;
+  if (idx >= B_c * ne * mr_act)
+    return;
   const std::size_t col_act = idx % mr_act;
   const std::size_t bi = idx / mr_act;
   const std::size_t b = bi / ne;
@@ -934,13 +1054,13 @@ __global__ void se_base_env_plr_kernel(std::size_t B_c,
     ev = 0.0;
     for (std::size_t I = 0; I < na; ++I) {
       const std::size_t pm = I * mr_full + col_full;
-      ev = fma(static_cast<double>(pi[pm]),
-               exp(-static_cast<double>(sig[pm]) * static_cast<double>(r_ae[I])), ev);
+      ev = fma(static_cast<double>(pi[pm]), exp(-static_cast<double>(sig[pm]) * static_cast<double>(r_ae[I])), ev);
     }
   }
   const std::size_t dst = ((b * K + k) * ne + ig) * rank + r;
   env_lr_out[dst] = static_cast<T>(ev);
-  if (plr_out != nullptr) plr_out[dst] = static_cast<T>(static_cast<double>(lv) * ev);
+  if (plr_out != nullptr)
+    plr_out[dst] = static_cast<T>(static_cast<double>(lv) * ev);
 }
 
 // Compute base `A_1e_base[B_c, K, ne, ne]` (in `T`) and optionally `M_base_f64[B_c, K, ne, ne]`.
@@ -971,7 +1091,8 @@ __global__ void se_base_a1e_and_m_f64_kernel(std::size_t B_c,
   const std::size_t m1_act = K * ne;
   const std::size_t m1_full = k_tot * ne;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= B_c * K * ne * ne) return;
+  if (idx >= B_c * K * ne * ne)
+    return;
   const std::size_t j = idx % ne;
   std::size_t rem = idx / ne;
   const std::size_t ig = rem % ne;
@@ -994,8 +1115,7 @@ __global__ void se_base_a1e_and_m_f64_kernel(std::size_t B_c,
     ev = 0.0;
     for (std::size_t I = 0; I < na; ++I) {
       const std::size_t pm = I * m1_full + col_full;
-      ev = fma(static_cast<double>(pi[pm]),
-               exp(-static_cast<double>(sig[pm]) * static_cast<double>(r_ae[I])), ev);
+      ev = fma(static_cast<double>(pi[pm]), exp(-static_cast<double>(sig[pm]) * static_cast<double>(r_ae[I])), ev);
     }
   }
   const T a1e_val = static_cast<T>(lv * ev);
@@ -1017,15 +1137,16 @@ __global__ void se_base_a1e_and_m_f64_kernel(std::size_t B_c,
 // =============================================================================
 
 static __global__ void se_block_slogdet_inv_cond_f64_kernel(std::size_t M_mats,
-                                                     std::size_t N,
-                                                     const double* A_mats,
-                                                     double cond_limit,
-                                                     double* signs_out,
-                                                     double* logdets_out,
-                                                     double* inv_out,
-                                                     std::uint8_t* det_bad_out) {
+                                                            std::size_t N,
+                                                            const double* A_mats,
+                                                            double cond_limit,
+                                                            double* signs_out,
+                                                            double* logdets_out,
+                                                            double* inv_out,
+                                                            std::uint8_t* det_bad_out) {
   const std::size_t m = static_cast<std::size_t>(blockIdx.x);
-  if (m >= M_mats) return;
+  if (m >= M_mats)
+    return;
   const int tid = static_cast<int>(threadIdx.x);
   const int warp_id = tid >> 5;
   const int lane = tid & 31;
@@ -1046,10 +1167,12 @@ static __global__ void se_block_slogdet_inv_cond_f64_kernel(std::size_t M_mats,
     const double v = src[i];
     lu[i] = v;
     const double av = fabs(v);
-    if (av > loc_max_a) loc_max_a = av;
+    if (av > loc_max_a)
+      loc_max_a = av;
   }
   loc_max_a = warp_max_se<double>(loc_max_a);
-  if (lane == 0) s_max[warp_id] = loc_max_a;
+  if (lane == 0)
+    s_max[warp_id] = loc_max_a;
   for (std::size_t i = static_cast<std::size_t>(tid); i < N; i += 256) {
     piv[i] = static_cast<int>(i);
   }
@@ -1063,7 +1186,8 @@ static __global__ void se_block_slogdet_inv_cond_f64_kernel(std::size_t M_mats,
   if (tid == 0) {
     double ma = s_max[0];
     for (int w = 1; w < 8; ++w) {
-      if (s_max[w] > ma) ma = s_max[w];
+      if (s_max[w] > ma)
+        ma = s_max[w];
     }
     s_max_a_final = ma;
   }
@@ -1123,7 +1247,8 @@ static __global__ void se_block_slogdet_inv_cond_f64_kernel(std::size_t M_mats,
         det_bad_out[m] = 1;
       }
       double* dst = inv_out + m * nn;
-      for (std::size_t i = static_cast<std::size_t>(tid); i < nn; i += 256) dst[i] = 0.0;
+      for (std::size_t i = static_cast<std::size_t>(tid); i < nn; i += 256)
+        dst[i] = 0.0;
       return;
     }
 
@@ -1138,7 +1263,8 @@ static __global__ void se_block_slogdet_inv_cond_f64_kernel(std::size_t M_mats,
     }
 
     const double diag = lu[k * N + k];
-    if (tid == 0 && diag < 0.0) *s_sign = -(*s_sign);
+    if (tid == 0 && diag < 0.0)
+      *s_sign = -(*s_sign);
     const double inv_d = 1.0 / diag;
     for (std::size_t r = k + 1 + static_cast<std::size_t>(tid); r < N; r += 256) {
       lu[r * N + k] *= inv_d;
@@ -1159,11 +1285,13 @@ static __global__ void se_block_slogdet_inv_cond_f64_kernel(std::size_t M_mats,
     ld_loc += log(fabs(lu[k * N + k]));
   }
   ld_loc = warp_sum_se<double>(ld_loc);
-  if (lane == 0) s_max[warp_id] = ld_loc;
+  if (lane == 0)
+    s_max[warp_id] = ld_loc;
   __syncthreads();
   if (tid == 0) {
     double s = 0.0;
-    for (int w = 0; w < 8; ++w) s += s_max[w];
+    for (int w = 0; w < 8; ++w)
+      s += s_max[w];
     signs_out[m] = static_cast<double>(*s_sign);
     logdets_out[m] = s;
     s_max[0] = s;
@@ -1213,7 +1341,8 @@ static __global__ void se_block_slogdet_inv_cond_f64_kernel(std::size_t M_mats,
       loc_bad_num = 1;
     } else {
       const double av = fabs(v);
-      if (av > loc_max_inv) loc_max_inv = av;
+      if (av > loc_max_inv)
+        loc_max_inv = av;
     }
   }
   loc_max_inv = warp_max_se<double>(loc_max_inv);
@@ -1227,7 +1356,8 @@ static __global__ void se_block_slogdet_inv_cond_f64_kernel(std::size_t M_mats,
     double mi = s_max[0];
     int any_b = s_idx[0];
     for (int w = 1; w < 8; ++w) {
-      if (s_max[w] > mi) mi = s_max[w];
+      if (s_max[w] > mi)
+        mi = s_max[w];
       any_b |= s_idx[w];
     }
     const double ld = logdets_out[m];
@@ -1237,10 +1367,7 @@ static __global__ void se_block_slogdet_inv_cond_f64_kernel(std::size_t M_mats,
 }
 
 // Large-matrix (`ne > 79`) cuBLAS FP64 LU + inverse helpers
-static __global__ void se_transpose_f64_kernel(std::size_t n,
-                                        const double* src,
-                                        double* dst,
-                                        const double* signs_opt) {
+static __global__ void se_transpose_f64_kernel(std::size_t n, const double* src, double* dst, const double* signs_opt) {
   __shared__ double tile[32][33];
   const std::size_t m = blockIdx.z;
   const std::size_t offset = m * n * n;
@@ -1263,26 +1390,28 @@ static __global__ void se_transpose_f64_kernel(std::size_t n,
 }
 
 static __global__ void se_make_ptrs_kernel(std::size_t count,
-                                    std::size_t stride,
-                                    double* lu,
-                                    double** lu_ptrs,
-                                    double* inv,
-                                    double** inv_ptrs) {
+                                           std::size_t stride,
+                                           double* lu,
+                                           double** lu_ptrs,
+                                           double* inv,
+                                           double** inv_ptrs) {
   const std::size_t m = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (m >= count) return;
+  if (m >= count)
+    return;
   lu_ptrs[m] = lu + m * stride;
   inv_ptrs[m] = inv + m * stride;
 }
 
 static __global__ void se_slogdet_from_cublas_lu_kernel(std::size_t count,
-                                                 int n,
-                                                 const double* lu,
-                                                 const int* pivots,
-                                                 const int* info,
-                                                 double* signs,
-                                                 double* logs) {
+                                                        int n,
+                                                        const double* lu,
+                                                        const int* pivots,
+                                                        const int* info,
+                                                        double* signs,
+                                                        double* logs) {
   const std::size_t m = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (m >= count) return;
+  if (m >= count)
+    return;
   const double* a = lu + m * static_cast<std::size_t>(n) * static_cast<std::size_t>(n);
   const int* pivot = pivots + m * static_cast<std::size_t>(n);
   double sign = (info[m] == 0) ? 1.0 : 0.0;
@@ -1294,7 +1423,8 @@ static __global__ void se_slogdet_from_cublas_lu_kernel(std::size_t count,
       sign = 0.0;
       break;
     }
-    if ((pivot[i] != i + 1) != (diag < 0.0)) sign = -sign;
+    if ((pivot[i] != i + 1) != (diag < 0.0))
+      sign = -sign;
     log_abs += log(mag);
   }
   signs[m] = sign;
@@ -1302,13 +1432,14 @@ static __global__ void se_slogdet_from_cublas_lu_kernel(std::size_t count,
 }
 
 static __global__ void se_make_inv_rhs_kernel(int n,
-                                       const int* pivots,
-                                       const double* signs,
-                                       int* permutation,
-                                       double* rhs) {
+                                              const int* pivots,
+                                              const double* signs,
+                                              int* permutation,
+                                              double* rhs) {
   const std::size_t m = blockIdx.x;
   int* rows = permutation + m * static_cast<std::size_t>(n);
-  for (int i = threadIdx.x; i < n; i += blockDim.x) rows[i] = i;
+  for (int i = threadIdx.x; i < n; i += blockDim.x)
+    rows[i] = i;
   __syncthreads();
   if (threadIdx.x == 0 && signs[m] != 0.0) {
     for (int i = 0; i < n; ++i) {
@@ -1326,15 +1457,16 @@ static __global__ void se_make_inv_rhs_kernel(int n,
 }
 
 static __global__ void se_check_cond_f64_kernel(std::size_t M_mats,
-                                         std::size_t nn,
-                                         const double* A_orig,
-                                         const double* A_inv,
-                                         const double* signs,
-                                         const double* logdets,
-                                         double cond_limit,
-                                         std::uint8_t* det_bad_out) {
+                                                std::size_t nn,
+                                                const double* A_orig,
+                                                const double* A_inv,
+                                                const double* signs,
+                                                const double* logdets,
+                                                double cond_limit,
+                                                std::uint8_t* det_bad_out) {
   const std::size_t m = static_cast<std::size_t>(blockIdx.x);
-  if (m >= M_mats) return;
+  if (m >= M_mats)
+    return;
   const int tid = static_cast<int>(threadIdx.x);
   const int wid = tid >> 5;
   const int lane = tid & 31;
@@ -1347,10 +1479,13 @@ static __global__ void se_check_cond_f64_kernel(std::size_t M_mats,
   for (std::size_t i = static_cast<std::size_t>(tid); i < nn; i += 256) {
     const double va = a[i];
     const double vi = iv[i];
-    if (!isfinite(va) || !isfinite(vi)) nb = 1;
+    if (!isfinite(va) || !isfinite(vi))
+      nb = 1;
     else {
-      if (fabs(va) > ma) ma = fabs(va);
-      if (fabs(vi) > mi) mi = fabs(vi);
+      if (fabs(va) > ma)
+        ma = fabs(va);
+      if (fabs(vi) > mi)
+        mi = fabs(vi);
     }
   }
   ma = warp_max_se<double>(ma);
@@ -1366,12 +1501,13 @@ static __global__ void se_check_cond_f64_kernel(std::size_t M_mats,
     double gma = s_ma[0], gmi = s_mi[0];
     int gb = s_nb[0];
     for (int w = 1; w < 8; ++w) {
-      if (s_ma[w] > gma) gma = s_ma[w];
-      if (s_mi[w] > gmi) gmi = s_mi[w];
+      if (s_ma[w] > gma)
+        gma = s_ma[w];
+      if (s_mi[w] > gmi)
+        gmi = s_mi[w];
       gb |= s_nb[w];
     }
-    const bool bad = (signs[m] == 0.0) || !isfinite(logdets[m]) || (gb != 0) ||
-                     (gma * gmi > cond_limit);
+    const bool bad = (signs[m] == 0.0) || !isfinite(logdets[m]) || (gb != 0) || (gma * gmi > cond_limit);
     det_bad_out[m] = bad ? 1 : 0;
   }
 }
@@ -1386,11 +1522,11 @@ inline void launch_se_fp64_slogdet_inv_cond(CudaContext& ctx,
                                             double* d_logdets,
                                             double* d_Minv_f64,
                                             std::uint8_t* d_det_bad) {
-  if (M_mats == 0) return;
+  if (M_mats == 0)
+    return;
   const std::size_t smem_need = 640 + 2 * ne * ne * sizeof(double);
   if (ne <= 79 && configure_se_smem<0, double>(ctx, se_block_slogdet_inv_cond_f64_kernel, smem_need)) {
-    se_block_slogdet_inv_cond_f64_kernel<<<static_cast<unsigned int>(M_mats), 256, smem_need,
-                                           ctx.stream()>>>(
+    se_block_slogdet_inv_cond_f64_kernel<<<static_cast<unsigned int>(M_mats), 256, smem_need, ctx.stream()>>>(
         M_mats, ne, d_M_f64, cond_limit, d_signs, d_logdets, d_Minv_f64, d_det_bad);
     FERMINET_CUDA_LAUNCH_CHECK();
     return;
@@ -1412,8 +1548,8 @@ inline void launch_se_fp64_slogdet_inv_cond(CudaContext& ctx,
   auto transpose = [&](const double* src, double* dst, const double* s_mask) {
     for (std::size_t off = 0; off < M_mats; off += 65535) {
       const auto cnt = static_cast<unsigned int>(std::min<std::size_t>(M_mats - off, 65535));
-      se_transpose_f64_kernel<<<dim3(tiles, tiles, cnt), block, 0, ctx.stream()>>>(
-          ne, src + off * nn, dst + off * nn, s_mask ? s_mask + off : nullptr);
+      se_transpose_f64_kernel<<<dim3(tiles, tiles, cnt), block, 0, ctx.stream()>>>(ne, src + off * nn, dst + off * nn,
+                                                                                   s_mask ? s_mask + off : nullptr);
       FERMINET_CUDA_LAUNCH_CHECK();
     }
   };
@@ -1422,21 +1558,19 @@ inline void launch_se_fp64_slogdet_inv_cond(CudaContext& ctx,
   const unsigned int blks = static_cast<unsigned int>((M_mats + 127) / 128);
   se_make_ptrs_kernel<<<blks, 128, 0, ctx.stream()>>>(M_mats, nn, lu, lu_ptrs, solved, inv_ptrs);
   FERMINET_CUDA_LAUNCH_CHECK();
-  FERMINET_CUBLAS_CHECK(cublasDgetrfBatched(ctx.cublas(), dim, lu_ptrs, dim, pivots, info,
-                                           static_cast<int>(M_mats)));
-  se_slogdet_from_cublas_lu_kernel<<<blks, 128, 0, ctx.stream()>>>(
-      M_mats, dim, lu, pivots, info, d_signs, d_logdets);
+  FERMINET_CUBLAS_CHECK(cublasDgetrfBatched(ctx.cublas(), dim, lu_ptrs, dim, pivots, info, static_cast<int>(M_mats)));
+  se_slogdet_from_cublas_lu_kernel<<<blks, 128, 0, ctx.stream()>>>(M_mats, dim, lu, pivots, info, d_signs, d_logdets);
   FERMINET_CUDA_LAUNCH_CHECK();
-  se_make_inv_rhs_kernel<<<static_cast<unsigned int>(M_mats), 256, 0, ctx.stream()>>>(
-      dim, pivots, d_signs, perm, solved);
-FERMINET_CUDA_LAUNCH_CHECK();
+  se_make_inv_rhs_kernel<<<static_cast<unsigned int>(M_mats), 256, 0, ctx.stream()>>>(dim, pivots, d_signs, perm,
+                                                                                      solved);
+  FERMINET_CUDA_LAUNCH_CHECK();
   const double one = 1.0;
-  FERMINET_CUBLAS_CHECK(cublasDtrsmBatched(
-      ctx.cublas(), CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_UNIT,
-      dim, dim, &one, lu_ptrs, dim, inv_ptrs, dim, static_cast<int>(M_mats)));
-  FERMINET_CUBLAS_CHECK(cublasDtrsmBatched(
-      ctx.cublas(), CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
-      dim, dim, &one, lu_ptrs, dim, inv_ptrs, dim, static_cast<int>(M_mats)));
+  FERMINET_CUBLAS_CHECK(cublasDtrsmBatched(ctx.cublas(), CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N,
+                                           CUBLAS_DIAG_UNIT, dim, dim, &one, lu_ptrs, dim, inv_ptrs, dim,
+                                           static_cast<int>(M_mats)));
+  FERMINET_CUBLAS_CHECK(cublasDtrsmBatched(ctx.cublas(), CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N,
+                                           CUBLAS_DIAG_NON_UNIT, dim, dim, &one, lu_ptrs, dim, inv_ptrs, dim,
+                                           static_cast<int>(M_mats)));
   transpose(solved, d_Minv_f64, d_signs);
   se_check_cond_f64_kernel<<<static_cast<unsigned int>(M_mats), 256, 0, ctx.stream()>>>(
       M_mats, nn, d_M_f64, d_Minv_f64, d_signs, d_logdets, cond_limit, d_det_bad);
@@ -1444,11 +1578,12 @@ FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 static __global__ void se_reduce_walker_fallback_kernel(std::size_t B_c,
-                                                 std::size_t K,
-                                                 const std::uint8_t* det_bad,
-                                                 std::uint8_t* walker_fb_out) {
+                                                        std::size_t K,
+                                                        const std::uint8_t* det_bad,
+                                                        std::uint8_t* walker_fb_out) {
   const std::size_t w = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (w >= B_c) return;
+  if (w >= B_c)
+    return;
   std::uint8_t any = 0;
   for (std::size_t k = 0; k < K; ++k) {
     if (det_bad[w * K + k] != 0) {
@@ -1474,7 +1609,8 @@ __global__ void se_build_nj_pctx_upair_base_kernel(std::size_t B_c,
                                                    std::size_t up_offset = 0) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t pair_in = kPairFeatDim + 2 * d_u;
-  if (idx >= B_c * n_upairs * pair_in) return;
+  if (idx >= B_c * n_upairs * pair_in)
+    return;
   const std::size_t c = idx % pair_in;
   const std::size_t up_tot = idx / pair_in;
   if (c < kPairFeatDim) {
@@ -1511,16 +1647,19 @@ __global__ void se_base_jastrow_per_elec_kernel(std::size_t B_c,
                                                 double* j_tot_out,
                                                 double* j_e_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x);
-  if (b >= B_c) return;
+  if (b >= B_c)
+    return;
   const int tid = static_cast<int>(threadIdx.x);
 
   extern __shared__ double s_je[];
   __shared__ double s_w[4];
   const bool use_smem_je = (ne <= 256);
   if (use_smem_je) {
-    for (std::size_t e = static_cast<std::size_t>(tid); e < ne; e += 128) s_je[e] = 0.0;
+    for (std::size_t e = static_cast<std::size_t>(tid); e < ne; e += 128)
+      s_je[e] = 0.0;
   } else {
-    for (std::size_t e = static_cast<std::size_t>(tid); e < ne; e += 128) j_e_out[b * ne + e] = 0.0;
+    for (std::size_t e = static_cast<std::size_t>(tid); e < ne; e += 128)
+      j_e_out[b * ne + e] = 0.0;
   }
   __syncthreads();
 
@@ -1561,7 +1700,8 @@ __global__ void se_base_jastrow_per_elec_kernel(std::size_t B_c,
   }
 
   sum_tot = warp_sum_se<double>(sum_tot);
-  if ((tid & 31) == 0) s_w[tid >> 5] = sum_tot;
+  if ((tid & 31) == 0)
+    s_w[tid >> 5] = sum_tot;
   __syncthreads();
   if (tid == 0) {
     j_tot_out[b] = s_w[0] + s_w[1] + s_w[2] + s_w[3];
@@ -1585,7 +1725,8 @@ __global__ void se_gather_rows_by_idx_kernel(std::size_t n_rows,
                                              const T* src,
                                              T* dst) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= n_rows * cols) return;
+  if (idx >= n_rows * cols)
+    return;
   const std::size_t r = idx / cols;
   const std::size_t c = idx % cols;
   dst[idx] = src[static_cast<std::size_t>(src_indices[r]) * cols + c];
@@ -1632,7 +1773,8 @@ __global__ void se_build_da1e_and_envlr_e_kernel(std::size_t Q_c,
   const std::size_t mr_full = k_tot * rank;
   const std::size_t total_per_q = m1_act + mr_act;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= Q_c * total_per_q) return;
+  if (idx >= Q_c * total_per_q)
+    return;
 
   const std::size_t ql = idx / total_per_q;
   const std::size_t off = idx % total_per_q;
@@ -1658,8 +1800,7 @@ __global__ void se_build_da1e_and_envlr_e_kernel(std::size_t Q_c,
       ev = 0.0;
       for (std::size_t I = 0; I < na; ++I) {
         const std::size_t pm = I * m1_full + col_full;
-        ev = fma(static_cast<double>(pi[pm]),
-                 exp(-static_cast<double>(sig[pm]) * static_cast<double>(r_ae[I])), ev);
+        ev = fma(static_cast<double>(pi[pm]), exp(-static_cast<double>(sig[pm]) * static_cast<double>(r_ae[I])), ev);
       }
     }
     const T val = static_cast<T>(lv * ev);
@@ -1676,8 +1817,7 @@ __global__ void se_build_da1e_and_envlr_e_kernel(std::size_t Q_c,
       ev = 0.0;
       for (std::size_t I = 0; I < na; ++I) {
         const std::size_t pm = I * mr_full + col_full;
-        ev = fma(static_cast<double>(pi[pm]),
-                 exp(-static_cast<double>(sig[pm]) * static_cast<double>(r_ae[I])), ev);
+        ev = fma(static_cast<double>(pi[pm]), exp(-static_cast<double>(sig[pm]) * static_cast<double>(r_ae[I])), ev);
       }
     }
     env_lr_e_out[ql * mr_act + roff] = static_cast<T>(ev);
@@ -1720,7 +1860,8 @@ __global__ void se_pair_rbf_bias_jastrow_fused_kernel(std::size_t g0,
                                                       T* b_e_q_out,
                                                       double* j_tot_q_out) {
   const std::size_t g_loc = static_cast<std::size_t>(blockIdx.x);
-  if (g_loc >= G_c) return;
+  if (g_loc >= G_c)
+    return;
   const std::size_t g = g0 + g_loc;
   const std::size_t w_loc = static_cast<std::size_t>(d_group_walker[g]) - w0;
   const std::size_t e = static_cast<std::size_t>(d_group_elec[g]);
@@ -1790,14 +1931,14 @@ __global__ void se_pair_rbf_bias_jastrow_fused_kernel(std::size_t g0,
   const double a_anti = (add_simple_ee && p_ee_anti != nullptr) ? fabs(static_cast<double>(*p_ee_anti)) : 0.0;
   const double num_par = -kCuspPar3D * a_par * a_par;
   const double num_anti = -kCuspAnti3D * a_anti * a_anti;
-  const double j_base_excl =
-      (d_j_tot_base != nullptr ? d_j_tot_base[w_loc] : 0.0) -
-      (d_j_e_base != nullptr ? d_j_e_base[w_loc * ne + e] : 0.0);
+  const double j_base_excl = (d_j_tot_base != nullptr ? d_j_tot_base[w_loc] : 0.0) -
+                             (d_j_e_base != nullptr ? d_j_e_base[w_loc * ne + e] : 0.0);
 
   auto eval_pair_j = [&](std::size_t ql, std::size_t j, T rex, T rey, T rez, const T* u_m_ptr) -> double {
     T* b_dst = (h_tot > 0) ? (b_e_q_out + (ql * ne + j) * h_tot) : nullptr;
     if (j == e) {
-      for (std::size_t c = 0; c < h_tot; ++c) b_dst[c] = T(0);
+      for (std::size_t c = 0; c < h_tot; ++c)
+        b_dst[c] = T(0);
       return 0.0;
     }
     const T vx = s_R[3 * j + 0] - rex;
@@ -1901,7 +2042,8 @@ __global__ void se_pair_rbf_bias_jastrow_fused_kernel(std::size_t g0,
       j_lane += eval_pair_j(ql, j, rex, rey, rez, s_u_move);
     }
     j_lane = warp_sum_se<double>(j_lane);
-    if (lane == 0) s_j4[wid] = j_lane;
+    if (lane == 0)
+      s_j4[wid] = j_lane;
     __syncthreads();
     if (tid == 0 && j_tot_q_out != nullptr) {
       j_tot_q_out[ql] = j_base_excl + (s_j4[0] + s_j4[1] + s_j4[2] + s_j4[3]);
@@ -1950,7 +2092,8 @@ __global__ void se_build_move_pair_rbf_pctx_kernel(std::size_t Q_c,
                                                    T* pair_f_e_out,
                                                    T* pctx_e_out) {
   const std::size_t qj = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (qj >= Q_c * ne) return;
+  if (qj >= Q_c * ne)
+    return;
   const std::size_t ql = qj / ne;
   const std::size_t j = qj % ne;
   const std::size_t q = q0 + ql;
@@ -1962,9 +2105,11 @@ __global__ void se_build_move_pair_rbf_pctx_kernel(std::size_t Q_c,
   T* pf_dst = pair_f_e_out + qj * kPairFeatDim;
   T* pc_dst = nj_enabled ? (pctx_e_out + qj * pair_in) : nullptr;
   if (j == e) {
-    for (std::size_t c = 0; c < kPairFeatDim; ++c) pf_dst[c] = T(0);
+    for (std::size_t c = 0; c < kPairFeatDim; ++c)
+      pf_dst[c] = T(0);
     if (pc_dst != nullptr) {
-      for (std::size_t c = 0; c < pair_in; ++c) pc_dst[c] = T(0);
+      for (std::size_t c = 0; c < pair_in; ++c)
+        pc_dst[c] = T(0);
     }
     return;
   }
@@ -1978,10 +2123,13 @@ __global__ void se_build_move_pair_rbf_pctx_kernel(std::size_t Q_c,
   const std::size_t off = same ? 0 : kNumRbfPerSpin;
   T rbf[16];
   eval_rbf16_se<T>(u_sq, rbf);
-  for (std::size_t c = 0; c < kPairFeatDim; ++c) pf_dst[c] = T(0);
-  for (int m = 0; m < 16; ++m) pf_dst[off + static_cast<std::size_t>(m)] = rbf[m];
+  for (std::size_t c = 0; c < kPairFeatDim; ++c)
+    pf_dst[c] = T(0);
+  for (int m = 0; m < 16; ++m)
+    pf_dst[off + static_cast<std::size_t>(m)] = rbf[m];
   if (pc_dst != nullptr) {
-    for (std::size_t c = 0; c < kPairFeatDim; ++c) pc_dst[c] = pf_dst[c];
+    for (std::size_t c = 0; c < kPairFeatDim; ++c)
+      pc_dst[c] = pf_dst[c];
     const T* ue = d_u_ctx_q + ql * d_u;
     const T* uj = d_u_ctx_base + (w_loc * ne + j) * d_u;
     for (std::size_t c = 0; c < d_u; ++c) {
@@ -2014,7 +2162,8 @@ __global__ void se_reduce_move_jastrow_kernel(std::size_t Q_c,
                                               double* j_tot_q_out) {
   const std::size_t ql = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   const int lane = static_cast<int>(threadIdx.x & 31);
-  if (ql >= Q_c) return;
+  if (ql >= Q_c)
+    return;
   const std::size_t q = q0 + ql;
   const int g = d_move_group[q];
   const std::size_t w_loc = static_cast<std::size_t>(d_group_walker[g]) - w0;
@@ -2030,7 +2179,8 @@ __global__ void se_reduce_move_jastrow_kernel(std::size_t Q_c,
 
   double j_lane = 0.0;
   for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
-    if (j == e) continue;
+    if (j == e)
+      continue;
     const T* rj = d_R_c + (w_loc * ne + j) * 3;
     const T vx = rj[0] - rex;
     const T vy = rj[1] - rey;
@@ -2048,9 +2198,8 @@ __global__ void se_reduce_move_jastrow_kernel(std::size_t Q_c,
   }
   j_lane = warp_sum_se<double>(j_lane);
   if (lane == 0) {
-    const double base_excl =
-        (d_j_tot_base != nullptr ? d_j_tot_base[w_loc] : 0.0) -
-        (d_j_e_base != nullptr ? d_j_e_base[w_loc * ne + e] : 0.0);
+    const double base_excl = (d_j_tot_base != nullptr ? d_j_tot_base[w_loc] : 0.0) -
+                             (d_j_e_base != nullptr ? d_j_e_base[w_loc * ne + e] : 0.0);
     j_tot_q_out[ql] = base_excl + j_lane;
   }
 }
@@ -2082,7 +2231,8 @@ __global__ void se_l0_incr_attn_rmsnorm_kernel(std::size_t g0,
                                                const T* d_l0_S_base = nullptr,
                                                const T* d_l0_O_base = nullptr) {
   const std::size_t g_loc = static_cast<std::size_t>(blockIdx.x);
-  if (g_loc >= G_c) return;
+  if (g_loc >= G_c)
+    return;
   const std::size_t g = g0 + g_loc;
   const std::size_t w_loc = static_cast<std::size_t>(d_group_walker[g]) - w0;
   const std::size_t e = static_cast<std::size_t>(d_group_elec[g]);
@@ -2149,12 +2299,16 @@ __global__ void se_l0_incr_attn_rmsnorm_kernel(std::size_t g0,
   T* s_zn = s_zn_all + static_cast<std::size_t>(wid) * H;
 
   auto get_V = [&](std::size_t j, std::size_t c) -> T {
-    if constexpr (kCacheKV) return s_V[j * d_a + c];
-    else return qkv_w[j * l0_cols + 2 * d_qk + c];
+    if constexpr (kCacheKV)
+      return s_V[j * d_a + c];
+    else
+      return qkv_w[j * l0_cols + 2 * d_qk + c];
   };
   auto get_K = [&](std::size_t j, std::size_t c) -> T {
-    if constexpr (kCacheKV) return s_K[j * d_qk + c];
-    else return qkv_w[j * l0_cols + d_qk + c];
+    if constexpr (kCacheKV)
+      return s_K[j * d_qk + c];
+    else
+      return qkv_w[j * l0_cols + d_qk + c];
   };
 
   for (std::size_t i = static_cast<std::size_t>(wid); i < ne; i += 4) {
@@ -2202,7 +2356,8 @@ __global__ void se_l0_incr_attn_rmsnorm_kernel(std::size_t g0,
           for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
             if (j != e) {
               const T z = z_row[j];
-              if (z > m_ex) m_ex = z;
+              if (z > m_ex)
+                m_ex = z;
             }
           }
           m_ex = warp_max_se<T>(m_ex);
@@ -2230,11 +2385,13 @@ __global__ void se_l0_incr_attn_rmsnorm_kernel(std::size_t g0,
             if (sub_lane < v_dim) {
               const std::size_t vc = h * v_dim + sub_lane;
               for (std::size_t j = sub_id; j < ne; j += 2) {
-                if (j != e) acc = se_fma(s_w[j], get_V(j, vc), acc);
+                if (j != e)
+                  acc = se_fma(s_w[j], get_V(j, vc), acc);
               }
             }
             acc += __shfl_xor_sync(kFullMask, acc, 16);
-            if (sub_id == 0 && sub_lane < v_dim) s_O[h * v_dim + sub_lane] = acc;
+            if (sub_id == 0 && sub_lane < v_dim)
+              s_O[h * v_dim + sub_lane] = acc;
           } else if (v_dim == 64) {
             const std::size_t vc0 = h * 64 + static_cast<std::size_t>(lane);
             const std::size_t vc1 = vc0 + 32;
@@ -2253,7 +2410,8 @@ __global__ void se_l0_incr_attn_rmsnorm_kernel(std::size_t g0,
               const std::size_t vc = h * v_dim + d;
               T acc = T(0);
               for (std::size_t j = 0; j < ne; ++j) {
-                if (j != e) acc = se_fma(s_w[j], get_V(j, vc), acc);
+                if (j != e)
+                  acc = se_fma(s_w[j], get_V(j, vc), acc);
               }
               s_O[vc] = acc;
             }
@@ -2295,8 +2453,10 @@ __global__ void se_l0_incr_attn_rmsnorm_kernel(std::size_t g0,
               const T be = se_exp(zn - mn);
               const T av = se_fma(al, s_O[c], be * v_q[c]) / (al * s_S[h] + be);
               a_reg[rk] = av;
-              if (d_norm_a0_opt != nullptr) ms = se_fma(av, av, ms);
-              else dst[c] = av;
+              if (d_norm_a0_opt != nullptr)
+                ms = se_fma(av, av, ms);
+              else
+                dst[c] = av;
             }
           }
           if (d_norm_a0_opt != nullptr) {
@@ -2320,7 +2480,8 @@ __global__ void se_l0_incr_attn_rmsnorm_kernel(std::size_t g0,
             const T be = se_exp(zn - mn);
             const T av = se_fma(al, s_O[c], be * v_q[c]) / (al * s_S[h] + be);
             dst[c] = av;
-            if (d_norm_a0_opt != nullptr) ms = se_fma(av, av, ms);
+            if (d_norm_a0_opt != nullptr)
+              ms = se_fma(av, av, ms);
           }
           if (d_norm_a0_opt != nullptr) {
             const T sc = se_rsqrt(warp_sum_se<T>(ms) / static_cast<T>(d_a) + static_cast<T>(kRmsNormEps));
@@ -2349,12 +2510,15 @@ __global__ void se_l0_incr_attn_rmsnorm_kernel(std::size_t g0,
           for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
             T z = (j != e && h_tot > 0) ? d_b_e_q[(ql * ne + j) * h_tot + h] : T(0);
             if (j == e) {
-              for (std::size_t m = 0; m < qk_dim; ++m) z = se_fma(s_qi[hq + m], k_q[hq + m], z);
+              for (std::size_t m = 0; m < qk_dim; ++m)
+                z = se_fma(s_qi[hq + m], k_q[hq + m], z);
             } else {
-              for (std::size_t m = 0; m < qk_dim; ++m) z = se_fma(s_qi[hq + m], get_K(j, hq + m), z);
+              for (std::size_t m = 0; m < qk_dim; ++m)
+                z = se_fma(s_qi[hq + m], get_K(j, hq + m), z);
             }
             s_w[j] = z;
-            if (z > max_z) max_z = z;
+            if (z > max_z)
+              max_z = z;
           }
           max_z = warp_max_se<T>(max_z);
           T sum_e = T(0);
@@ -2381,7 +2545,8 @@ __global__ void se_l0_incr_attn_rmsnorm_kernel(std::size_t g0,
               }
             }
             acc += __shfl_xor_sync(kFullMask, acc, 16);
-            if (sub_id == 0 && sub_lane < v_dim) s_O[h * v_dim + sub_lane] = acc;
+            if (sub_id == 0 && sub_lane < v_dim)
+              s_O[h * v_dim + sub_lane] = acc;
           } else {
             for (std::size_t d = static_cast<std::size_t>(lane); d < v_dim; d += 32) {
               const std::size_t vc = h * v_dim + d;
@@ -2444,7 +2609,8 @@ __global__ void se_dense_attn_grouped_kernel(std::size_t g0,
                                              T* a_inout) {
   const std::size_t g_loc = static_cast<std::size_t>(blockIdx.x);
   const std::size_t h = static_cast<std::size_t>(blockIdx.y);
-  if (g_loc >= G_c || h >= H) return;
+  if (g_loc >= G_c || h >= H)
+    return;
 
   const std::size_t qk_dim = (kQkSpec > 0) ? static_cast<std::size_t>(kQkSpec) : qk_dim_rt;
   const std::size_t v_dim = (kVSpec > 0) ? static_cast<std::size_t>(kVSpec) : v_dim_rt;
@@ -2556,7 +2722,8 @@ __global__ void se_dense_attn_grouped_kernel(std::size_t g0,
       T qi_r[kQkSpec > 0 ? kQkSpec : 1];
       if constexpr (kQkSpec > 0) {
 #pragma unroll
-        for (int m = 0; m < kQkSpec; ++m) qi_r[m] = qa_i ? qa_i[m] + gwq_i[m] : gwq_i[m];
+        for (int m = 0; m < kQkSpec; ++m)
+          qi_r[m] = qa_i ? qa_i[m] + gwq_i[m] : gwq_i[m];
       }
 
       T max_z = se_neg_inf<T>();
@@ -2565,8 +2732,10 @@ __global__ void se_dense_attn_grouped_kernel(std::size_t g0,
         if constexpr (kSmemB) {
           z = s_B[i * ne + j];
         } else if (j != i) {
-          if (i == e) z = bq_glob ? bq_glob[j * h_tot + h_col] : T(0);
-          else if (j == e) z = bq_glob ? bq_glob[i * h_tot + h_col] : T(0);
+          if (i == e)
+            z = bq_glob ? bq_glob[j * h_tot + h_col] : T(0);
+          else if (j == e)
+            z = bq_glob ? bq_glob[i * h_tot + h_col] : T(0);
           else if (bu_w_glob != nullptr) {
             const std::size_t a = (i < j) ? i : j;
             const std::size_t b_e = (i < j) ? j : i;
@@ -2576,13 +2745,15 @@ __global__ void se_dense_attn_grouped_kernel(std::size_t g0,
         const T* kj = s_K + j * qk_dim;
         if constexpr (kQkSpec > 0) {
 #pragma unroll
-          for (int m = 0; m < kQkSpec; ++m) z = se_fma(qi_r[m], kj[m], z);
+          for (int m = 0; m < kQkSpec; ++m)
+            z = se_fma(qi_r[m], kj[m], z);
         } else {
           for (std::size_t m = 0; m < qk_dim; ++m)
             z = se_fma(qa_i ? qa_i[m] + gwq_i[m] : gwq_i[m], kj[m], z);
         }
         s_w[j] = z;
-        if (z > max_z) max_z = z;
+        if (z > max_z)
+          max_z = z;
       }
       max_z = warp_max_se<T>(max_z);
 
@@ -2608,12 +2779,10 @@ __global__ void se_dense_attn_grouped_kernel(std::size_t g0,
           const T w0 = s_w[j + 0], w1 = s_w[j + 1], w2 = s_w[j + 2], w3 = s_w[j + 3];
           acc0 = se_fma(w0, s_V[(j + 0) * 64 + d0],
                         se_fma(w1, s_V[(j + 1) * 64 + d0],
-                               se_fma(w2, s_V[(j + 2) * 64 + d0],
-                                      se_fma(w3, s_V[(j + 3) * 64 + d0], acc0))));
+                               se_fma(w2, s_V[(j + 2) * 64 + d0], se_fma(w3, s_V[(j + 3) * 64 + d0], acc0))));
           acc1 = se_fma(w0, s_V[(j + 0) * 64 + d1],
                         se_fma(w1, s_V[(j + 1) * 64 + d1],
-                               se_fma(w2, s_V[(j + 2) * 64 + d1],
-                                      se_fma(w3, s_V[(j + 3) * 64 + d1], acc1))));
+                               se_fma(w2, s_V[(j + 2) * 64 + d1], se_fma(w3, s_V[(j + 3) * 64 + d1], acc1))));
         }
         for (; j < ne; ++j) {
           const T wj = s_w[j];
@@ -2661,7 +2830,8 @@ __global__ void se_dense_attn_grouped_kernel(std::size_t g0,
       }
       __syncwarp();
     }
-    if (ql + 1 < q_end) __syncthreads();
+    if (ql + 1 < q_end)
+      __syncthreads();
   }
 }
 
@@ -2690,7 +2860,8 @@ __global__ __launch_bounds__(256, std::is_same_v<T, float> ? 4 : 2) void se_dens
     T* a_inout) {
   const std::size_t h = static_cast<std::size_t>(blockIdx.x);
   const std::size_t wt = static_cast<std::size_t>(blockIdx.y);
-  if (wt >= N_wtiles || h >= H) return;
+  if (wt >= N_wtiles || h >= H)
+    return;
 
   constexpr int kRows = std::is_same_v<T, float> ? 4 : 2;
   const std::size_t w_loc = static_cast<std::size_t>(d_wt_wloc[wt]);
@@ -2784,7 +2955,8 @@ __global__ __launch_bounds__(256, std::is_same_v<T, float> ? 4 : 2) void se_dens
     T* a_ql = a_inout + ql * ne * d_a + h * 16;
 
     for (std::size_t i0 = 0; i0 < ne; i0 += static_cast<std::size_t>(kRows)) {
-      const int n_r = static_cast<int>((ne - i0 < static_cast<std::size_t>(kRows)) ? (ne - i0) : static_cast<std::size_t>(kRows));
+      const int n_r =
+          static_cast<int>((ne - i0 < static_cast<std::size_t>(kRows)) ? (ne - i0) : static_cast<std::size_t>(kRows));
 
       // 1. Coalesced cooperative load of `Q_tot[i0..i0+n_r-1, 0..7]` into `s_q`!
       if (lane < n_r * 8) {
@@ -2804,24 +2976,33 @@ __global__ __launch_bounds__(256, std::is_same_v<T, float> ? 4 : 2) void se_dens
         if constexpr (std::is_same_v<T, float>) {
           const float4 q03 = *reinterpret_cast<const float4*>(s_q + r * 8);
           const float4 q47 = *reinterpret_cast<const float4*>(s_q + r * 8 + 4);
-          qi[0] = q03.x; qi[1] = q03.y; qi[2] = q03.z; qi[3] = q03.w;
-          qi[4] = q47.x; qi[5] = q47.y; qi[6] = q47.z; qi[7] = q47.w;
+          qi[0] = q03.x;
+          qi[1] = q03.y;
+          qi[2] = q03.z;
+          qi[3] = q03.w;
+          qi[4] = q47.x;
+          qi[5] = q47.y;
+          qi[6] = q47.z;
+          qi[7] = q47.w;
         } else {
 #pragma unroll
-          for (int m = 0; m < 8; ++m) qi[m] = s_q[r * 8 + m];
+          for (int m = 0; m < 8; ++m)
+            qi[m] = s_q[r * 8 + m];
         }
         const T b_ie = (bq != nullptr && i != e) ? bq[i * h_tot + h_col] : T(0);
         T z0 = se_neg_inf<T>();
         if (v0) {
           z0 = (i == e) ? bq_j0 : ((j0 == e) ? b_ie : s_B[(i << 6) + j0]);
 #pragma unroll
-          for (int m = 0; m < 8; ++m) z0 = se_fma(qi[m], kj0[m], z0);
+          for (int m = 0; m < 8; ++m)
+            z0 = se_fma(qi[m], kj0[m], z0);
         }
         T z1 = se_neg_inf<T>();
         if (v1) {
           z1 = (i == e) ? bq_j1 : ((j1 == e) ? b_ie : s_B[(i << 6) + j1]);
 #pragma unroll
-          for (int m = 0; m < 8; ++m) z1 = se_fma(qi[m], kj1[m], z1);
+          for (int m = 0; m < 8; ++m)
+            z1 = se_fma(qi[m], kj1[m], z1);
         }
         const T max_z = warp_max_se<T>(se_fmax(z0, z1));
         const T e0 = v0 ? se_exp(z0 - max_z) : T(0);
@@ -2901,7 +3082,8 @@ __global__ __launch_bounds__(256, std::is_same_v<T, float> ? 4 : 2) void se_dens
               acc = fmaf(fw.w, s_V[(j + 3) * 16 + d_lane], acc);
             }
             acc += __shfl_xor_sync(kFullMask, acc, 16);
-            if (sub_id == 0) a_ql[(i0 + static_cast<std::size_t>(r)) * d_a + d_lane] += acc;
+            if (sub_id == 0)
+              a_ql[(i0 + static_cast<std::size_t>(r)) * d_a + d_lane] += acc;
           }
         }
       } else {
@@ -2933,7 +3115,8 @@ __global__ __launch_bounds__(256, std::is_same_v<T, float> ? 4 : 2) void se_dens
             acc = fma(dw.y, s_V[(j + 1) * 16 + d_lane], acc);
           }
           acc += __shfl_xor_sync(kFullMask, acc, 16);
-          if (sub_id == 0) a_ql[i0 * d_a + d_lane] += acc;
+          if (sub_id == 0)
+            a_ql[i0 * d_a + d_lane] += acc;
         }
       }
       __syncwarp();
@@ -2947,27 +3130,27 @@ __global__ __launch_bounds__(256, std::is_same_v<T, float> ? 4 : 2) void se_dens
 // `kRows = 4` (FP32) / `2` (FP64) register tiling, and 100% 8-warp utilization even for `SE-MH` (`n_q == 1`)
 // and `SE-MTM` (`n_q <= 4`) by parallelizing warps over `(ql, row_tile)`!
 template <typename T>
-__global__ __launch_bounds__(256, 2) void se_dense_attn_walker_8x64_kernel(
-    std::size_t N_wtiles,
-    std::size_t q0,
-    std::size_t ne,
-    std::size_t H,
-    std::size_t h_tot,
-    std::size_t bias_col0,
-    const int* d_wt_wloc,
-    const int* d_wt_qstart,
-    const int* d_wt_qend,
-    const int* d_group_elec,
-    const int* d_move_group,
-    const T* d_dn_qkvga_base,
-    const T* d_b_u_all_base,
-    const T* d_dn_qkvga_q,
-    const T* d_b_e_q,
-    const T* d_qa_q,
-    T* a_inout) {
+__global__ __launch_bounds__(256, 2) void se_dense_attn_walker_8x64_kernel(std::size_t N_wtiles,
+                                                                           std::size_t q0,
+                                                                           std::size_t ne,
+                                                                           std::size_t H,
+                                                                           std::size_t h_tot,
+                                                                           std::size_t bias_col0,
+                                                                           const int* d_wt_wloc,
+                                                                           const int* d_wt_qstart,
+                                                                           const int* d_wt_qend,
+                                                                           const int* d_group_elec,
+                                                                           const int* d_move_group,
+                                                                           const T* d_dn_qkvga_base,
+                                                                           const T* d_b_u_all_base,
+                                                                           const T* d_dn_qkvga_q,
+                                                                           const T* d_b_e_q,
+                                                                           const T* d_qa_q,
+                                                                           T* a_inout) {
   const std::size_t h = static_cast<std::size_t>(blockIdx.x);
   const std::size_t wt = static_cast<std::size_t>(blockIdx.y);
-  if (wt >= N_wtiles || h >= H) return;
+  if (wt >= N_wtiles || h >= H)
+    return;
 
   constexpr int kRows = std::is_same_v<T, float> ? 4 : 2;
   constexpr std::size_t kVStride = 65;  // Padded -> 0 bank conflicts on 32-lane col access!
@@ -3071,10 +3254,9 @@ __global__ __launch_bounds__(256, 2) void se_dense_attn_walker_8x64_kernel(
     const std::size_t ne_r4 = (ne + 3u) & ~std::size_t(3);
     const std::size_t ne_r2 = (ne + 1u) & ~std::size_t(1);
 
-    for (std::size_t i0 = static_cast<std::size_t>(wid) * kRows; i0 < ne;
-         i0 += static_cast<std::size_t>(8 * kRows)) {
-      const int n_r = static_cast<int>((ne - i0 < static_cast<std::size_t>(kRows)) ? (ne - i0)
-                                                                                   : static_cast<std::size_t>(kRows));
+    for (std::size_t i0 = static_cast<std::size_t>(wid) * kRows; i0 < ne; i0 += static_cast<std::size_t>(8 * kRows)) {
+      const int n_r =
+          static_cast<int>((ne - i0 < static_cast<std::size_t>(kRows)) ? (ne - i0) : static_cast<std::size_t>(kRows));
       if (lane < n_r * 8) {
         const int r = lane >> 3;
         const int m = lane & 7;
@@ -3089,23 +3271,32 @@ __global__ __launch_bounds__(256, 2) void se_dense_attn_walker_8x64_kernel(
         if constexpr (std::is_same_v<T, float>) {
           const float4 q03 = *reinterpret_cast<const float4*>(s_q + r * 8);
           const float4 q47 = *reinterpret_cast<const float4*>(s_q + r * 8 + 4);
-          qi[0] = q03.x; qi[1] = q03.y; qi[2] = q03.z; qi[3] = q03.w;
-          qi[4] = q47.x; qi[5] = q47.y; qi[6] = q47.z; qi[7] = q47.w;
+          qi[0] = q03.x;
+          qi[1] = q03.y;
+          qi[2] = q03.z;
+          qi[3] = q03.w;
+          qi[4] = q47.x;
+          qi[5] = q47.y;
+          qi[6] = q47.z;
+          qi[7] = q47.w;
         } else {
 #pragma unroll
-          for (int m = 0; m < 8; ++m) qi[m] = s_q[r * 8 + m];
+          for (int m = 0; m < 8; ++m)
+            qi[m] = s_q[r * 8 + m];
         }
         T z0 = se_neg_inf<T>();
         if (v0) {
           z0 = s_B[(i << 6) + j0];
 #pragma unroll
-          for (int m = 0; m < 8; ++m) z0 = se_fma(qi[m], kj0[m], z0);
+          for (int m = 0; m < 8; ++m)
+            z0 = se_fma(qi[m], kj0[m], z0);
         }
         T z1 = se_neg_inf<T>();
         if (v1) {
           z1 = s_B[(i << 6) + j1];
 #pragma unroll
-          for (int m = 0; m < 8; ++m) z1 = se_fma(qi[m], kj1[m], z1);
+          for (int m = 0; m < 8; ++m)
+            z1 = se_fma(qi[m], kj1[m], z1);
         }
         const T max_z = warp_max_se<T>(se_fmax(z0, z1));
         const T e0 = v0 ? se_exp(z0 - max_z) : T(0);
@@ -3147,10 +3338,14 @@ __global__ __launch_bounds__(256, 2) void se_dense_attn_walker_8x64_kernel(
             a3_0 = fmaf(fw3.x, v0_0, fmaf(fw3.y, v1_0, fmaf(fw3.z, v2_0, fmaf(fw3.w, v3_0, a3_0))));
             a3_1 = fmaf(fw3.x, v0_1, fmaf(fw3.y, v1_1, fmaf(fw3.z, v2_1, fmaf(fw3.w, v3_1, a3_1))));
           }
-          a_ql[(i0 + 0) * d_a + d0] += a0_0; a_ql[(i0 + 0) * d_a + d1] += a0_1;
-          a_ql[(i0 + 1) * d_a + d0] += a1_0; a_ql[(i0 + 1) * d_a + d1] += a1_1;
-          a_ql[(i0 + 2) * d_a + d0] += a2_0; a_ql[(i0 + 2) * d_a + d1] += a2_1;
-          a_ql[(i0 + 3) * d_a + d0] += a3_0; a_ql[(i0 + 3) * d_a + d1] += a3_1;
+          a_ql[(i0 + 0) * d_a + d0] += a0_0;
+          a_ql[(i0 + 0) * d_a + d1] += a0_1;
+          a_ql[(i0 + 1) * d_a + d0] += a1_0;
+          a_ql[(i0 + 1) * d_a + d1] += a1_1;
+          a_ql[(i0 + 2) * d_a + d0] += a2_0;
+          a_ql[(i0 + 2) * d_a + d1] += a2_1;
+          a_ql[(i0 + 3) * d_a + d0] += a3_0;
+          a_ql[(i0 + 3) * d_a + d1] += a3_1;
         } else {
           for (int r = 0; r < n_r; ++r) {
             float a0 = 0.0f, a1 = 0.0f;
@@ -3159,12 +3354,10 @@ __global__ __launch_bounds__(256, 2) void se_dense_attn_walker_8x64_kernel(
               const float4 fw = *reinterpret_cast<const float4*>(wr + j);
               a0 = fmaf(fw.x, s_V[(j + 0) * kVStride + d0],
                         fmaf(fw.y, s_V[(j + 1) * kVStride + d0],
-                             fmaf(fw.z, s_V[(j + 2) * kVStride + d0],
-                                  fmaf(fw.w, s_V[(j + 3) * kVStride + d0], a0))));
+                             fmaf(fw.z, s_V[(j + 2) * kVStride + d0], fmaf(fw.w, s_V[(j + 3) * kVStride + d0], a0))));
               a1 = fmaf(fw.x, s_V[(j + 0) * kVStride + d1],
                         fmaf(fw.y, s_V[(j + 1) * kVStride + d1],
-                             fmaf(fw.z, s_V[(j + 2) * kVStride + d1],
-                                  fmaf(fw.w, s_V[(j + 3) * kVStride + d1], a1))));
+                             fmaf(fw.z, s_V[(j + 2) * kVStride + d1], fmaf(fw.w, s_V[(j + 3) * kVStride + d1], a1))));
             }
             a_ql[(i0 + static_cast<std::size_t>(r)) * d_a + d0] += a0;
             a_ql[(i0 + static_cast<std::size_t>(r)) * d_a + d1] += a1;
@@ -3187,8 +3380,10 @@ __global__ __launch_bounds__(256, 2) void se_dense_attn_walker_8x64_kernel(
             a1_0 = fma(dw1.x, v0_0, fma(dw1.y, v1_0, a1_0));
             a1_1 = fma(dw1.x, v0_1, fma(dw1.y, v1_1, a1_1));
           }
-          a_ql[(i0 + 0) * d_a + d0] += a0_0; a_ql[(i0 + 0) * d_a + d1] += a0_1;
-          a_ql[(i0 + 1) * d_a + d0] += a1_0; a_ql[(i0 + 1) * d_a + d1] += a1_1;
+          a_ql[(i0 + 0) * d_a + d0] += a0_0;
+          a_ql[(i0 + 0) * d_a + d1] += a0_1;
+          a_ql[(i0 + 1) * d_a + d0] += a1_0;
+          a_ql[(i0 + 1) * d_a + d1] += a1_1;
         } else {
           double a0 = 0.0, a1 = 0.0;
           for (std::size_t j = 0; j < ne_r2; j += 2) {
@@ -3261,8 +3456,8 @@ __global__ __launch_bounds__(256, 2) void se_dense_attn_walker_8x64_kernel(
     T* a_ql = a_inout + ql * ne * d_a + h * 64;
 
     for (std::size_t i0 = i_begin; i0 < i_end; i0 += static_cast<std::size_t>(kRows)) {
-      const int n_r = static_cast<int>((ne - i0 < static_cast<std::size_t>(kRows)) ? (ne - i0)
-                                                                                   : static_cast<std::size_t>(kRows));
+      const int n_r =
+          static_cast<int>((ne - i0 < static_cast<std::size_t>(kRows)) ? (ne - i0) : static_cast<std::size_t>(kRows));
       if (lane < n_r * 8) {
         const int r = lane >> 3;
         const int m = lane & 7;
@@ -3278,24 +3473,33 @@ __global__ __launch_bounds__(256, 2) void se_dense_attn_walker_8x64_kernel(
         if constexpr (std::is_same_v<T, float>) {
           const float4 q03 = *reinterpret_cast<const float4*>(s_q + r * 8);
           const float4 q47 = *reinterpret_cast<const float4*>(s_q + r * 8 + 4);
-          qi[0] = q03.x; qi[1] = q03.y; qi[2] = q03.z; qi[3] = q03.w;
-          qi[4] = q47.x; qi[5] = q47.y; qi[6] = q47.z; qi[7] = q47.w;
+          qi[0] = q03.x;
+          qi[1] = q03.y;
+          qi[2] = q03.z;
+          qi[3] = q03.w;
+          qi[4] = q47.x;
+          qi[5] = q47.y;
+          qi[6] = q47.z;
+          qi[7] = q47.w;
         } else {
 #pragma unroll
-          for (int m = 0; m < 8; ++m) qi[m] = s_q[r * 8 + m];
+          for (int m = 0; m < 8; ++m)
+            qi[m] = s_q[r * 8 + m];
         }
         const T b_ie = (bq != nullptr && i != e) ? bq[i * h_tot + h_col] : T(0);
         T z0 = se_neg_inf<T>();
         if (v0) {
           z0 = (i == e) ? bq_j0 : ((j0 == e) ? b_ie : s_B[(i << 6) + j0]);
 #pragma unroll
-          for (int m = 0; m < 8; ++m) z0 = se_fma(qi[m], kj0[m], z0);
+          for (int m = 0; m < 8; ++m)
+            z0 = se_fma(qi[m], kj0[m], z0);
         }
         T z1 = se_neg_inf<T>();
         if (v1) {
           z1 = (i == e) ? bq_j1 : ((j1 == e) ? b_ie : s_B[(i << 6) + j1]);
 #pragma unroll
-          for (int m = 0; m < 8; ++m) z1 = se_fma(qi[m], kj1[m], z1);
+          for (int m = 0; m < 8; ++m)
+            z1 = se_fma(qi[m], kj1[m], z1);
         }
         const T max_z = warp_max_se<T>(se_fmax(z0, z1));
         const T e0 = v0 ? se_exp(z0 - max_z) : T(0);
@@ -3351,10 +3555,14 @@ __global__ __launch_bounds__(256, 2) void se_dense_attn_walker_8x64_kernel(
             a3_0 = fmaf(fw3.x, v0_0, fmaf(fw3.y, v1_0, fmaf(fw3.z, v2_0, fmaf(fw3.w, v3_0, a3_0))));
             a3_1 = fmaf(fw3.x, v0_1, fmaf(fw3.y, v1_1, fmaf(fw3.z, v2_1, fmaf(fw3.w, v3_1, a3_1))));
           }
-          a_ql[(i0 + 0) * d_a + d0] += a0_0; a_ql[(i0 + 0) * d_a + d1] += a0_1;
-          a_ql[(i0 + 1) * d_a + d0] += a1_0; a_ql[(i0 + 1) * d_a + d1] += a1_1;
-          a_ql[(i0 + 2) * d_a + d0] += a2_0; a_ql[(i0 + 2) * d_a + d1] += a2_1;
-          a_ql[(i0 + 3) * d_a + d0] += a3_0; a_ql[(i0 + 3) * d_a + d1] += a3_1;
+          a_ql[(i0 + 0) * d_a + d0] += a0_0;
+          a_ql[(i0 + 0) * d_a + d1] += a0_1;
+          a_ql[(i0 + 1) * d_a + d0] += a1_0;
+          a_ql[(i0 + 1) * d_a + d1] += a1_1;
+          a_ql[(i0 + 2) * d_a + d0] += a2_0;
+          a_ql[(i0 + 2) * d_a + d1] += a2_1;
+          a_ql[(i0 + 3) * d_a + d0] += a3_0;
+          a_ql[(i0 + 3) * d_a + d1] += a3_1;
         } else {
           for (int r = 0; r < n_r; ++r) {
             float a0 = s_we[r] * v_e_d0;
@@ -3364,12 +3572,10 @@ __global__ __launch_bounds__(256, 2) void se_dense_attn_walker_8x64_kernel(
               const float4 fw = *reinterpret_cast<const float4*>(wr + j);
               a0 = fmaf(fw.x, s_V[(j + 0) * kVStride + d0],
                         fmaf(fw.y, s_V[(j + 1) * kVStride + d0],
-                             fmaf(fw.z, s_V[(j + 2) * kVStride + d0],
-                                  fmaf(fw.w, s_V[(j + 3) * kVStride + d0], a0))));
+                             fmaf(fw.z, s_V[(j + 2) * kVStride + d0], fmaf(fw.w, s_V[(j + 3) * kVStride + d0], a0))));
               a1 = fmaf(fw.x, s_V[(j + 0) * kVStride + d1],
                         fmaf(fw.y, s_V[(j + 1) * kVStride + d1],
-                             fmaf(fw.z, s_V[(j + 2) * kVStride + d1],
-                                  fmaf(fw.w, s_V[(j + 3) * kVStride + d1], a1))));
+                             fmaf(fw.z, s_V[(j + 2) * kVStride + d1], fmaf(fw.w, s_V[(j + 3) * kVStride + d1], a1))));
             }
             a_ql[(i0 + static_cast<std::size_t>(r)) * d_a + d0] += a0;
             a_ql[(i0 + static_cast<std::size_t>(r)) * d_a + d1] += a1;
@@ -3393,8 +3599,10 @@ __global__ __launch_bounds__(256, 2) void se_dense_attn_walker_8x64_kernel(
             a1_0 = fma(dw1.x, v0_0, fma(dw1.y, v1_0, a1_0));
             a1_1 = fma(dw1.x, v0_1, fma(dw1.y, v1_1, a1_1));
           }
-          a_ql[(i0 + 0) * d_a + d0] += a0_0; a_ql[(i0 + 0) * d_a + d1] += a0_1;
-          a_ql[(i0 + 1) * d_a + d0] += a1_0; a_ql[(i0 + 1) * d_a + d1] += a1_1;
+          a_ql[(i0 + 0) * d_a + d0] += a0_0;
+          a_ql[(i0 + 0) * d_a + d1] += a0_1;
+          a_ql[(i0 + 1) * d_a + d0] += a1_0;
+          a_ql[(i0 + 1) * d_a + d1] += a1_1;
         } else {
           double a0 = s_we[0] * v_e_d0;
           double a1 = s_we[0] * v_e_d1;
@@ -3416,27 +3624,27 @@ __global__ __launch_bounds__(256, 2) void se_dense_attn_walker_8x64_kernel(
 // Keeps full `s_B[ne * ne]` in SMEM (zero `upair_index_se` global reads!) and caches `s_V_lo` (`32` cols)
 // or full `s_V` (`64` cols when `kFullV`) in padded SMEM (`33`/`65` stride -> ZERO bank conflicts!).
 template <typename T, bool kFullV>
-__global__ __launch_bounds__(256) void se_dense_attn_walker_8x64_ne128_kernel(
-    std::size_t N_wtiles,
-    std::size_t q0,
-    std::size_t ne,
-    std::size_t H,
-    std::size_t h_tot,
-    std::size_t bias_col0,
-    const int* d_wt_wloc,
-    const int* d_wt_qstart,
-    const int* d_wt_qend,
-    const int* d_group_elec,
-    const int* d_move_group,
-    const T* d_dn_qkvga_base,
-    const T* d_b_u_all_base,
-    const T* d_dn_qkvga_q,
-    const T* d_b_e_q,
-    const T* d_qa_q,
-    T* a_inout) {
+__global__ __launch_bounds__(256) void se_dense_attn_walker_8x64_ne128_kernel(std::size_t N_wtiles,
+                                                                              std::size_t q0,
+                                                                              std::size_t ne,
+                                                                              std::size_t H,
+                                                                              std::size_t h_tot,
+                                                                              std::size_t bias_col0,
+                                                                              const int* d_wt_wloc,
+                                                                              const int* d_wt_qstart,
+                                                                              const int* d_wt_qend,
+                                                                              const int* d_group_elec,
+                                                                              const int* d_move_group,
+                                                                              const T* d_dn_qkvga_base,
+                                                                              const T* d_b_u_all_base,
+                                                                              const T* d_dn_qkvga_q,
+                                                                              const T* d_b_e_q,
+                                                                              const T* d_qa_q,
+                                                                              T* a_inout) {
   const std::size_t h = static_cast<std::size_t>(blockIdx.x);
   const std::size_t wt = static_cast<std::size_t>(blockIdx.y);
-  if (wt >= N_wtiles || h >= H) return;
+  if (wt >= N_wtiles || h >= H)
+    return;
 
   const std::size_t w_loc = static_cast<std::size_t>(d_wt_wloc[wt]);
   const std::size_t q_start = static_cast<std::size_t>(d_wt_qstart[wt]);
@@ -3547,7 +3755,8 @@ __global__ __launch_bounds__(256) void se_dense_attn_walker_8x64_ne128_kernel(
       const T* qai = qa_ql + i * d_qk;
       const T* gwqi = (i == e) ? (q_row + h * 8) : (s_gWq + i * 8);
 #pragma unroll
-      for (int m = 0; m < 8; ++m) qi[m] = qai[m] + gwqi[m];
+      for (int m = 0; m < 8; ++m)
+        qi[m] = qai[m] + gwqi[m];
 
       const T b_ie = (bq != nullptr && i != e) ? bq[i * h_tot + h_col] : T(0);
       const T* bi_row = s_B + i * ne;
@@ -3555,22 +3764,26 @@ __global__ __launch_bounds__(256) void se_dense_attn_walker_8x64_ne128_kernel(
       if (v0) {
         z0 = (i == e) ? bq0 : ((j0 == e) ? b_ie : bi_row[j0]);
 #pragma unroll
-        for (int m = 0; m < 8; ++m) z0 = se_fma(qi[m], k0[m], z0);
+        for (int m = 0; m < 8; ++m)
+          z0 = se_fma(qi[m], k0[m], z0);
       }
       if (v1) {
         z1 = (i == e) ? bq1 : ((j1 == e) ? b_ie : bi_row[j1]);
 #pragma unroll
-        for (int m = 0; m < 8; ++m) z1 = se_fma(qi[m], k1[m], z1);
+        for (int m = 0; m < 8; ++m)
+          z1 = se_fma(qi[m], k1[m], z1);
       }
       if (v2) {
         z2 = (i == e) ? bq2 : ((j2 == e) ? b_ie : bi_row[j2]);
 #pragma unroll
-        for (int m = 0; m < 8; ++m) z2 = se_fma(qi[m], k2[m], z2);
+        for (int m = 0; m < 8; ++m)
+          z2 = se_fma(qi[m], k2[m], z2);
       }
       if (v3) {
         z3 = (i == e) ? bq3 : ((j3 == e) ? b_ie : bi_row[j3]);
 #pragma unroll
-        for (int m = 0; m < 8; ++m) z3 = se_fma(qi[m], k3[m], z3);
+        for (int m = 0; m < 8; ++m)
+          z3 = se_fma(qi[m], k3[m], z3);
       }
       const T max_z = warp_max_se<T>(se_fmax(se_fmax(z0, z1), se_fmax(z2, z3)));
       const T e0 = v0 ? se_exp(z0 - max_z) : T(0);
@@ -3578,10 +3791,14 @@ __global__ __launch_bounds__(256) void se_dense_attn_walker_8x64_ne128_kernel(
       const T e2 = v2 ? se_exp(z2 - max_z) : T(0);
       const T e3 = v3 ? se_exp(z3 - max_z) : T(0);
       const T inv_s = T(1) / warp_sum_se<T>((e0 + e1) + (e2 + e3));
-      if (v0) s_w[j0] = e0 * inv_s;
-      if (v1) s_w[j1] = e1 * inv_s;
-      if (v2) s_w[j2] = e2 * inv_s;
-      if (v3) s_w[j3] = e3 * inv_s;
+      if (v0)
+        s_w[j0] = e0 * inv_s;
+      if (v1)
+        s_w[j1] = e1 * inv_s;
+      if (v2)
+        s_w[j2] = e2 * inv_s;
+      if (v3)
+        s_w[j3] = e3 * inv_s;
       __syncwarp();
 
       const T we = s_w[e];
@@ -3589,7 +3806,8 @@ __global__ __launch_bounds__(256) void se_dense_attn_walker_8x64_ne128_kernel(
       T acc1 = we * v_e1;
       const T* vh_glob = base_w + 2 * d_qk + h * 64 + d1;
       for (std::size_t j = 0; j < ne; ++j) {
-        if (j == e) continue;
+        if (j == e)
+          continue;
         const T wj = s_w[j];
         acc0 = se_fma(wj, s_V[j * kVStride + d0], acc0);
         if constexpr (kFullV) {
@@ -3626,15 +3844,16 @@ __global__ void se_dense_mlp_res_rmsnorm_kernel(std::size_t Q_c,
                                                 T* a_inout) {
   const std::size_t qi = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   const int lane = static_cast<int>(threadIdx.x & 31);
-  if (qi >= Q_c * ne) return;
+  if (qi >= Q_c * ne)
+    return;
   const std::size_t ql = qi / ne;
   const std::size_t i = qi % ne;
   const int g = d_move_group[q0 + ql];
   const std::size_t w_loc = static_cast<std::size_t>(d_group_walker[g]) - w0;
   const std::size_t e = static_cast<std::size_t>(d_group_elec[g]);
 
-  const T* ga_ptr = (i == e) ? (d_dn_qkvga_q + ql * dn_cols + ga_off)
-                             : (d_dn_qkvga_base + (w_loc * ne + i) * dn_cols + ga_off);
+  const T* ga_ptr =
+      (i == e) ? (d_dn_qkvga_q + ql * dn_cols + ga_off) : (d_dn_qkvga_base + (w_loc * ne + i) * dn_cols + ga_off);
   const T* ha_ptr = d_H_a + qi * d_a;
   T* a_ptr = a_inout + qi * d_a;
 
@@ -3647,8 +3866,10 @@ __global__ void se_dense_mlp_res_rmsnorm_kernel(std::size_t Q_c,
       if (c < d_a) {
         const T pre = a_ptr[c] + se_tanh(ha_ptr[c] + ga_ptr[c] + d_b_a[c]);
         pre_r[k] = pre;
-        if (d_norm_a_opt != nullptr) ms = se_fma(pre, pre, ms);
-        else a_ptr[c] = pre;
+        if (d_norm_a_opt != nullptr)
+          ms = se_fma(pre, pre, ms);
+        else
+          a_ptr[c] = pre;
       }
     }
     if (d_norm_a_opt != nullptr) {
@@ -3666,7 +3887,8 @@ __global__ void se_dense_mlp_res_rmsnorm_kernel(std::size_t Q_c,
     for (std::size_t c = static_cast<std::size_t>(lane); c < d_a; c += 32) {
       const T pre = a_ptr[c] + se_tanh(ha_ptr[c] + ga_ptr[c] + d_b_a[c]);
       a_ptr[c] = pre;
-      if (d_norm_a_opt != nullptr) ms = se_fma(pre, pre, ms);
+      if (d_norm_a_opt != nullptr)
+        ms = se_fma(pre, pre, ms);
     }
     if (d_norm_a_opt != nullptr) {
       const T sc = se_rsqrt(warp_sum_se<T>(ms) / static_cast<T>(d_a) + static_cast<T>(kRmsNormEps));
@@ -3700,10 +3922,10 @@ __device__ __forceinline__ void se_warp_lu_slogdet_guard(int dim,
     if (!inv_isfinite(cval)) {
       nonfinite = 1;
     } else {
-      const MagT av = std::is_same_v<InvT, SeDf64>
-                          ? static_cast<MagT>(inv_abs_f32(cval))
-                          : static_cast<MagT>(inv_abs_f64(cval));
-      if (av > max_c) max_c = av;
+      const MagT av =
+          std::is_same_v<InvT, SeDf64> ? static_cast<MagT>(inv_abs_f32(cval)) : static_cast<MagT>(inv_abs_f64(cval));
+      if (av > max_c)
+        max_c = av;
     }
   }
   const bool any_nonfinite = (__ballot_sync(kFullMask, nonfinite != 0) != 0);
@@ -3725,11 +3947,9 @@ __device__ __forceinline__ void se_warp_lu_slogdet_guard(int dim,
     int my_row = p;
     for (int r = p + lane; r < dim; r += 32) {
       const InvT cval = s_C[r * dim + p];
-      const MagT v = inv_isfinite(cval)
-                         ? (std::is_same_v<InvT, SeDf64>
-                                ? static_cast<MagT>(inv_abs_f32(cval))
-                                : static_cast<MagT>(inv_abs_f64(cval)))
-                         : MagT(-1);
+      const MagT v = inv_isfinite(cval) ? (std::is_same_v<InvT, SeDf64> ? static_cast<MagT>(inv_abs_f32(cval))
+                                                                        : static_cast<MagT>(inv_abs_f64(cval)))
+                                        : MagT(-1);
       if (v > my_abs) {
         my_abs = v;
         my_row = r;
@@ -3751,7 +3971,8 @@ __device__ __forceinline__ void se_warp_lu_slogdet_guard(int dim,
       min_piv = MagT(0);
       break;
     }
-    if (my_abs < min_piv) min_piv = my_abs;
+    if (my_abs < min_piv)
+      min_piv = my_abs;
     if (my_row != p) {
       sgn = -sgn;
       for (int c = p + lane; c < dim; c += 32) {
@@ -3762,7 +3983,8 @@ __device__ __forceinline__ void se_warp_lu_slogdet_guard(int dim,
       __syncwarp();
     }
     const InvT piv = s_C[p * dim + p];
-    if (inv_is_neg(piv)) sgn = -sgn;
+    if (inv_is_neg(piv))
+      sgn = -sgn;
     if (lane == 0) {
       log_prod *= inv_abs_f64(piv);
       if (log_prod < 1.0e-100 || log_prod > 1.0e100) {
@@ -3867,7 +4089,8 @@ __global__ __launch_bounds__(256, std::is_same_v<T, float> ? 4 : 3) void se_rank
     double* logdets_q_out) {
   const std::size_t k = static_cast<std::size_t>(blockIdx.x);
   const std::size_t wt = static_cast<std::size_t>(blockIdx.y);
-  if (wt >= N_wtiles || k >= K) return;
+  if (wt >= N_wtiles || k >= K)
+    return;
 
   const std::size_t w_loc = static_cast<std::size_t>(d_wt_wloc[wt]);
   const std::size_t q_start = static_cast<std::size_t>(d_wt_qstart[wt]);
@@ -3878,7 +4101,8 @@ __global__ __launch_bounds__(256, std::is_same_v<T, float> ? 4 : 3) void se_rank
   if (d_det_bad != nullptr && d_det_bad[wk] != 0) {
     const std::size_t n_m = q_end - q_start;
     __shared__ unsigned int s_base;
-    if (tid == 0) s_base = atomicAdd(d_direct_cnt, static_cast<unsigned int>(n_m));
+    if (tid == 0)
+      s_base = atomicAdd(d_direct_cnt, static_cast<unsigned int>(n_m));
     __syncthreads();
     for (std::size_t i = static_cast<std::size_t>(tid); i < n_m; i += 256) {
       d_direct_ql[s_base + i] = static_cast<int>(q_start + i);
@@ -3975,29 +4199,36 @@ __global__ __launch_bounds__(256, std::is_same_v<T, float> ? 4 : 3) void se_rank
         for (std::size_t j = 0; j < ne; ++j) {
           const T daj = s_da[j];
           const T* mr = s_Minv + j * ne_pad;
-          if (v0) y0 = se_fma(daj, mr[i0], y0);
-          if (v1) y1 = se_fma(daj, mr[i1], y1);
+          if (v0)
+            y0 = se_fma(daj, mr[i0], y0);
+          if (v1)
+            y1 = se_fma(daj, mr[i1], y1);
         }
-        if (v0) s_y[i0] = y0;
-        if (v1) s_y[i1] = y1;
+        if (v0)
+          s_y[i0] = y0;
+        if (v1)
+          s_y[i1] = y1;
       } else {
         for (std::size_t i = static_cast<std::size_t>(lane); i < ne; i += 32) {
           T yi = T(0);
-          for (std::size_t j = 0; j < ne; ++j) yi = se_fma(s_da[j], s_Minv[j * ne_pad + i], yi);
+          for (std::size_t j = 0; j < ne; ++j)
+            yi = se_fma(s_da[j], s_Minv[j * ne_pad + i], yi);
           s_y[i] = yi;
         }
       }
     } else {
       for (std::size_t i = static_cast<std::size_t>(lane); i < ne; i += 32) {
         InvT yi = inv_zero<InvT>();
-        for (std::size_t j = 0; j < ne; ++j) yi = inv_fma_f(g_Minv[j * ne + i], s_da[j], yi);
+        for (std::size_t j = 0; j < ne; ++j)
+          yi = inv_fma_f(g_Minv[j * ne + i], s_da[j], yi);
         s_y[i] = inv_to_t<T>(yi);
       }
     }
     __syncwarp();
 
     // 2. Column 0 of C: C[0, 0] = 1 + y[e], C[1 + s, 0] = B[s, e]
-    if (lane == 0) s_C[0] = inv_add(inv_one<InvT>(), inv_from_t<InvT>(s_y[e]));
+    if (lane == 0)
+      s_C[0] = inv_add(inv_one<InvT>(), inv_from_t<InvT>(s_y[e]));
     for (std::size_t s = static_cast<std::size_t>(lane); s < rank; s += 32) {
       s_C[(1 + s) * dim + 0] = inv_from_t<InvT>(s_B_T[e * rank + s]);
     }
@@ -4012,44 +4243,58 @@ __global__ __launch_bounds__(256, std::is_same_v<T, float> ? 4 : 3) void se_rank
       const T* olr_ch0_base = d_olr_spin + (ql * ns0) * mr_act + k * 16 + r;
       const T* olr_ch1_base = (ns1 > 0) ? (d_olr_spin + (Q_c * ns0 + ql * ns1) * mr_act + k * 16 + r) : nullptr;
       for (std::size_t i = sub_id; i < ne; i += 2) {
-        const T olr_v = (ns1 > 0 && i >= s1)
-                            ? olr_ch1_base[(i - s1) * mr_act]
-                            : olr_ch0_base[i * mr_act];
+        const T olr_v = (ns1 > 0 && i >= s1) ? olr_ch1_base[(i - s1) * mr_act] : olr_ch0_base[i * mr_act];
         const T ev = (i == e) ? env_er : env_ptr[i * 16 + r];
         const T dp = se_fma(olr_v, ev, -Pbase_ptr[i * 16 + r]);
         a0 = se_fma(s_y[i], dp, a0);
         if constexpr (std::is_same_v<T, float>) {
           const float4* bt4 = reinterpret_cast<const float4*>(s_B_T + i * 16);
           const float4 v0 = bt4[0];
-          a1  = fmaf(v0.x, dp, a1);  a2  = fmaf(v0.y, dp, a2);
-          a3  = fmaf(v0.z, dp, a3);  a4  = fmaf(v0.w, dp, a4);
+          a1 = fmaf(v0.x, dp, a1);
+          a2 = fmaf(v0.y, dp, a2);
+          a3 = fmaf(v0.z, dp, a3);
+          a4 = fmaf(v0.w, dp, a4);
           const float4 v1 = bt4[1];
-          a5  = fmaf(v1.x, dp, a5);  a6  = fmaf(v1.y, dp, a6);
-          a7  = fmaf(v1.z, dp, a7);  a8  = fmaf(v1.w, dp, a8);
+          a5 = fmaf(v1.x, dp, a5);
+          a6 = fmaf(v1.y, dp, a6);
+          a7 = fmaf(v1.z, dp, a7);
+          a8 = fmaf(v1.w, dp, a8);
           const float4 v2 = bt4[2];
-          a9  = fmaf(v2.x, dp, a9);  a10 = fmaf(v2.y, dp, a10);
-          a11 = fmaf(v2.z, dp, a11); a12 = fmaf(v2.w, dp, a12);
+          a9 = fmaf(v2.x, dp, a9);
+          a10 = fmaf(v2.y, dp, a10);
+          a11 = fmaf(v2.z, dp, a11);
+          a12 = fmaf(v2.w, dp, a12);
           const float4 v3 = bt4[3];
-          a13 = fmaf(v3.x, dp, a13); a14 = fmaf(v3.y, dp, a14);
-          a15 = fmaf(v3.z, dp, a15); a16 = fmaf(v3.w, dp, a16);
+          a13 = fmaf(v3.x, dp, a13);
+          a14 = fmaf(v3.y, dp, a14);
+          a15 = fmaf(v3.z, dp, a15);
+          a16 = fmaf(v3.w, dp, a16);
         } else {
           const double2* bt2 = reinterpret_cast<const double2*>(s_B_T + i * 16);
           const double2 d0 = bt2[0];
-          a1  = fma(d0.x, dp, a1);  a2  = fma(d0.y, dp, a2);
+          a1 = fma(d0.x, dp, a1);
+          a2 = fma(d0.y, dp, a2);
           const double2 d1 = bt2[1];
-          a3  = fma(d1.x, dp, a3);  a4  = fma(d1.y, dp, a4);
+          a3 = fma(d1.x, dp, a3);
+          a4 = fma(d1.y, dp, a4);
           const double2 d2 = bt2[2];
-          a5  = fma(d2.x, dp, a5);  a6  = fma(d2.y, dp, a6);
+          a5 = fma(d2.x, dp, a5);
+          a6 = fma(d2.y, dp, a6);
           const double2 d3 = bt2[3];
-          a7  = fma(d3.x, dp, a7);  a8  = fma(d3.y, dp, a8);
+          a7 = fma(d3.x, dp, a7);
+          a8 = fma(d3.y, dp, a8);
           const double2 d4 = bt2[4];
-          a9  = fma(d4.x, dp, a9);  a10 = fma(d4.y, dp, a10);
+          a9 = fma(d4.x, dp, a9);
+          a10 = fma(d4.y, dp, a10);
           const double2 d5 = bt2[5];
-          a11 = fma(d5.x, dp, a11); a12 = fma(d5.y, dp, a12);
+          a11 = fma(d5.x, dp, a11);
+          a12 = fma(d5.y, dp, a12);
           const double2 d6 = bt2[6];
-          a13 = fma(d6.x, dp, a13); a14 = fma(d6.y, dp, a14);
+          a13 = fma(d6.x, dp, a13);
+          a14 = fma(d6.y, dp, a14);
           const double2 d7 = bt2[7];
-          a15 = fma(d7.x, dp, a15); a16 = fma(d7.y, dp, a16);
+          a15 = fma(d7.x, dp, a15);
+          a16 = fma(d7.y, dp, a16);
         }
       }
       auto store_row = [&](std::size_t row, T v) {
@@ -4059,10 +4304,22 @@ __global__ __launch_bounds__(256, std::is_same_v<T, float> ? 4 : 3) void se_rank
           s_C[row * 17 + (1 + r)] = (row == 1 + r) ? inv_add(vd, inv_one<InvT>()) : vd;
         }
       };
-      store_row(0, a0);   store_row(1, a1);   store_row(2, a2);   store_row(3, a3);
-      store_row(4, a4);   store_row(5, a5);   store_row(6, a6);   store_row(7, a7);
-      store_row(8, a8);   store_row(9, a9);   store_row(10, a10); store_row(11, a11);
-      store_row(12, a12); store_row(13, a13); store_row(14, a14); store_row(15, a15);
+      store_row(0, a0);
+      store_row(1, a1);
+      store_row(2, a2);
+      store_row(3, a3);
+      store_row(4, a4);
+      store_row(5, a5);
+      store_row(6, a6);
+      store_row(7, a7);
+      store_row(8, a8);
+      store_row(9, a9);
+      store_row(10, a10);
+      store_row(11, a11);
+      store_row(12, a12);
+      store_row(13, a13);
+      store_row(14, a14);
+      store_row(15, a15);
       store_row(16, a16);
     } else {
       // General rank path (spill-free 8-row tiling!)
@@ -4083,7 +4340,8 @@ __global__ __launch_bounds__(256, std::is_same_v<T, float> ? 4 : 3) void se_rank
           }
         }
         acc0 = inv_add(acc0, inv_shfl_xor(acc0, 16));
-        if (sub_id == 0 && r < rank) s_C[0 * dim + (1 + r)] = acc0;
+        if (sub_id == 0 && r < rank)
+          s_C[0 * dim + (1 + r)] = acc0;
 
         for (std::size_t s0 = 0; s0 < rank; s0 += 8) {
           InvT b0 = inv_zero<InvT>(), b1 = inv_zero<InvT>(), b2 = inv_zero<InvT>(), b3 = inv_zero<InvT>();
@@ -4097,14 +4355,22 @@ __global__ __launch_bounds__(256, std::is_same_v<T, float> ? 4 : 3) void se_rank
               const T ev = (i == e) ? env_er : env_ptr[i * rank + r];
               const T dp = se_fma(olr_v, ev, -Pbase_ptr[i * rank + r]);
               const T* bt = s_B_T + i * rank + s0;
-              if (s0 + 0 < rank) b0 = inv_fma_f(inv_from_t<InvT>(bt[0]), dp, b0);
-              if (s0 + 1 < rank) b1 = inv_fma_f(inv_from_t<InvT>(bt[1]), dp, b1);
-              if (s0 + 2 < rank) b2 = inv_fma_f(inv_from_t<InvT>(bt[2]), dp, b2);
-              if (s0 + 3 < rank) b3 = inv_fma_f(inv_from_t<InvT>(bt[3]), dp, b3);
-              if (s0 + 4 < rank) b4 = inv_fma_f(inv_from_t<InvT>(bt[4]), dp, b4);
-              if (s0 + 5 < rank) b5 = inv_fma_f(inv_from_t<InvT>(bt[5]), dp, b5);
-              if (s0 + 6 < rank) b6 = inv_fma_f(inv_from_t<InvT>(bt[6]), dp, b6);
-              if (s0 + 7 < rank) b7 = inv_fma_f(inv_from_t<InvT>(bt[7]), dp, b7);
+              if (s0 + 0 < rank)
+                b0 = inv_fma_f(inv_from_t<InvT>(bt[0]), dp, b0);
+              if (s0 + 1 < rank)
+                b1 = inv_fma_f(inv_from_t<InvT>(bt[1]), dp, b1);
+              if (s0 + 2 < rank)
+                b2 = inv_fma_f(inv_from_t<InvT>(bt[2]), dp, b2);
+              if (s0 + 3 < rank)
+                b3 = inv_fma_f(inv_from_t<InvT>(bt[3]), dp, b3);
+              if (s0 + 4 < rank)
+                b4 = inv_fma_f(inv_from_t<InvT>(bt[4]), dp, b4);
+              if (s0 + 5 < rank)
+                b5 = inv_fma_f(inv_from_t<InvT>(bt[5]), dp, b5);
+              if (s0 + 6 < rank)
+                b6 = inv_fma_f(inv_from_t<InvT>(bt[6]), dp, b6);
+              if (s0 + 7 < rank)
+                b7 = inv_fma_f(inv_from_t<InvT>(bt[7]), dp, b7);
             }
           }
           auto store_s = [&](std::size_t ds, InvT v) {
@@ -4114,8 +4380,14 @@ __global__ __launch_bounds__(256, std::is_same_v<T, float> ? 4 : 3) void se_rank
               s_C[(1 + s) * dim + (1 + r)] = (s == r) ? inv_add(v, inv_one<InvT>()) : v;
             }
           };
-          store_s(0, b0); store_s(1, b1); store_s(2, b2); store_s(3, b3);
-          store_s(4, b4); store_s(5, b5); store_s(6, b6); store_s(7, b7);
+          store_s(0, b0);
+          store_s(1, b1);
+          store_s(2, b2);
+          store_s(3, b3);
+          store_s(4, b4);
+          store_s(5, b5);
+          store_s(6, b6);
+          store_s(7, b7);
         }
       }
     }
@@ -4125,9 +4397,8 @@ __global__ __launch_bounds__(256, std::is_same_v<T, float> ? 4 : 3) void se_rank
     double sgn_c = 1.0, ld_c = 0.0, max_c_init = 0.0, min_piv_c = 0.0;
     se_warp_lu_slogdet_guard<InvT>(static_cast<int>(dim), s_C, s_fac, sgn_c, ld_c, max_c_init, min_piv_c);
     if (lane == 0) {
-      const bool c_bad = (sgn_c == 0.0) || !isfinite(ld_c) ||
-                         (max_c_init > max_c_limit) ||
-                         (min_piv_c < max_c_init * min_piv_ratio);
+      const bool c_bad =
+          (sgn_c == 0.0) || !isfinite(ld_c) || (max_c_init > max_c_limit) || (min_piv_c < max_c_init * min_piv_ratio);
       if (c_bad && d_direct_cnt != nullptr) {
         const unsigned int slot = atomicAdd(d_direct_cnt, 1u);
         d_direct_ql[slot] = static_cast<int>(ql);
@@ -4135,7 +4406,8 @@ __global__ __launch_bounds__(256, std::is_same_v<T, float> ? 4 : 3) void se_rank
       } else {
         if (c_bad && d_move_fb != nullptr) {
           d_move_fb[ql] = 1;
-          if (d_move_fb_cnt != nullptr) atomicAdd(d_move_fb_cnt, 1u);
+          if (d_move_fb_cnt != nullptr)
+            atomicAdd(d_move_fb_cnt, 1u);
         }
         signs_q_out[ql * K + k] = sgn_base * sgn_c;
         logdets_q_out[ql * K + k] = (sgn_c == 0.0) ? -INFINITY : (ld_base + ld_c);
@@ -4148,43 +4420,43 @@ __global__ __launch_bounds__(256, std::is_same_v<T, float> ? 4 : 3) void se_rank
 // 4 warps = 128 threads/CTA -> 100% warp efficiency (vs 12.5% in walker-tiled kernel for `K_try=1`)
 // and ZERO wasted SMEM staging of `M_inv`!
 template <typename T, int kRankSpec, typename InvT = double>
-__global__ __launch_bounds__(128) void se_rank_rp1_lemma_single_move_kernel(
-    std::size_t q0,
-    std::size_t Q_c,
-    std::size_t w0,
-    std::size_t ne,
-    std::size_t ns0,
-    std::size_t s1,
-    std::size_t ns1,
-    std::size_t K,
-    std::size_t rank_rt,
-    double max_c_limit,
-    double min_piv_ratio,
-    const int* d_group_walker,
-    const int* d_group_elec,
-    const int* d_move_group,
-    const std::uint8_t* d_det_bad,
-    const InvT* d_Minv_in,
-    const InvT* d_Bmat_in,
-    const T* d_a1e_base,
-    const T* d_P_base,
-    const T* d_env_lr_base,
-    const double* d_signs_base,
-    const double* d_logdets_base,
-    const T* d_a1e_e_q,
-    const T* d_env_lr_e_q,
-    const T* d_olr_spin,
-    unsigned int* d_direct_cnt,
-    int* d_direct_ql,
-    int* d_direct_k,
-    std::uint8_t* d_move_fb,
-    unsigned int* d_move_fb_cnt,
-    double* signs_q_out,
-    double* logdets_q_out) {
+__global__ __launch_bounds__(128) void se_rank_rp1_lemma_single_move_kernel(std::size_t q0,
+                                                                            std::size_t Q_c,
+                                                                            std::size_t w0,
+                                                                            std::size_t ne,
+                                                                            std::size_t ns0,
+                                                                            std::size_t s1,
+                                                                            std::size_t ns1,
+                                                                            std::size_t K,
+                                                                            std::size_t rank_rt,
+                                                                            double max_c_limit,
+                                                                            double min_piv_ratio,
+                                                                            const int* d_group_walker,
+                                                                            const int* d_group_elec,
+                                                                            const int* d_move_group,
+                                                                            const std::uint8_t* d_det_bad,
+                                                                            const InvT* d_Minv_in,
+                                                                            const InvT* d_Bmat_in,
+                                                                            const T* d_a1e_base,
+                                                                            const T* d_P_base,
+                                                                            const T* d_env_lr_base,
+                                                                            const double* d_signs_base,
+                                                                            const double* d_logdets_base,
+                                                                            const T* d_a1e_e_q,
+                                                                            const T* d_env_lr_e_q,
+                                                                            const T* d_olr_spin,
+                                                                            unsigned int* d_direct_cnt,
+                                                                            int* d_direct_ql,
+                                                                            int* d_direct_k,
+                                                                            std::uint8_t* d_move_fb,
+                                                                            unsigned int* d_move_fb_cnt,
+                                                                            double* signs_q_out,
+                                                                            double* logdets_q_out) {
   const int wid = static_cast<int>(threadIdx.x >> 5);
   const int lane = static_cast<int>(threadIdx.x & 31);
   const std::size_t qk = (static_cast<std::size_t>(blockIdx.x) << 2) + static_cast<std::size_t>(wid);
-  if (qk >= Q_c * K) return;
+  if (qk >= Q_c * K)
+    return;
 
   const std::size_t ql = qk / K;
   const std::size_t k = qk % K;
@@ -4244,13 +4516,15 @@ __global__ __launch_bounds__(128) void se_rank_rp1_lemma_single_move_kernel(
                                inv_fma_f(g_Minv[(j + 2) * ne + i], s_da[j + 2],
                                          inv_fma_f(g_Minv[(j + 3) * ne + i], s_da[j + 3], yi))));
     }
-    for (; j < ne; ++j) yi = inv_fma_f(g_Minv[j * ne + i], s_da[j], yi);
+    for (; j < ne; ++j)
+      yi = inv_fma_f(g_Minv[j * ne + i], s_da[j], yi);
     s_y[i] = yi;
   }
   __syncwarp();
 
   // 2. Column 0 of C
-  if (lane == 0) s_C[0] = inv_add(inv_one<InvT>(), s_y[e]);
+  if (lane == 0)
+    s_C[0] = inv_add(inv_one<InvT>(), s_y[e]);
   for (std::size_t s = static_cast<std::size_t>(lane); s < rank; s += 32) {
     s_C[(1 + s) * dim + 0] = g_B[s * ne + e];
   }
@@ -4262,7 +4536,8 @@ __global__ __launch_bounds__(128) void se_rank_rp1_lemma_single_move_kernel(
     InvT a0 = inv_zero<InvT>(), a1 = inv_zero<InvT>(), a2 = inv_zero<InvT>(), a3 = inv_zero<InvT>();
     InvT a4 = inv_zero<InvT>(), a5 = inv_zero<InvT>(), a6 = inv_zero<InvT>(), a7 = inv_zero<InvT>();
     InvT a8 = inv_zero<InvT>(), a9 = inv_zero<InvT>(), a10 = inv_zero<InvT>(), a11 = inv_zero<InvT>();
-    InvT a12 = inv_zero<InvT>(), a13 = inv_zero<InvT>(), a14 = inv_zero<InvT>(), a15 = inv_zero<InvT>(), a16 = inv_zero<InvT>();
+    InvT a12 = inv_zero<InvT>(), a13 = inv_zero<InvT>(), a14 = inv_zero<InvT>(), a15 = inv_zero<InvT>(),
+         a16 = inv_zero<InvT>();
     const T env_er = env_e[r];
     const T* olr_ch0_base = d_olr_spin + (ql * ns0) * mr_act + k * 16 + r;
     const T* olr_ch1_base = (ns1 > 0) ? (d_olr_spin + (Q_c * ns0 + ql * ns1) * mr_act + k * 16 + r) : nullptr;
@@ -4270,15 +4545,23 @@ __global__ __launch_bounds__(128) void se_rank_rp1_lemma_single_move_kernel(
       const T olr_v = (ns1 > 0 && i >= s1) ? olr_ch1_base[(i - s1) * mr_act] : olr_ch0_base[i * mr_act];
       const T ev = (i == e) ? env_er : g_env[i * 16 + r];
       const T dp = se_fma(olr_v, ev, -g_Pbase[i * 16 + r]);
-      a0  = inv_fma_f(s_y[i], dp, a0);
-      a1  = inv_fma_f(g_B[0  * ne + i], dp, a1);   a2  = inv_fma_f(g_B[1  * ne + i], dp, a2);
-      a3  = inv_fma_f(g_B[2  * ne + i], dp, a3);   a4  = inv_fma_f(g_B[3  * ne + i], dp, a4);
-      a5  = inv_fma_f(g_B[4  * ne + i], dp, a5);   a6  = inv_fma_f(g_B[5  * ne + i], dp, a6);
-      a7  = inv_fma_f(g_B[6  * ne + i], dp, a7);   a8  = inv_fma_f(g_B[7  * ne + i], dp, a8);
-      a9  = inv_fma_f(g_B[8  * ne + i], dp, a9);   a10 = inv_fma_f(g_B[9  * ne + i], dp, a10);
-      a11 = inv_fma_f(g_B[10 * ne + i], dp, a11);  a12 = inv_fma_f(g_B[11 * ne + i], dp, a12);
-      a13 = inv_fma_f(g_B[12 * ne + i], dp, a13);  a14 = inv_fma_f(g_B[13 * ne + i], dp, a14);
-      a15 = inv_fma_f(g_B[14 * ne + i], dp, a15);  a16 = inv_fma_f(g_B[15 * ne + i], dp, a16);
+      a0 = inv_fma_f(s_y[i], dp, a0);
+      a1 = inv_fma_f(g_B[0 * ne + i], dp, a1);
+      a2 = inv_fma_f(g_B[1 * ne + i], dp, a2);
+      a3 = inv_fma_f(g_B[2 * ne + i], dp, a3);
+      a4 = inv_fma_f(g_B[3 * ne + i], dp, a4);
+      a5 = inv_fma_f(g_B[4 * ne + i], dp, a5);
+      a6 = inv_fma_f(g_B[5 * ne + i], dp, a6);
+      a7 = inv_fma_f(g_B[6 * ne + i], dp, a7);
+      a8 = inv_fma_f(g_B[7 * ne + i], dp, a8);
+      a9 = inv_fma_f(g_B[8 * ne + i], dp, a9);
+      a10 = inv_fma_f(g_B[9 * ne + i], dp, a10);
+      a11 = inv_fma_f(g_B[10 * ne + i], dp, a11);
+      a12 = inv_fma_f(g_B[11 * ne + i], dp, a12);
+      a13 = inv_fma_f(g_B[12 * ne + i], dp, a13);
+      a14 = inv_fma_f(g_B[13 * ne + i], dp, a14);
+      a15 = inv_fma_f(g_B[14 * ne + i], dp, a15);
+      a16 = inv_fma_f(g_B[15 * ne + i], dp, a16);
     }
     auto store_row = [&](std::size_t row, InvT vd) {
       vd = inv_add(vd, inv_shfl_xor(vd, 16));
@@ -4286,10 +4569,22 @@ __global__ __launch_bounds__(128) void se_rank_rp1_lemma_single_move_kernel(
         s_C[row * 17 + (1 + r)] = (row == 1 + r) ? inv_add(vd, inv_one<InvT>()) : vd;
       }
     };
-    store_row(0, a0);   store_row(1, a1);   store_row(2, a2);   store_row(3, a3);
-    store_row(4, a4);   store_row(5, a5);   store_row(6, a6);   store_row(7, a7);
-    store_row(8, a8);   store_row(9, a9);   store_row(10, a10); store_row(11, a11);
-    store_row(12, a12); store_row(13, a13); store_row(14, a14); store_row(15, a15);
+    store_row(0, a0);
+    store_row(1, a1);
+    store_row(2, a2);
+    store_row(3, a3);
+    store_row(4, a4);
+    store_row(5, a5);
+    store_row(6, a6);
+    store_row(7, a7);
+    store_row(8, a8);
+    store_row(9, a9);
+    store_row(10, a10);
+    store_row(11, a11);
+    store_row(12, a12);
+    store_row(13, a13);
+    store_row(14, a14);
+    store_row(15, a15);
     store_row(16, a16);
   } else {
     const std::size_t sub_id = static_cast<std::size_t>(lane >> 4);
@@ -4309,7 +4604,8 @@ __global__ __launch_bounds__(128) void se_rank_rp1_lemma_single_move_kernel(
         }
       }
       acc0 = inv_add(acc0, inv_shfl_xor(acc0, 16));
-      if (sub_id == 0 && r < rank) s_C[0 * dim + (1 + r)] = acc0;
+      if (sub_id == 0 && r < rank)
+        s_C[0 * dim + (1 + r)] = acc0;
 
       for (std::size_t s0 = 0; s0 < rank; s0 += 8) {
         InvT b0 = inv_zero<InvT>(), b1 = inv_zero<InvT>(), b2 = inv_zero<InvT>(), b3 = inv_zero<InvT>();
@@ -4322,14 +4618,22 @@ __global__ __launch_bounds__(128) void se_rank_rp1_lemma_single_move_kernel(
             const T olr_v = d_olr_spin[olr_row * mr_act + k * rank + r];
             const T ev = (i == e) ? env_er : g_env[i * rank + r];
             const T dp = se_fma(olr_v, ev, -g_Pbase[i * rank + r]);
-            if (s0 + 0 < rank) b0 = inv_fma_f(g_B[(s0 + 0) * ne + i], dp, b0);
-            if (s0 + 1 < rank) b1 = inv_fma_f(g_B[(s0 + 1) * ne + i], dp, b1);
-            if (s0 + 2 < rank) b2 = inv_fma_f(g_B[(s0 + 2) * ne + i], dp, b2);
-            if (s0 + 3 < rank) b3 = inv_fma_f(g_B[(s0 + 3) * ne + i], dp, b3);
-            if (s0 + 4 < rank) b4 = inv_fma_f(g_B[(s0 + 4) * ne + i], dp, b4);
-            if (s0 + 5 < rank) b5 = inv_fma_f(g_B[(s0 + 5) * ne + i], dp, b5);
-            if (s0 + 6 < rank) b6 = inv_fma_f(g_B[(s0 + 6) * ne + i], dp, b6);
-            if (s0 + 7 < rank) b7 = inv_fma_f(g_B[(s0 + 7) * ne + i], dp, b7);
+            if (s0 + 0 < rank)
+              b0 = inv_fma_f(g_B[(s0 + 0) * ne + i], dp, b0);
+            if (s0 + 1 < rank)
+              b1 = inv_fma_f(g_B[(s0 + 1) * ne + i], dp, b1);
+            if (s0 + 2 < rank)
+              b2 = inv_fma_f(g_B[(s0 + 2) * ne + i], dp, b2);
+            if (s0 + 3 < rank)
+              b3 = inv_fma_f(g_B[(s0 + 3) * ne + i], dp, b3);
+            if (s0 + 4 < rank)
+              b4 = inv_fma_f(g_B[(s0 + 4) * ne + i], dp, b4);
+            if (s0 + 5 < rank)
+              b5 = inv_fma_f(g_B[(s0 + 5) * ne + i], dp, b5);
+            if (s0 + 6 < rank)
+              b6 = inv_fma_f(g_B[(s0 + 6) * ne + i], dp, b6);
+            if (s0 + 7 < rank)
+              b7 = inv_fma_f(g_B[(s0 + 7) * ne + i], dp, b7);
           }
         }
         auto store_s = [&](std::size_t ds, InvT v) {
@@ -4339,8 +4643,14 @@ __global__ __launch_bounds__(128) void se_rank_rp1_lemma_single_move_kernel(
             s_C[(1 + s) * dim + (1 + r)] = (s == r) ? inv_add(v, inv_one<InvT>()) : v;
           }
         };
-        store_s(0, b0); store_s(1, b1); store_s(2, b2); store_s(3, b3);
-        store_s(4, b4); store_s(5, b5); store_s(6, b6); store_s(7, b7);
+        store_s(0, b0);
+        store_s(1, b1);
+        store_s(2, b2);
+        store_s(3, b3);
+        store_s(4, b4);
+        store_s(5, b5);
+        store_s(6, b6);
+        store_s(7, b7);
       }
     }
   }
@@ -4349,9 +4659,8 @@ __global__ __launch_bounds__(128) void se_rank_rp1_lemma_single_move_kernel(
   double sgn_c = 1.0, ld_c = 0.0, max_c_init = 0.0, min_piv_c = 0.0;
   se_warp_lu_slogdet_guard<InvT>(static_cast<int>(dim), s_C, s_fac, sgn_c, ld_c, max_c_init, min_piv_c);
   if (lane == 0) {
-    const bool c_bad = (sgn_c == 0.0) || !isfinite(ld_c) ||
-                       (max_c_init > max_c_limit) ||
-                       (min_piv_c < max_c_init * min_piv_ratio);
+    const bool c_bad =
+        (sgn_c == 0.0) || !isfinite(ld_c) || (max_c_init > max_c_limit) || (min_piv_c < max_c_init * min_piv_ratio);
     if (c_bad && d_direct_cnt != nullptr) {
       const unsigned int slot = atomicAdd(d_direct_cnt, 1u);
       d_direct_ql[slot] = static_cast<int>(ql);
@@ -4359,7 +4668,8 @@ __global__ __launch_bounds__(128) void se_rank_rp1_lemma_single_move_kernel(
     } else {
       if (c_bad && d_move_fb != nullptr) {
         d_move_fb[ql] = 1;
-        if (d_move_fb_cnt != nullptr) atomicAdd(d_move_fb_cnt, 1u);
+        if (d_move_fb_cnt != nullptr)
+          atomicAdd(d_move_fb_cnt, 1u);
       }
       signs_q_out[qk] = d_signs_base[wk] * sgn_c;
       logdets_q_out[qk] = (sgn_c == 0.0) ? -INFINITY : (d_logdets_base[wk] + ld_c);
@@ -4395,7 +4705,8 @@ __global__ void se_direct_flagged_slater_kernel(std::size_t n_tasks,
                                                 double* signs_q_out,
                                                 double* logdets_q_out) {
   const std::size_t m = static_cast<std::size_t>(blockIdx.x);
-  if (m >= n_tasks) return;
+  if (m >= n_tasks)
+    return;
 
   const std::size_t ql = static_cast<std::size_t>(d_direct_ql[m]);
   const std::size_t k = static_cast<std::size_t>(d_direct_k[m]);
@@ -4506,7 +4817,8 @@ __global__ void se_direct_flagged_slater_kernel(std::size_t n_tasks,
         *s_sing = 1;
       } else {
         s_idx[0] = grow;
-        if (grow != static_cast<int>(p)) *s_sign = -(*s_sign);
+        if (grow != static_cast<int>(p))
+          *s_sign = -(*s_sign);
       }
     }
     __syncthreads();
@@ -4530,7 +4842,8 @@ __global__ void se_direct_flagged_slater_kernel(std::size_t n_tasks,
     }
 
     const T diag = lu[p * ne + p];
-    if (tid == 0 && diag < T(0)) *s_sign = -(*s_sign);
+    if (tid == 0 && diag < T(0))
+      *s_sign = -(*s_sign);
     const T inv_d = T(1) / diag;
     for (std::size_t r = p + 1 + static_cast<std::size_t>(tid); r < ne; r += 256) {
       lu[r * ne + p] *= inv_d;
@@ -4551,11 +4864,13 @@ __global__ void se_direct_flagged_slater_kernel(std::size_t n_tasks,
     ld_loc += static_cast<double>(se_log(se_fabs(lu[p * ne + p])));
   }
   ld_loc = warp_sum_se<double>(ld_loc);
-  if (lane == 0) s_max[warp_id] = ld_loc;
+  if (lane == 0)
+    s_max[warp_id] = ld_loc;
   __syncthreads();
   if (tid == 0) {
     double s = 0.0;
-    for (int w = 0; w < 8; ++w) s += s_max[w];
+    for (int w = 0; w < 8; ++w)
+      s += s_max[w];
     signs_q_out[ql * K + k] = static_cast<double>(*s_sign);
     logdets_q_out[ql * K + k] = s;
   }
@@ -4585,7 +4900,8 @@ __global__ void se_direct_tiny4_slater_kernel(std::size_t Q_c,
                                               double* signs_q_out,
                                               double* logdets_q_out) {
   const std::size_t qk = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (qk >= Q_c * K) return;
+  if (qk >= Q_c * K)
+    return;
   const std::size_t ql = qk / K;
   const std::size_t k = qk % K;
   const int g = d_move_group[q0 + ql];
@@ -4643,7 +4959,8 @@ __global__ void se_direct_tiny4_slater_kernel(std::size_t Q_c,
       }
     }
     const double piv = M[p * ne + p];
-    if (piv < 0.0) sgn = -sgn;
+    if (piv < 0.0)
+      sgn = -sgn;
     logabs += log(fabs(piv));
     const double inv_p = 1.0 / piv;
     for (std::size_t r = p + 1; r < ne; ++r) {
@@ -4684,7 +5001,8 @@ __global__ void se_direct_small_slater_kernel(std::size_t g0,
                                               double* logdets_q_out) {
   const std::size_t g_loc = static_cast<std::size_t>(blockIdx.x);
   const std::size_t k = static_cast<std::size_t>(blockIdx.y);
-  if (g_loc >= G_c || k >= K) return;
+  if (g_loc >= G_c || k >= K)
+    return;
 
   const std::size_t g = g0 + g_loc;
   const std::size_t w_loc = static_cast<std::size_t>(d_group_walker[g]) - w0;
@@ -4776,28 +5094,31 @@ __global__ void se_combine_logsumexp_kernel(std::size_t Q_c,
                                             T* log_abs_out) {
   const std::size_t ql = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   const int lane = static_cast<int>(threadIdx.x & 31);
-  if (ql >= Q_c) return;
+  if (ql >= Q_c)
+    return;
   const std::size_t q = q0 + ql;
   if (d_walker_fallback != nullptr) {
     const std::size_t w_loc = static_cast<std::size_t>(d_group_walker[d_move_group[q]]) - w0;
-    if (d_walker_fallback[w_loc] != 0) return;
+    if (d_walker_fallback[w_loc] != 0)
+      return;
   }
 
   const std::size_t k0 = ql * K;
   double w_bar = 0.0;
   if (det_log_weights) {
-    for (std::size_t k = lane; k < K; k += 32) w_bar += static_cast<double>(det_log_weights[k]);
+    for (std::size_t k = lane; k < K; k += 32)
+      w_bar += static_cast<double>(det_log_weights[k]);
     w_bar = warp_sum_se<double>(w_bar) / static_cast<double>(K);
   }
   auto weighted_log = [&](std::size_t k) {
     const double ld = logdets_q[k0 + k];
-    return det_log_weights && isfinite(ld)
-               ? ld + (static_cast<double>(det_log_weights[k]) - w_bar) : ld;
+    return det_log_weights && isfinite(ld) ? ld + (static_cast<double>(det_log_weights[k]) - w_bar) : ld;
   };
   double loc_max = -INFINITY;
   for (std::size_t k = static_cast<std::size_t>(lane); k < K; k += 32) {
     const double ld = weighted_log(k);
-    if (ld > loc_max) loc_max = ld;
+    if (ld > loc_max)
+      loc_max = ld;
   }
   const double max_ld = warp_max_se<double>(loc_max);
 
@@ -4813,10 +5134,13 @@ __global__ void se_combine_logsumexp_kernel(std::size_t Q_c,
   if (lane == 0) {
     const double sgn = (sum_s > 0.0) ? 1.0 : ((sum_s < 0.0) ? -1.0 : 0.0);
     double la = (sum_s == 0.0) ? -INFINITY : (log(fabs(sum_s)) + max_ld);
-    if (j_tot_q_opt != nullptr) la += j_tot_q_opt[ql];
+    if (j_tot_q_opt != nullptr)
+      la += j_tot_q_opt[ql];
     la += state_scale;
-    if (sign_out != nullptr) sign_out[q] = static_cast<T>(sgn);
-    if (log_abs_out != nullptr) log_abs_out[q] = static_cast<T>(la);
+    if (sign_out != nullptr)
+      sign_out[q] = static_cast<T>(sgn);
+    if (log_abs_out != nullptr)
+      log_abs_out[q] = static_cast<T>(la);
   }
 }
 
@@ -4833,7 +5157,8 @@ __global__ void se_build_fallback_R_kernel(std::size_t n_fb,
                                            T* d_R_fb_out) {
   const std::size_t D = 3 * ne;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= n_fb * D) return;
+  if (idx >= n_fb * D)
+    return;
   const std::size_t fb = idx / D;
   const std::size_t d = idx % D;
   const int q = d_fb_move_idx[fb];
@@ -4861,7 +5186,8 @@ __global__ void se_scatter_fallback_moves_kernel(std::size_t q_off,
                                                  T* d_R_fb_out) {
   const std::size_t D = 3 * ne;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= n_fb * D) return;
+  if (idx >= n_fb * D)
+    return;
   const std::size_t fb = idx / D;
   const std::size_t d = idx % D;
   const std::size_t q = q_off + fb;
@@ -4885,10 +5211,13 @@ __global__ void se_scatter_fallback_out_kernel(std::size_t n_fb,
                                                T* d_sign_out,
                                                T* d_log_abs_out) {
   const std::size_t fb = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (fb >= n_fb) return;
+  if (fb >= n_fb)
+    return;
   const int q = d_fb_move_idx[fb];
-  if (d_sign_out != nullptr) d_sign_out[q] = d_s_fb[fb];
-  if (d_log_abs_out != nullptr) d_log_abs_out[q] = d_la_fb[fb];
+  if (d_sign_out != nullptr)
+    d_sign_out[q] = d_s_fb[fb];
+  if (d_log_abs_out != nullptr)
+    d_log_abs_out[q] = d_la_fb[fb];
 }
 
 template <typename T>
@@ -4920,23 +5249,19 @@ inline void launch_se_dense_attn(CudaContext& ctx,
                                  T* a_inout) {
   const std::size_t def_smem = ctx.props().shared_mem_per_block;
   const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
-  if (d_va_q) N_wtiles = 0;  // Walker-tiled variants share V across proposals.
+  if (d_va_q)
+    N_wtiles = 0;  // Walker-tiled variants share V across proposals.
 
   // Fast Walker-Tiled path (`ne <= 64, qk_dim == 8, v_dim == 64` — PR #30 default!)
   if (ne <= 64 && qk_dim == 8 && v_dim == 64 && N_wtiles > 0) {
     constexpr std::size_t kRows = std::is_same_v<T, float> ? 4 : 2;
-    const std::size_t smem_w64 =
-        align_up_se(ne * 8 * sizeof(T), 16) * 2 +
-        align_up_se(64 * 65 * sizeof(T), 16) +
-        align_up_se(ne * 64 * sizeof(T), 16) +
-        align_up_se(8 * kRows * 8 * sizeof(T), 16) +
-        align_up_se(8 * kRows * sizeof(T), 16) +
-        align_up_se(8 * kRows * 64 * sizeof(T), 16);
+    const std::size_t smem_w64 = align_up_se(ne * 8 * sizeof(T), 16) * 2 + align_up_se(64 * 65 * sizeof(T), 16) +
+                                 align_up_se(ne * 64 * sizeof(T), 16) + align_up_se(8 * kRows * 8 * sizeof(T), 16) +
+                                 align_up_se(8 * kRows * sizeof(T), 16) + align_up_se(8 * kRows * 64 * sizeof(T), 16);
     if (configure_se_smem<9, T>(ctx, se_dense_attn_walker_8x64_kernel<T>, smem_w64)) {
       const dim3 grid(static_cast<unsigned int>(H), static_cast<unsigned int>(N_wtiles));
       se_dense_attn_walker_8x64_kernel<T><<<grid, 256, smem_w64, ctx.stream()>>>(
-          N_wtiles, q0, ne, H, h_tot, bias_col0,
-          d_wt_wloc, d_wt_qstart, d_wt_qend, d_group_elec, d_move_group,
+          N_wtiles, q0, ne, H, h_tot, bias_col0, d_wt_wloc, d_wt_qstart, d_wt_qend, d_group_elec, d_move_group,
           d_dn_qkvga_base, d_b_u_all_base, d_dn_qkvga_q, d_b_e_q, d_qa_q, a_inout);
       FERMINET_CUDA_LAUNCH_CHECK();
       return;
@@ -4945,17 +5270,14 @@ inline void launch_se_dense_attn(CudaContext& ctx,
 
   // Fast 8-Warp `s_B`-in-SMEM path (`64 < ne <= 128, qk_dim == 8, v_dim == 64` — PR #30 100e!)
   if (ne > 64 && ne <= 128 && qk_dim == 8 && v_dim == 64 && N_wtiles > 0) {
-    const std::size_t base_smem =
-        align_up_se(ne * 8 * sizeof(T), 16) * 2 +
-        align_up_se(ne * ne * sizeof(T), 16) +
-        align_up_se(8 * 128 * sizeof(T), 16);
+    const std::size_t base_smem = align_up_se(ne * 8 * sizeof(T), 16) * 2 + align_up_se(ne * ne * sizeof(T), 16) +
+                                  align_up_se(8 * 128 * sizeof(T), 16);
     const std::size_t smem_fullv = base_smem + align_up_se(ne * 65 * sizeof(T), 16);
     const std::size_t smem_halfv = base_smem + align_up_se(ne * 33 * sizeof(T), 16);
     if (configure_se_smem<11, T>(ctx, se_dense_attn_walker_8x64_ne128_kernel<T, true>, smem_fullv)) {
       const dim3 grid(static_cast<unsigned int>(H), static_cast<unsigned int>(N_wtiles));
       se_dense_attn_walker_8x64_ne128_kernel<T, true><<<grid, 256, smem_fullv, ctx.stream()>>>(
-          N_wtiles, q0, ne, H, h_tot, bias_col0,
-          d_wt_wloc, d_wt_qstart, d_wt_qend, d_group_elec, d_move_group,
+          N_wtiles, q0, ne, H, h_tot, bias_col0, d_wt_wloc, d_wt_qstart, d_wt_qend, d_group_elec, d_move_group,
           d_dn_qkvga_base, d_b_u_all_base, d_dn_qkvga_q, d_b_e_q, d_qa_q, a_inout);
       FERMINET_CUDA_LAUNCH_CHECK();
       return;
@@ -4963,8 +5285,7 @@ inline void launch_se_dense_attn(CudaContext& ctx,
     if (configure_se_smem<12, T>(ctx, se_dense_attn_walker_8x64_ne128_kernel<T, false>, smem_halfv)) {
       const dim3 grid(static_cast<unsigned int>(H), static_cast<unsigned int>(N_wtiles));
       se_dense_attn_walker_8x64_ne128_kernel<T, false><<<grid, 256, smem_halfv, ctx.stream()>>>(
-          N_wtiles, q0, ne, H, h_tot, bias_col0,
-          d_wt_wloc, d_wt_qstart, d_wt_qend, d_group_elec, d_move_group,
+          N_wtiles, q0, ne, H, h_tot, bias_col0, d_wt_wloc, d_wt_qstart, d_wt_qend, d_group_elec, d_move_group,
           d_dn_qkvga_base, d_b_u_all_base, d_dn_qkvga_q, d_b_e_q, d_qa_q, a_inout);
       FERMINET_CUDA_LAUNCH_CHECK();
       return;
@@ -4974,18 +5295,13 @@ inline void launch_se_dense_attn(CudaContext& ctx,
   // Fast Walker-Tiled path (`ne <= 64, qk_dim == 8, v_dim == 16`)
   if (ne <= 64 && qk_dim == 8 && v_dim == 16 && N_wtiles > 0) {
     constexpr std::size_t kRows = std::is_same_v<T, float> ? 4 : 2;
-    const std::size_t smem_w =
-        align_up_se(ne * 8 * sizeof(T), 16) * 2 +
-        align_up_se(64 * 16 * sizeof(T), 16) +
-        align_up_se(ne * 64 * sizeof(T), 16) +
-        align_up_se(8 * kRows * 8 * sizeof(T), 16) +
-        align_up_se(8 * kRows * sizeof(T), 16) +
-        align_up_se(8 * kRows * 64 * sizeof(T), 16);
+    const std::size_t smem_w = align_up_se(ne * 8 * sizeof(T), 16) * 2 + align_up_se(64 * 16 * sizeof(T), 16) +
+                               align_up_se(ne * 64 * sizeof(T), 16) + align_up_se(8 * kRows * 8 * sizeof(T), 16) +
+                               align_up_se(8 * kRows * sizeof(T), 16) + align_up_se(8 * kRows * 64 * sizeof(T), 16);
     if (configure_se_smem<10, T>(ctx, se_dense_attn_walker_8x16_kernel<T>, smem_w)) {
       const dim3 grid(static_cast<unsigned int>(H), static_cast<unsigned int>(N_wtiles));
       se_dense_attn_walker_8x16_kernel<T><<<grid, 256, smem_w, ctx.stream()>>>(
-          N_wtiles, q0, ne, H, h_tot, bias_col0,
-          d_wt_wloc, d_wt_qstart, d_wt_qend, d_group_elec, d_move_group,
+          N_wtiles, q0, ne, H, h_tot, bias_col0, d_wt_wloc, d_wt_qstart, d_wt_qend, d_group_elec, d_move_group,
           d_dn_qkvga_base, d_b_u_all_base, d_dn_qkvga_q, d_b_e_q, d_qa_q, a_inout);
       FERMINET_CUDA_LAUNCH_CHECK();
       return;
@@ -4993,11 +5309,8 @@ inline void launch_se_dense_attn(CudaContext& ctx,
   }
 
   // General grouped path for arbitrary `(ne > 64, qk_dim, v_dim)`
-  const std::size_t smem_no_b =
-      align_up_se(ne * qk_dim * sizeof(T)) +
-      align_up_se(ne * qk_dim * sizeof(T)) +
-      align_up_se(ne * v_dim * sizeof(T)) +
-      align_up_se(4 * ne * sizeof(T));
+  const std::size_t smem_no_b = align_up_se(ne * qk_dim * sizeof(T)) + align_up_se(ne * qk_dim * sizeof(T)) +
+                                align_up_se(ne * v_dim * sizeof(T)) + align_up_se(4 * ne * sizeof(T));
   const std::size_t smem_with_b = smem_no_b + align_up_se(ne * ne * sizeof(T));
   const bool use_smem_b = (smem_with_b + 256 <= max_smem);
   const std::size_t smem_need = use_smem_b ? smem_with_b : smem_no_b;
@@ -5008,12 +5321,10 @@ inline void launch_se_dense_attn(CudaContext& ctx,
     constexpr int kV = decltype(v_tag)::value;
     constexpr bool kB = decltype(b_tag)::value;
     auto kernel = se_dense_attn_grouped_kernel<T, kQk, kV, kB>;
-    (void)configure_se_smem<11 + kQk * 8 + (kV == 64 ? 4 : 0) + (kB ? 1 : 0), T>(
-        ctx, kernel, smem_need);
-    kernel<<<grid, 128, smem_need, ctx.stream()>>>(
-        g0, G_c, q0, w0, ne, H, qk_dim, v_dim, h_tot, bias_col0,
-        d_group_walker, d_group_elec, d_group_q_offsets,
-        d_dn_qkvga_base, d_b_u_all_base, d_dn_qkvga_q, d_b_e_q, d_qa_q, d_va_q, a_inout);
+    (void)configure_se_smem<11 + kQk * 8 + (kV == 64 ? 4 : 0) + (kB ? 1 : 0), T>(ctx, kernel, smem_need);
+    kernel<<<grid, 128, smem_need, ctx.stream()>>>(g0, G_c, q0, w0, ne, H, qk_dim, v_dim, h_tot, bias_col0,
+                                                   d_group_walker, d_group_elec, d_group_q_offsets, d_dn_qkvga_base,
+                                                   d_b_u_all_base, d_dn_qkvga_q, d_b_e_q, d_qa_q, d_va_q, a_inout);
     FERMINET_CUDA_LAUNCH_CHECK();
   };
 
@@ -5041,31 +5352,31 @@ inline void launch_se_dense_attn(CudaContext& ctx,
 // High-occupancy 1-warp-per-(ql, k) Direct Small Slater for Single-Move SE-MH (`4 < ne <= rank+1`):
 // 4 warps = 128 threads/CTA -> 100% warp occupancy (vs 25% in group kernel when `K_try == 1`)!
 template <typename T>
-__global__ __launch_bounds__(128) void se_direct_small_slater_single_move_kernel(
-    std::size_t q0,
-    std::size_t w0,
-    std::size_t Q_c,
-    std::size_t ne,
-    std::size_t ns0,
-    std::size_t s1,
-    std::size_t ns1,
-    std::size_t K,
-    std::size_t rank,
-    const int* d_group_walker,
-    const int* d_group_elec,
-    const int* d_move_group,
-    const T* d_a1e_base,
-    const T* d_env_lr_base,
-    const T* d_v_active,
-    const T* d_a1e_e_q,
-    const T* d_env_lr_e_q,
-    const T* d_olr_spin,
-    double* signs_q_out,
-    double* logdets_q_out) {
+__global__ __launch_bounds__(128) void se_direct_small_slater_single_move_kernel(std::size_t q0,
+                                                                                 std::size_t w0,
+                                                                                 std::size_t Q_c,
+                                                                                 std::size_t ne,
+                                                                                 std::size_t ns0,
+                                                                                 std::size_t s1,
+                                                                                 std::size_t ns1,
+                                                                                 std::size_t K,
+                                                                                 std::size_t rank,
+                                                                                 const int* d_group_walker,
+                                                                                 const int* d_group_elec,
+                                                                                 const int* d_move_group,
+                                                                                 const T* d_a1e_base,
+                                                                                 const T* d_env_lr_base,
+                                                                                 const T* d_v_active,
+                                                                                 const T* d_a1e_e_q,
+                                                                                 const T* d_env_lr_e_q,
+                                                                                 const T* d_olr_spin,
+                                                                                 double* signs_q_out,
+                                                                                 double* logdets_q_out) {
   const int wid = static_cast<int>(threadIdx.x >> 5);
   const int lane = static_cast<int>(threadIdx.x & 31);
   const std::size_t qk = (static_cast<std::size_t>(blockIdx.x) << 2) + static_cast<std::size_t>(wid);
-  if (qk >= Q_c * K) return;
+  if (qk >= Q_c * K)
+    return;
 
   const std::size_t ql = qk / K;
   const std::size_t k = qk % K;
@@ -5134,8 +5445,7 @@ __device__ __forceinline__ std::uint64_t se_val_bits(T v) {
 
 template <typename T>
 __device__ __forceinline__ bool se_pos3_eq(const T* a, const T* b) {
-  return (se_val_bits(a[0]) == se_val_bits(b[0])) &&
-         (se_val_bits(a[1]) == se_val_bits(b[1])) &&
+  return (se_val_bits(a[0]) == se_val_bits(b[0])) && (se_val_bits(a[1]) == se_val_bits(b[1])) &&
          (se_val_bits(a[2]) == se_val_bits(b[2]));
 }
 
@@ -5207,31 +5517,31 @@ __global__ void se_hash_params_kernel(const T* d_params,
 // against BOTH 2-slot ring-buffer `StageBSlot`s in a single pass!
 // `d_stats4_out`: `[n_moved_1, n_moved_multi, n_matched_s0, n_matched_s1]`.
 template <typename T>
-__global__ __launch_bounds__(128) void se_diff_and_match_walkers_kernel(
-    std::size_t B,
-    std::size_t ne,
-    const T* d_R_new,
-    const T* d_R_cached,
-    bool s0_valid,
-    const int* s0_wq_start,
-    const int* s0_wq_end,
-    const int* s0_move_e,
-    const T* s0_move_pos,
-    bool s1_valid,
-    const int* s1_wq_start,
-    const int* s1_wq_end,
-    const int* s1_move_e,
-    const T* s1_move_pos,
-    unsigned int* d_stats4_out,
-    int* d_upd0_w,
-    int* d_upd0_e,
-    int* d_upd0_ql,
-    int* d_upd1_w,
-    int* d_upd1_e,
-    int* d_upd1_ql) {
+__global__ __launch_bounds__(128) void se_diff_and_match_walkers_kernel(std::size_t B,
+                                                                        std::size_t ne,
+                                                                        const T* d_R_new,
+                                                                        const T* d_R_cached,
+                                                                        bool s0_valid,
+                                                                        const int* s0_wq_start,
+                                                                        const int* s0_wq_end,
+                                                                        const int* s0_move_e,
+                                                                        const T* s0_move_pos,
+                                                                        bool s1_valid,
+                                                                        const int* s1_wq_start,
+                                                                        const int* s1_wq_end,
+                                                                        const int* s1_move_e,
+                                                                        const T* s1_move_pos,
+                                                                        unsigned int* d_stats4_out,
+                                                                        int* d_upd0_w,
+                                                                        int* d_upd0_e,
+                                                                        int* d_upd0_ql,
+                                                                        int* d_upd1_w,
+                                                                        int* d_upd1_e,
+                                                                        int* d_upd1_ql) {
   const std::size_t w = (static_cast<std::size_t>(blockIdx.x) << 2) + (threadIdx.x >> 5);
   const int lane = static_cast<int>(threadIdx.x & 31);
-  if (w >= B) return;
+  if (w >= B)
+    return;
 
   const T* rn = d_R_new + w * ne * 3;
   const T* rc = d_R_cached + w * ne * 3;
@@ -5247,7 +5557,8 @@ __global__ __launch_bounds__(128) void se_diff_and_match_walkers_kernel(
     }
   }
 
-  if (lane != 0 || moved_cnt == 0) return;
+  if (lane != 0 || moved_cnt == 0)
+    return;
   if (moved_cnt > 1) {
     atomicAdd(d_stats4_out + 1, 1u);
     return;
@@ -5293,31 +5604,30 @@ struct SeDensePtrArray {
 // MUST run BEFORE overwriting `d_R_base[w, e]` and `d_u_ctx_base[w, e]`.
 // 4 warps = 128 threads/CTA -> 4 moved walkers/CTA sharing NJ weights in SMEM!
 template <typename T>
-__global__ __launch_bounds__(128) void se_cache_update_jastrow_kernel(
-    std::size_t M_upd,
-    std::size_t ne,
-    bool nj_enabled,
-    std::size_t d_u,
-    std::size_t d_h,
-    T nj_scale,
-    net::PairDamping<T> damping,
-    bool add_simple_ee,
-    int n_alpha,
-    const T* p_ee_par,
-    const T* p_ee_anti,
-    const int* d_upd_w,
-    const int* d_upd_e,
-    const int* d_upd_ql,
-    const T* d_R_base,
-    const T* d_spins,
-    const T* d_slot_move_pos,
-    const T* d_u_ctx_base,
-    const T* d_slot_u_ctx_q,
-    const T* d_nj_w1,
-    const T* d_nj_b1,
-    const T* d_nj_w2,
-    double* d_j_tot_base,
-    double* d_j_e_base) {
+__global__ __launch_bounds__(128) void se_cache_update_jastrow_kernel(std::size_t M_upd,
+                                                                      std::size_t ne,
+                                                                      bool nj_enabled,
+                                                                      std::size_t d_u,
+                                                                      std::size_t d_h,
+                                                                      T nj_scale,
+                                                                      net::PairDamping<T> damping,
+                                                                      bool add_simple_ee,
+                                                                      int n_alpha,
+                                                                      const T* p_ee_par,
+                                                                      const T* p_ee_anti,
+                                                                      const int* d_upd_w,
+                                                                      const int* d_upd_e,
+                                                                      const int* d_upd_ql,
+                                                                      const T* d_R_base,
+                                                                      const T* d_spins,
+                                                                      const T* d_slot_move_pos,
+                                                                      const T* d_u_ctx_base,
+                                                                      const T* d_slot_u_ctx_q,
+                                                                      const T* d_nj_w1,
+                                                                      const T* d_nj_b1,
+                                                                      const T* d_nj_w2,
+                                                                      double* d_j_tot_base,
+                                                                      double* d_j_e_base) {
   const int tid = static_cast<int>(threadIdx.x);
   const int wid = tid >> 5;
   const int lane = tid & 31;
@@ -5350,7 +5660,8 @@ __global__ __launch_bounds__(128) void se_cache_update_jastrow_kernel(
     }
     __syncthreads();
   }
-  if (m >= M_upd) return;
+  if (m >= M_upd)
+    return;
 
   const std::size_t w = static_cast<std::size_t>(d_upd_w[m]);
   const std::size_t e = static_cast<std::size_t>(d_upd_e[m]);
@@ -5380,8 +5691,7 @@ __global__ __launch_bounds__(128) void se_cache_update_jastrow_kernel(
   const double num_par = -kCuspPar3D * a_par * a_par;
   const double num_anti = -kCuspAnti3D * a_anti * a_anti;
 
-  auto eval_pair_val = [&](T rex, T rey, T rez, const T* ue_ptr,
-                           T rjx, T rjy, T rjz, const T* uj_ptr,
+  auto eval_pair_val = [&](T rex, T rey, T rez, const T* ue_ptr, T rjx, T rjy, T rjz, const T* uj_ptr,
                            std::size_t rbf_off, bool same_sp) -> double {
     const T vx = rjx - rex;
     const T vy = rjy - rey;
@@ -5421,7 +5731,8 @@ __global__ __launch_bounds__(128) void se_cache_update_jastrow_kernel(
 
   double sum_new = 0.0;
   for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
-    if (j == e) continue;
+    if (j == e)
+      continue;
     const T rjx = R_w[j * 3 + 0], rjy = R_w[j * 3 + 1], rjz = R_w[j * 3 + 2];
     const T* uj_ptr = nj_enabled ? (d_u_ctx_base + (w * ne + j) * d_u) : nullptr;
     const bool same_rbf = (sp_e * d_spins[j] > T(0));
@@ -5444,44 +5755,44 @@ __global__ __launch_bounds__(128) void se_cache_update_jastrow_kernel(
 // `u_ctx`, `b_u_all_base`, (if `!use_lemma`) `a1e`/`env_lr`, row `e` + col `e` of `l0_logits`,
 // AND O(ne * d_a) exact update of `(d_l0_m_base, d_l0_S_base, d_l0_O_base)`!
 template <typename T>
-__global__ __launch_bounds__(128) void se_cache_update_rows_and_logits_kernel(
-    std::size_t M_upd,
-    std::size_t ne,
-    std::size_t H,
-    std::size_t qk_dim,
-    std::size_t v_dim,
-    std::size_t l0_cols,
-    std::size_t n_dense,
-    std::size_t dn_cols,
-    std::size_t h_tot,
-    bool nj_enabled,
-    std::size_t d_u,
-    bool update_nonlemma_orb,
-    std::size_t K,
-    std::size_t rank,
-    const int* d_upd_w,
-    const int* d_upd_e,
-    const int* d_upd_ql,
-    const T* d_slot_move_pos,
-    const T* d_slot_l0_qkv_q,
-    SeDensePtrArray<T> dn_ptrs,
-    const T* d_slot_u_ctx_q,
-    const T* d_slot_b_e_q,
-    const T* d_slot_da1e_q,
-    const T* d_slot_env_lr_e_q,
-    T* d_R_base,
-    T* d_l0_qkv_base,
-    T* d_l0_logits_base,
-    T* d_b_u_all_base,
-    T* d_u_ctx_base,
-    T* d_a1e_base,
-    T* d_env_lr_base,
-    T* d_l0_m_base = nullptr,
-    T* d_l0_S_base = nullptr,
-    T* d_l0_O_base = nullptr,
-    const int* d_walker_age = nullptr) {
+__global__ __launch_bounds__(128) void se_cache_update_rows_and_logits_kernel(std::size_t M_upd,
+                                                                              std::size_t ne,
+                                                                              std::size_t H,
+                                                                              std::size_t qk_dim,
+                                                                              std::size_t v_dim,
+                                                                              std::size_t l0_cols,
+                                                                              std::size_t n_dense,
+                                                                              std::size_t dn_cols,
+                                                                              std::size_t h_tot,
+                                                                              bool nj_enabled,
+                                                                              std::size_t d_u,
+                                                                              bool update_nonlemma_orb,
+                                                                              std::size_t K,
+                                                                              std::size_t rank,
+                                                                              const int* d_upd_w,
+                                                                              const int* d_upd_e,
+                                                                              const int* d_upd_ql,
+                                                                              const T* d_slot_move_pos,
+                                                                              const T* d_slot_l0_qkv_q,
+                                                                              SeDensePtrArray<T> dn_ptrs,
+                                                                              const T* d_slot_u_ctx_q,
+                                                                              const T* d_slot_b_e_q,
+                                                                              const T* d_slot_da1e_q,
+                                                                              const T* d_slot_env_lr_e_q,
+                                                                              T* d_R_base,
+                                                                              T* d_l0_qkv_base,
+                                                                              T* d_l0_logits_base,
+                                                                              T* d_b_u_all_base,
+                                                                              T* d_u_ctx_base,
+                                                                              T* d_a1e_base,
+                                                                              T* d_env_lr_base,
+                                                                              T* d_l0_m_base = nullptr,
+                                                                              T* d_l0_S_base = nullptr,
+                                                                              T* d_l0_O_base = nullptr,
+                                                                              const int* d_walker_age = nullptr) {
   const std::size_t m = static_cast<std::size_t>(blockIdx.x);
-  if (m >= M_upd) return;
+  if (m >= M_upd)
+    return;
   const int tid = static_cast<int>(threadIdx.x);
   const int wid = tid >> 5;
   const int lane = tid & 31;
@@ -5506,7 +5817,8 @@ __global__ __launch_bounds__(128) void se_cache_update_rows_and_logits_kernel(
     s_w_all = reinterpret_cast<T*>(smem_raw + off_b);
 
     const T* v_old_g = d_l0_qkv_base + we * l0_cols + 2 * d_qk;
-    for (std::size_t c = static_cast<std::size_t>(tid); c < d_a; c += 128) s_v_old[c] = v_old_g[c];
+    for (std::size_t c = static_cast<std::size_t>(tid); c < d_a; c += 128)
+      s_v_old[c] = v_old_g[c];
     const T* logits_w_old = d_l0_logits_base + w * H * ne * ne;
     for (std::size_t hi = static_cast<std::size_t>(tid); hi < H * ne; hi += 128) {
       const std::size_t h = hi / ne;
@@ -5543,7 +5855,8 @@ __global__ __launch_bounds__(128) void se_cache_update_rows_and_logits_kernel(
     for (std::size_t idx = static_cast<std::size_t>(tid); idx < ne * h_tot; idx += 128) {
       const std::size_t j = idx / h_tot;
       const std::size_t c = idx % h_tot;
-      if (j == e) continue;
+      if (j == e)
+        continue;
       const std::size_t a = (e < j) ? e : j;
       const std::size_t b_e = (e < j) ? j : e;
       bu_w[upair_index_se(a, b_e, ne) * h_tot + c] = bq[idx];
@@ -5577,11 +5890,13 @@ __global__ __launch_bounds__(128) void se_cache_update_rows_and_logits_kernel(
     const T* q_j = qkv_w + j * l0_cols + hq;
     const T* k_j = qkv_w + j * l0_cols + d_qk + hq;
     T z_ej = b_ej;
-    for (std::size_t mm = 0; mm < qk_dim; ++mm) z_ej = se_fma(q_e[hq + mm], k_j[mm], z_ej);
+    for (std::size_t mm = 0; mm < qk_dim; ++mm)
+      z_ej = se_fma(q_e[hq + mm], k_j[mm], z_ej);
     logits_w[(h * ne + e) * ne + j] = z_ej;
     if (j != e) {
       T z_je = b_ej;
-      for (std::size_t mm = 0; mm < qk_dim; ++mm) z_je = se_fma(q_j[mm], k_e[hq + mm], z_je);
+      for (std::size_t mm = 0; mm < qk_dim; ++mm)
+        z_je = se_fma(q_j[mm], k_e[hq + mm], z_je);
       logits_w[(h * ne + j) * ne + e] = z_je;
     }
   }
@@ -5636,7 +5951,8 @@ __global__ __launch_bounds__(128) void se_cache_update_rows_and_logits_kernel(
           T max_z = se_neg_inf<T>();
           for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
             const T z = z_row[j];
-            if (z > max_z) max_z = z;
+            if (z > max_z)
+              max_z = z;
           }
           max_z = warp_max_se<T>(max_z);
           T sum_e = T(0);
@@ -5686,41 +6002,41 @@ __global__ __launch_bounds__(128) void se_cache_update_rows_and_logits_kernel(
 // Runs end-to-end in `InvT` (`SeDf64` 48-bit ~3e-15 on 100% FP32 pipes for T4/L4/RTX -> ZERO FP64 stalls
 // and ZERO FP32 drift across 5+ sweeps; IEEE `double` for FP64 models and native-FP64 A100/H100!).
 template <typename T, typename InvT>
-__global__ __launch_bounds__(256) void se_cache_woodbury_update_kernel(
-    std::size_t M_upd,
-    std::size_t Q_saved,
-    std::size_t ne,
-    std::size_t ns0,
-    std::size_t s1,
-    std::size_t ns1,
-    std::size_t K,
-    std::size_t rank,
-    int max_age,
-    double max_c_limit,
-    double min_piv_ratio,
-    double max_inv_limit,
-    const int* d_upd_w,
-    const int* d_upd_e,
-    const int* d_upd_ql,
-    const int* d_walker_age,
-    const T* d_slot_da1e_q,
-    const T* d_slot_env_lr_e_q,
-    const T* d_slot_olr_spin,
-    T* d_a1e_base,
-    T* d_env_lr_base,
-    T* d_P_base,
-    InvT* d_Minv_io,
-    InvT* d_Bmat_io,
-    double* d_signs_base,
-    double* d_logdets_base,
-    std::uint8_t* d_det_bad,
-    unsigned int* d_refresh_cnt,
-    int* d_refresh_w,
-    int* d_refresh_k) {
+__global__ __launch_bounds__(256) void se_cache_woodbury_update_kernel(std::size_t M_upd,
+                                                                       std::size_t Q_saved,
+                                                                       std::size_t ne,
+                                                                       std::size_t ns0,
+                                                                       std::size_t s1,
+                                                                       std::size_t ns1,
+                                                                       std::size_t K,
+                                                                       std::size_t rank,
+                                                                       int max_age,
+                                                                       double max_c_limit,
+                                                                       double min_piv_ratio,
+                                                                       double max_inv_limit,
+                                                                       const int* d_upd_w,
+                                                                       const int* d_upd_e,
+                                                                       const int* d_upd_ql,
+                                                                       const int* d_walker_age,
+                                                                       const T* d_slot_da1e_q,
+                                                                       const T* d_slot_env_lr_e_q,
+                                                                       const T* d_slot_olr_spin,
+                                                                       T* d_a1e_base,
+                                                                       T* d_env_lr_base,
+                                                                       T* d_P_base,
+                                                                       InvT* d_Minv_io,
+                                                                       InvT* d_Bmat_io,
+                                                                       double* d_signs_base,
+                                                                       double* d_logdets_base,
+                                                                       std::uint8_t* d_det_bad,
+                                                                       unsigned int* d_refresh_cnt,
+                                                                       int* d_refresh_w,
+                                                                       int* d_refresh_k) {
   using MagT = std::conditional_t<std::is_same_v<InvT, SeDf64>, float, double>;
   const std::size_t k = static_cast<std::size_t>(blockIdx.x);
   const std::size_t m = static_cast<std::size_t>(blockIdx.y);
-  if (k >= K || m >= M_upd) return;
+  if (k >= K || m >= M_upd)
+    return;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int wid = tid >> 5;
@@ -5810,7 +6126,8 @@ __global__ __launch_bounds__(256) void se_cache_woodbury_update_kernel(
                                inv_fma_f(g_Minv[(j + 2) * ne + i], s_da[j + 2],
                                          inv_fma_f(g_Minv[(j + 3) * ne + i], s_da[j + 3], yi))));
     }
-    for (; j < ne; ++j) yi = inv_fma_f(g_Minv[j * ne + i], s_da[j], yi);
+    for (; j < ne; ++j)
+      yi = inv_fma_f(g_Minv[j * ne + i], s_da[j], yi);
     s_Z[i] = yi;
   }
   __syncthreads();
@@ -5829,12 +6146,12 @@ __global__ __launch_bounds__(256) void se_cache_woodbury_update_kernel(
       const T* dpr = s_dP_T + r * ne_pad;
       std::size_t i = 0;
       for (; i + 3 < ne; i += 4) {
-        acc = inv_fma_f(zp[i + 0], dpr[i + 0],
-                        inv_fma_f(zp[i + 1], dpr[i + 1],
-                                  inv_fma_f(zp[i + 2], dpr[i + 2],
-                                            inv_fma_f(zp[i + 3], dpr[i + 3], acc))));
+        acc = inv_fma_f(
+            zp[i + 0], dpr[i + 0],
+            inv_fma_f(zp[i + 1], dpr[i + 1], inv_fma_f(zp[i + 2], dpr[i + 2], inv_fma_f(zp[i + 3], dpr[i + 3], acc))));
       }
-      for (; i < ne; ++i) acc = inv_fma_f(zp[i], dpr[i], acc);
+      for (; i < ne; ++i)
+        acc = inv_fma_f(zp[i], dpr[i], acc);
       s_C[idx] = (p == q) ? inv_add(acc, inv_one<InvT>()) : acc;
     }
   }
@@ -5842,7 +6159,8 @@ __global__ __launch_bounds__(256) void se_cache_woodbury_update_kernel(
 
   // 5. Warp 0 performs partial-pivoting LU of `s_C[dim, dim]` in `InvT` (storing `L` & `U` in-place!)
   if (wid == 0) {
-    for (std::size_t p = static_cast<std::size_t>(lane); p < dim; p += 32) s_piv[p] = static_cast<int>(p);
+    for (std::size_t p = static_cast<std::size_t>(lane); p < dim; p += 32)
+      s_piv[p] = static_cast<int>(p);
     MagT max_c = MagT(0);
     int nonfinite = 0;
     for (std::size_t idx = static_cast<std::size_t>(lane); idx < dd; idx += 32) {
@@ -5850,10 +6168,10 @@ __global__ __launch_bounds__(256) void se_cache_woodbury_update_kernel(
       if (!inv_isfinite(cval)) {
         nonfinite = 1;
       } else {
-        const MagT av = std::is_same_v<InvT, SeDf64>
-                            ? static_cast<MagT>(inv_abs_f32(cval))
-                            : static_cast<MagT>(inv_abs_f64(cval));
-        if (av > max_c) max_c = av;
+        const MagT av =
+            std::is_same_v<InvT, SeDf64> ? static_cast<MagT>(inv_abs_f32(cval)) : static_cast<MagT>(inv_abs_f64(cval));
+        if (av > max_c)
+          max_c = av;
       }
     }
     const bool any_nf = (__ballot_sync(kFullMask, nonfinite != 0) != 0);
@@ -5868,11 +6186,9 @@ __global__ __launch_bounds__(256) void se_cache_woodbury_update_kernel(
       int my_row = static_cast<int>(p);
       for (std::size_t r = p + static_cast<std::size_t>(lane); r < dim; r += 32) {
         const InvT cval = s_C[r * dim + p];
-        const MagT v = inv_isfinite(cval)
-                           ? (std::is_same_v<InvT, SeDf64>
-                                  ? static_cast<MagT>(inv_abs_f32(cval))
-                                  : static_cast<MagT>(inv_abs_f64(cval)))
-                           : MagT(-1);
+        const MagT v = inv_isfinite(cval) ? (std::is_same_v<InvT, SeDf64> ? static_cast<MagT>(inv_abs_f32(cval))
+                                                                          : static_cast<MagT>(inv_abs_f64(cval)))
+                                          : MagT(-1);
         if (v > my_abs) {
           my_abs = v;
           my_row = static_cast<int>(r);
@@ -5894,7 +6210,8 @@ __global__ __launch_bounds__(256) void se_cache_woodbury_update_kernel(
         min_piv = MagT(0);
         break;
       }
-      if (my_abs < min_piv) min_piv = my_abs;
+      if (my_abs < min_piv)
+        min_piv = my_abs;
       if (static_cast<std::size_t>(my_row) != p) {
         sgn = -sgn;
         if (lane == 0) {
@@ -5910,7 +6227,8 @@ __global__ __launch_bounds__(256) void se_cache_woodbury_update_kernel(
         __syncwarp();
       }
       const InvT piv = s_C[p * dim + p];
-      if (inv_is_neg(piv)) sgn = -sgn;
+      if (inv_is_neg(piv))
+        sgn = -sgn;
       if (lane == 0) {
         log_prod *= inv_abs_f64(piv);
         if (log_prod < 1.0e-100 || log_prod > 1.0e100) {
@@ -5934,9 +6252,9 @@ __global__ __launch_bounds__(256) void se_cache_woodbury_update_kernel(
       }
     }
     if (lane == 0) {
-      if (sgn != 0.0 && log_prod != 1.0) logabs += log(log_prod);
-      const bool bad = any_nf || (sgn == 0.0) || !isfinite(logabs) ||
-                       (max_c_init > max_c_limit) ||
+      if (sgn != 0.0 && log_prod != 1.0)
+        logabs += log(log_prod);
+      const bool bad = any_nf || (sgn == 0.0) || !isfinite(logabs) || (max_c_init > max_c_limit) ||
                        (static_cast<double>(min_piv) < max_c_init * min_piv_ratio);
       s_c_bad = bad ? 1 : 0;
       s_sgn_c = sgn;
@@ -5965,17 +6283,21 @@ __global__ __launch_bounds__(256) void se_cache_woodbury_update_kernel(
       for (std::size_t p = 0; p < dim; ++p) {
         InvT sum = xc[p];
         const InvT* cp = s_C + p * dim;
-        for (std::size_t q = 0; q < p; ++q) sum = inv_fma(inv_neg(cp[q]), xc[q], sum);
+        for (std::size_t q = 0; q < p; ++q)
+          sum = inv_fma(inv_neg(cp[q]), xc[q], sum);
         xc[p] = sum;
       }
       for (std::size_t p = dim; p-- > 0;) {
         InvT sum = xc[p];
         const InvT* cp = s_C + p * dim;
-        for (std::size_t q = p + 1; q < dim; ++q) sum = inv_fma(inv_neg(cp[q]), xc[q], sum);
+        for (std::size_t q = p + 1; q < dim; ++q)
+          sum = inv_fma(inv_neg(cp[q]), xc[q], sum);
         xc[p] = inv_div(sum, cp[p]);
       }
-      for (std::size_t p = 0; p < dim; ++p) s_X[p * ne + c] = xc[p];
-      for (std::size_t s = 0; s < rank; ++s) g_Bmat[s * ne + c] = xc[1 + s];
+      for (std::size_t p = 0; p < dim; ++p)
+        s_X[p * ne + c] = xc[p];
+      for (std::size_t s = 0; s < rank; ++s)
+        g_Bmat[s * ne + c] = xc[1 + s];
     }
   } else {
     for (std::size_t c = static_cast<std::size_t>(tid); c < ne; c += 256) {
@@ -5985,13 +6307,15 @@ __global__ __launch_bounds__(256) void se_cache_woodbury_update_kernel(
       for (std::size_t p = 0; p < dim; ++p) {
         InvT sum = s_X[p * ne + c];
         const InvT* cp = s_C + p * dim;
-        for (std::size_t q = 0; q < p; ++q) sum = inv_fma(inv_neg(cp[q]), s_X[q * ne + c], sum);
+        for (std::size_t q = 0; q < p; ++q)
+          sum = inv_fma(inv_neg(cp[q]), s_X[q * ne + c], sum);
         s_X[p * ne + c] = sum;
       }
       for (std::size_t p = dim; p-- > 0;) {
         InvT sum = s_X[p * ne + c];
         const InvT* cp = s_C + p * dim;
-        for (std::size_t q = p + 1; q < dim; ++q) sum = inv_fma(inv_neg(cp[q]), s_X[q * ne + c], sum);
+        for (std::size_t q = p + 1; q < dim; ++q)
+          sum = inv_fma(inv_neg(cp[q]), s_X[q * ne + c], sum);
         s_X[p * ne + c] = inv_div(sum, cp[p]);
       }
       for (std::size_t s = 0; s < rank; ++s) {
@@ -6015,7 +6339,8 @@ __global__ __launch_bounds__(256) void se_cache_woodbury_update_kernel(
         m_reg[it] = (t < ne) ? mj[t] : inv_zero<InvT>();
       }
     }
-    if (lane == 0) s_yrow[0] = mj[e];
+    if (lane == 0)
+      s_yrow[0] = mj[e];
     std::size_t r = 0;
     for (; r + 3 < rank; r += 4) {
       InvT a0 = inv_zero<InvT>(), a1 = inv_zero<InvT>(), a2 = inv_zero<InvT>(), a3 = inv_zero<InvT>();
@@ -6062,7 +6387,8 @@ __global__ __launch_bounds__(256) void se_cache_woodbury_update_kernel(
 #pragma unroll
         for (int it = 0; it < 4; ++it) {
           const std::size_t t = static_cast<std::size_t>(lane) + static_cast<std::size_t>(it) * 32;
-          if (t < ne) acc = inv_fma_f(m_reg[it], dr[t], acc);
+          if (t < ne)
+            acc = inv_fma_f(m_reg[it], dr[t], acc);
         }
       } else {
         for (std::size_t t = static_cast<std::size_t>(lane); t < ne; t += 32) {
@@ -6070,7 +6396,8 @@ __global__ __launch_bounds__(256) void se_cache_woodbury_update_kernel(
         }
       }
       acc = inv_warp_sum(acc);
-      if (lane == 0) s_yrow[1 + r] = acc;
+      if (lane == 0)
+        s_yrow[1 + r] = acc;
     }
     __syncwarp();
 
@@ -6080,30 +6407,32 @@ __global__ __launch_bounds__(256) void se_cache_woodbury_update_kernel(
         const std::size_t c = static_cast<std::size_t>(lane) + static_cast<std::size_t>(it) * 32;
         if (c < ne) {
           InvT v = m_reg[it];
-          for (std::size_t p = 0; p < dim; ++p) v = inv_fma(inv_neg(s_yrow[p]), s_X[p * ne + c], v);
+          for (std::size_t p = 0; p < dim; ++p)
+            v = inv_fma(inv_neg(s_yrow[p]), s_X[p * ne + c], v);
           mj[c] = v;
           if (!inv_isfinite(v)) {
             loc_bad = 1;
           } else {
-            const MagT av = std::is_same_v<InvT, SeDf64>
-                                ? static_cast<MagT>(inv_abs_f32(v))
-                                : static_cast<MagT>(inv_abs_f64(v));
-            if (av > loc_max_inv) loc_max_inv = av;
+            const MagT av =
+                std::is_same_v<InvT, SeDf64> ? static_cast<MagT>(inv_abs_f32(v)) : static_cast<MagT>(inv_abs_f64(v));
+            if (av > loc_max_inv)
+              loc_max_inv = av;
           }
         }
       }
     } else {
       for (std::size_t c = static_cast<std::size_t>(lane); c < ne; c += 32) {
         InvT v = mj[c];
-        for (std::size_t p = 0; p < dim; ++p) v = inv_fma(inv_neg(s_yrow[p]), s_X[p * ne + c], v);
+        for (std::size_t p = 0; p < dim; ++p)
+          v = inv_fma(inv_neg(s_yrow[p]), s_X[p * ne + c], v);
         mj[c] = v;
         if (!inv_isfinite(v)) {
           loc_bad = 1;
         } else {
-          const MagT av = std::is_same_v<InvT, SeDf64>
-                              ? static_cast<MagT>(inv_abs_f32(v))
-                              : static_cast<MagT>(inv_abs_f64(v));
-          if (av > loc_max_inv) loc_max_inv = av;
+          const MagT av =
+              std::is_same_v<InvT, SeDf64> ? static_cast<MagT>(inv_abs_f32(v)) : static_cast<MagT>(inv_abs_f64(v));
+          if (av > loc_max_inv)
+            loc_max_inv = av;
         }
       }
     }
@@ -6121,7 +6450,8 @@ __global__ __launch_bounds__(256) void se_cache_woodbury_update_kernel(
     MagT gmax = s_wmax[0];
     int gbad = s_wbad[0];
     for (int ww = 1; ww < 8; ++ww) {
-      if (s_wmax[ww] > gmax) gmax = s_wmax[ww];
+      if (s_wmax[ww] > gmax)
+        gmax = s_wmax[ww];
       gbad |= s_wbad[ww];
     }
     if (gbad != 0 || static_cast<double>(gmax) > max_inv_limit) {
@@ -6136,19 +6466,16 @@ __global__ __launch_bounds__(256) void se_cache_woodbury_update_kernel(
   }
 }
 
-static __global__ void se_cache_init_staggered_age_kernel(std::size_t B_c,
-                                                          int max_age,
-                                                          int* d_walker_age) {
+static __global__ void se_cache_init_staggered_age_kernel(std::size_t B_c, int max_age, int* d_walker_age) {
   const std::size_t w = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (w < B_c) d_walker_age[w] = (max_age > 1) ? static_cast<int>(w % static_cast<std::size_t>(max_age)) : 0;
+  if (w < B_c)
+    d_walker_age[w] = (max_age > 1) ? static_cast<int>(w % static_cast<std::size_t>(max_age)) : 0;
 }
 
-static __global__ void se_cache_bump_age_kernel(std::size_t M_upd,
-                                                const int* d_upd_w,
-                                                int max_age,
-                                                int* d_walker_age) {
+static __global__ void se_cache_bump_age_kernel(std::size_t M_upd, const int* d_upd_w, int max_age, int* d_walker_age) {
   const std::size_t m = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (m >= M_upd) return;
+  if (m >= M_upd)
+    return;
   const int w = d_upd_w[m];
   const int cur = d_walker_age[w];
   d_walker_age[w] = (cur >= max_age) ? 0 : (cur + 1);
@@ -6167,7 +6494,8 @@ __global__ void se_assemble_refresh_m_f64_kernel(std::size_t n_ref,
                                                  double* d_M_ref_out) {
   const std::size_t nn = ne * ne;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= n_ref * nn) return;
+  if (idx >= n_ref * nn)
+    return;
   const std::size_t m = idx / nn;
   const std::size_t rem = idx % nn;
   const std::size_t i = rem / ne;
@@ -6202,7 +6530,8 @@ __global__ void se_scatter_refresh_and_bmat_kernel(std::size_t n_ref,
                                                    InvT* d_Bmat_base,
                                                    std::uint8_t* d_det_bad_base) {
   const std::size_t m = static_cast<std::size_t>(blockIdx.x);
-  if (m >= n_ref) return;
+  if (m >= n_ref)
+    return;
   const int tid = static_cast<int>(threadIdx.x);
   const std::size_t w = static_cast<std::size_t>(d_ref_w[m]);
   const std::size_t k = static_cast<std::size_t>(d_ref_k[m]);
@@ -6225,14 +6554,16 @@ __global__ void se_scatter_refresh_and_bmat_kernel(std::size_t n_ref,
     const std::size_t j = idx % ne;
     double acc = 0.0;
     const double* vr = v_k + r * ne;
-    for (std::size_t t = 0; t < ne; ++t) acc = fma(vr[t], src_inv[t * ne + j], acc);
+    for (std::size_t t = 0; t < ne; ++t)
+      acc = fma(vr[t], src_inv[t * ne + j], acc);
     dst_b[idx] = inv_from_f64<InvT>(acc);
   }
 }
 
 static __global__ void se_cast_f64_to_df64_kernel(std::size_t n, const double* src, SeDf64* dst) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx < n) dst[idx] = df_from_f64(src[idx]);
+  if (idx < n)
+    dst[idx] = df_from_f64(src[idx]);
 }
 
 static __global__ void se_build_slot_move_meta_kernel(std::size_t Q_c,
@@ -6241,7 +6572,8 @@ static __global__ void se_build_slot_move_meta_kernel(std::size_t Q_c,
                                                       const int* d_move_group,
                                                       int* d_slot_move_e) {
   const std::size_t ql = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (ql >= Q_c) return;
+  if (ql >= Q_c)
+    return;
   d_slot_move_e[ql] = d_group_elec[d_move_group[q0 + ql]];
 }
 
@@ -6349,8 +6681,12 @@ struct SeBaseCache {
     next_slot = 0;
   }
 
-  void release_unused_buffers(bool need_lemma, bool df64_inv, bool need_l0_o,
-                              bool need_h, bool need_nj, bool need_jas) {
+  void release_unused_buffers(bool need_lemma,
+                              bool df64_inv,
+                              bool need_l0_o,
+                              bool need_h,
+                              bool need_nj,
+                              bool need_jas) {
     if (!need_lemma || df64_inv) {
       d_Minv_f64 = DeviceBuffer<double>{};
       d_Bmat_f64 = DeviceBuffer<double>{};
@@ -6370,8 +6706,10 @@ struct SeBaseCache {
       d_l0_S_base = DeviceBuffer<T>{};
       d_l0_O_base = DeviceBuffer<T>{};
     }
-    if (!need_h) d_b_u_all_base = DeviceBuffer<T>{};
-    if (!need_nj) d_u_ctx_base = DeviceBuffer<T>{};
+    if (!need_h)
+      d_b_u_all_base = DeviceBuffer<T>{};
+    if (!need_nj)
+      d_u_ctx_base = DeviceBuffer<T>{};
     if (!need_jas) {
       d_j_tot_base = DeviceBuffer<double>{};
       d_j_e_base = DeviceBuffer<double>{};
@@ -6420,16 +6758,18 @@ struct SeCachePool {
   std::array<SeBaseCache<T>, kMaxEntries> entries;
   std::uint64_t clock = 0;
 
-  SeBaseCache<T>& acquire(int dev_id, const T* d_params, std::size_t s_idx, std::uint64_t cfg_fp,
-                          std::size_t need_bytes, std::size_t total_cap) {
+  SeBaseCache<T>& acquire(int dev_id,
+                          const T* d_params,
+                          std::size_t s_idx,
+                          std::uint64_t cfg_fp,
+                          std::size_t need_bytes,
+                          std::size_t total_cap) {
     // 1. Exact match on `(device_id, d_params, active_state_idx, cfg_fp)` -> zero thrashing across
     //    multi-wavefunction (`wf_` vs `base_wf_`), excited states, and multi-GPU!
     std::size_t chosen = kMaxEntries;
     for (std::size_t i = 0; i < kMaxEntries; ++i) {
-      if (entries[i].valid && entries[i].device_id == dev_id &&
-          entries[i].d_params_ptr == d_params &&
-          entries[i].active_state_idx == s_idx &&
-          entries[i].cfg_fp == cfg_fp) {
+      if (entries[i].valid && entries[i].device_id == dev_id && entries[i].d_params_ptr == d_params &&
+          entries[i].active_state_idx == s_idx && entries[i].cfg_fp == cfg_fp) {
         chosen = i;
         break;
       }
@@ -6448,7 +6788,8 @@ struct SeCachePool {
           lru_idx = i;
         }
       }
-      if (chosen == kMaxEntries) chosen = lru_idx;
+      if (chosen == kMaxEntries)
+        chosen = lru_idx;
       entries[chosen].release();
     }
     entries[chosen].lru_tick = ++clock;
@@ -6459,14 +6800,16 @@ struct SeCachePool {
       std::size_t victim = kMaxEntries;
       std::uint64_t vmin = std::numeric_limits<std::uint64_t>::max();
       for (std::size_t i = 0; i < kMaxEntries; ++i) {
-        if (i == chosen || entries[i].alloc_bytes == 0) continue;
+        if (i == chosen || entries[i].alloc_bytes == 0)
+          continue;
         other_bytes += entries[i].alloc_bytes;
         if (entries[i].lru_tick < vmin) {
           vmin = entries[i].lru_tick;
           victim = i;
         }
       }
-      if (other_bytes + need_bytes <= total_cap || victim == kMaxEntries) break;
+      if (other_bytes + need_bytes <= total_cap || victim == kMaxEntries)
+        break;
       entries[victim].release();
     }
     return entries[chosen];
@@ -6474,12 +6817,14 @@ struct SeCachePool {
 
   void evict_params(const void* d_params_ptr) {
     for (auto& e : entries) {
-      if (static_cast<const void*>(e.d_params_ptr) == d_params_ptr) e.release();
+      if (static_cast<const void*>(e.d_params_ptr) == d_params_ptr)
+        e.release();
     }
   }
 
   void clear_all() {
-    for (auto& e : entries) e.release();
+    for (auto& e : entries)
+      e.release();
   }
 };
 
@@ -6492,13 +6837,12 @@ inline std::pair<std::mutex&, SeCachePool<T>&> get_se_cache_pool() {
   return {s_mu, *s_pool};
 }
 
-inline std::uint64_t se_compute_config_fingerprint(
-    const SystemSpec& sys,
-    const net::NodusFormerConfig& cfg,
-    const net::NodusFormerWavefunction::Layout& lay,
-    std::size_t active_state_idx,
-    double s_scale,
-    std::size_t param_span) noexcept {
+inline std::uint64_t se_compute_config_fingerprint(const SystemSpec& sys,
+                                                   const net::NodusFormerConfig& cfg,
+                                                   const net::NodusFormerWavefunction::Layout& lay,
+                                                   std::size_t active_state_idx,
+                                                   double s_scale,
+                                                   std::size_t param_span) noexcept {
   std::uint64_t h = 14695981039346656037ULL;
   auto mix_u64 = [&](std::uint64_t v) {
     h ^= v;
@@ -6512,9 +6856,11 @@ inline std::uint64_t se_compute_config_fingerprint(
   mix_u64(static_cast<std::uint64_t>(sys.ndim));
   mix_u64(static_cast<std::uint64_t>(sys.pbc.enabled ? 1 : 0));
   mix_u64(static_cast<std::uint64_t>(sys.nspins.size()));
-  for (int ns : sys.nspins) mix_u64(static_cast<std::uint64_t>(ns));
+  for (int ns : sys.nspins)
+    mix_u64(static_cast<std::uint64_t>(ns));
   mix_u64(static_cast<std::uint64_t>(sys.atoms.size()));
-  for (const auto& at : sys.atoms) mix_f64(at.charge);
+  for (const auto& at : sys.atoms)
+    mix_f64(at.charge);
 
   mix_u64(static_cast<std::uint64_t>(cfg.determinants));
   mix_u64(static_cast<std::uint64_t>(cfg.states));
@@ -6543,9 +6889,11 @@ inline std::uint64_t se_compute_config_fingerprint(
   mix_u64(static_cast<std::uint64_t>(cfg.heads_dim));
   mix_u64(static_cast<std::uint64_t>(cfg.qk_dim));
   mix_u64(static_cast<std::uint64_t>(cfg.mlp_hidden_dims.size()));
-  for (std::size_t d : cfg.mlp_hidden_dims) mix_u64(static_cast<std::uint64_t>(d));
+  for (std::size_t d : cfg.mlp_hidden_dims)
+    mix_u64(static_cast<std::uint64_t>(d));
   mix_u64(static_cast<std::uint64_t>(lay.dense_steps.size()));
-  for (std::size_t ds : lay.dense_steps) mix_u64(static_cast<std::uint64_t>(ds));
+  for (std::size_t ds : lay.dense_steps)
+    mix_u64(static_cast<std::uint64_t>(ds));
   mix_u64(static_cast<std::uint64_t>(cfg.use_layer_norm ? 1 : 0));
   mix_u64(static_cast<std::uint64_t>(cfg.lowrank_rank));
   mix_u64(static_cast<std::uint64_t>(cfg.use_neural_pair_jastrow ? 1 : 0));
@@ -6555,7 +6903,8 @@ inline std::uint64_t se_compute_config_fingerprint(
   mix_f64(cfg.pair_jastrow_r0);
   mix_f64(cfg.pair_jastrow_cutoff);
   mix_u64(static_cast<std::uint64_t>(cfg.state_scale.size()));
-  for (double sc : cfg.state_scale) mix_f64(sc);
+  for (double sc : cfg.state_scale)
+    mix_f64(sc);
 
   mix_u64(static_cast<std::uint64_t>(lay.k_tot));
   mix_u64(static_cast<std::uint64_t>(lay.num_states));
@@ -6583,26 +6932,30 @@ inline std::size_t se_compute_param_span(const SystemSpec& sys,
   std::size_t span = 0;
   auto upd_lin = [&](const net::NodusFormerWavefunction::LinearRef& lr) {
     span = std::max(span, lr.off_w + lr.in_dim * lr.out_dim);
-    if (lr.has_bias) span = std::max(span, lr.off_b + lr.out_dim);
+    if (lr.has_bias)
+      span = std::max(span, lr.off_b + lr.out_dim);
   };
-  auto upd_sc = [&](const net::NodusFormerWavefunction::ScaleRef& sr) {
-    span = std::max(span, sr.off + sr.dim);
-  };
+  auto upd_sc = [&](const net::NodusFormerWavefunction::ScaleRef& sr) { span = std::max(span, sr.off + sr.dim); };
   upd_lin(lay.embed);
   for (const auto& layer : lay.mlp) {
-    for (const auto& lr : layer) upd_lin(lr);
+    for (const auto& lr : layer)
+      upd_lin(lr);
   }
   upd_lin(lay.attn_l0.q_w);
   upd_lin(lay.attn_l0.k_w);
   upd_lin(lay.attn_l0.v_w);
-  if (lay.attn_l0.has_out_proj) upd_lin(lay.attn_l0.o_w);
-  if (lay.has_det_weights) span = std::max(span, lay.off_det_log_weights + lay.k_tot);
-  if (lay.has_en_jastrow) span = std::max(span, lay.off_en_jastrow + 2 * sys.num_atoms());
+  if (lay.attn_l0.has_out_proj)
+    upd_lin(lay.attn_l0.o_w);
+  if (lay.has_det_weights)
+    span = std::max(span, lay.off_det_log_weights + lay.k_tot);
+  if (lay.has_en_jastrow)
+    span = std::max(span, lay.off_en_jastrow + 2 * sys.num_atoms());
   upd_lin(lay.attn_l0.pair_w);
   for (const auto& da : lay.dense_attn) {
     upd_lin(da.q_w);
     upd_lin(da.is_dense_v ? da.v_w_a : da.q_w_a);
-    if (da.has_out_proj) upd_lin(da.o_w);
+    if (da.has_out_proj)
+      upd_lin(da.o_w);
     upd_lin(da.k_w);
     upd_lin(da.v_w);
     upd_lin(da.pair_w);
@@ -6612,10 +6965,14 @@ inline std::size_t se_compute_param_span(const SystemSpec& sys,
     upd_lin(dm.w_ga);
     span = std::max(span, dm.off_b_a + lay.many_body_dim);
   }
-  for (const auto& s : lay.dense_norm_a) upd_sc(s);
-  for (const auto& s : lay.g0_scale) upd_sc(s);
-  if (cfg.use_layer_norm) upd_sc(lay.norm_a0);
-  for (const auto& s : lay.norm_g) upd_sc(s);
+  for (const auto& s : lay.dense_norm_a)
+    upd_sc(s);
+  for (const auto& s : lay.g0_scale)
+    upd_sc(s);
+  if (cfg.use_layer_norm)
+    upd_sc(lay.norm_a0);
+  for (const auto& s : lay.norm_g)
+    upd_sc(s);
   const std::size_t ne = sys.num_electrons();
   const std::size_t na = sys.num_atoms();
   span = std::max(span, lay.off_lowrank_v + lay.k_tot * cfg.lowrank_rank * ne);
@@ -6625,8 +6982,10 @@ inline std::size_t se_compute_param_span(const SystemSpec& sys,
     upd_lin(lay.nj.w_u);
     span = std::max(span, lay.nj.off_b1 + cfg.pair_jastrow_hidden_dim);
   }
-  for (const auto& lr : lay.orbital_1e) upd_lin(lr);
-  for (const auto& lr : lay.orbital_lr) upd_lin(lr);
+  for (const auto& lr : lay.orbital_1e)
+    upd_lin(lr);
+  for (const auto& lr : lay.orbital_lr)
+    upd_lin(lr);
   if (na > 0 && lay.env_1e_spec.cfg.kind != net::EnvelopeKind::kNull) {
     for (const auto& ch : lay.env_1e_spec.channels) {
       span = std::max(span, ch.off_pi + na * lay.k_tot * ne);
@@ -6670,34 +7029,45 @@ inline void clear_se_cache() {
 inline bool supports_single_electron_batch(const SystemSpec& sys,
                                            const net::NodusFormerConfig& cfg,
                                            const net::NodusFormerWavefunction::Layout& lay) noexcept {
-  if (sys.ndim != 3) return false;
-  if (cfg.lowrank_rank == 0) return false;
-  if (sys.pbc.enabled) return false;
-  if (lay.feat_spec.cfg.kind != net::FeatureLayerKind::kStandard) return false;
+  if (sys.ndim != 3)
+    return false;
+  if (cfg.lowrank_rank == 0)
+    return false;
+  if (sys.pbc.enabled)
+    return false;
+  if (lay.feat_spec.cfg.kind != net::FeatureLayerKind::kStandard)
+    return false;
   const bool env1_ok = (lay.env_1e_spec.cfg.kind == net::EnvelopeKind::kIsotropic ||
                         lay.env_1e_spec.cfg.kind == net::EnvelopeKind::kNull);
   const bool envr_ok = (lay.env_lr_spec.cfg.kind == net::EnvelopeKind::kIsotropic ||
                         lay.env_lr_spec.cfg.kind == net::EnvelopeKind::kNull);
-  if (!env1_ok || !envr_ok) return false;
+  if (!env1_ok || !envr_ok)
+    return false;
   const bool jas_ok = (lay.jas_spec.kind == net::JastrowKind::kNone) ||
                       (lay.jas_spec.kind == net::JastrowKind::kSimpleEE && !lay.jas_spec.pbc_enabled);
-  if (!jas_ok) return false;
+  if (!jas_ok)
+    return false;
   const std::size_t n_ch = lay.active_spin_counts.size();
-  if (n_ch < 1 || n_ch > 2 || lay.active_spin_offsets[0] != 0) return false;
-  if (cfg.num_layers == 0) return false;
-  if (cfg.use_core_rbf() || cfg.use_l0_residual || cfg.use_mb_jastrow) return false;
+  if (n_ch < 1 || n_ch > 2 || lay.active_spin_offsets[0] != 0)
+    return false;
+  if (cfg.num_layers == 0)
+    return false;
+  if (cfg.use_core_rbf() || cfg.use_l0_residual || cfg.use_mb_jastrow)
+    return false;
   return true;
 }
 
 template <typename T>
-inline bool prefer_full_forward(const CudaDeviceProps& device, const net::NodusFormerConfig& cfg,
-                                std::size_t batch, std::size_t moves) {
-  const bool multiref = cfg.attn_mode != "dense_q" || cfg.use_attn_out_proj ||
-                        cfg.use_det_weights || cfg.envelope_sigma_min > 0.0;
+inline bool prefer_full_forward(const CudaDeviceProps& device,
+                                const net::NodusFormerConfig& cfg,
+                                std::size_t batch,
+                                std::size_t moves) {
+  const bool multiref =
+      cfg.attn_mode != "dense_q" || cfg.use_attn_out_proj || cfg.use_det_weights || cfg.envelope_sigma_min > 0.0;
   // L4 hybrid FP32 MTM amortizes the cache at B=128 for both the four
   // forward and the three reverse trials. Keep the conservative default elsewhere.
-  const bool l4_mtm = std::is_same_v<T, float> && cfg.attn_mode == "hybrid" &&
-                      moves >= 3 * batch && device.name == "NVIDIA L4";
+  const bool l4_mtm =
+      std::is_same_v<T, float> && cfg.attn_mode == "hybrid" && moves >= 3 * batch && device.name == "NVIDIA L4";
   return multiref && batch < (l4_mtm ? 128u : 1024u);
 }
 
@@ -6738,7 +7108,8 @@ void eval_single_electron_batch_impl(
     T* d_sign_out,
     T* d_log_abs_out) {
   using namespace detail_se;
-  if (B == 0 || num_groups == 0 || total_moves == 0) return;
+  if (B == 0 || num_groups == 0 || total_moves == 0)
+    return;
   ctx.bind_device();
 
   const std::size_t ne = sys.num_electrons();
@@ -6753,8 +7124,8 @@ void eval_single_electron_batch_impl(
   const std::size_t v_dim = cfg.heads_dim;
   const std::size_t d_qk = H * qk_dim;
   const std::size_t n_dense = lay.dense_steps.size();
-  const bool any_dense_v = std::any_of(lay.dense_attn.begin(), lay.dense_attn.end(),
-                                       [](const auto& da) { return da.is_dense_v; });
+  const bool any_dense_v =
+      std::any_of(lay.dense_attn.begin(), lay.dense_attn.end(), [](const auto& da) { return da.is_dense_v; });
   const std::size_t proj_width = any_dense_v ? std::max(d_a, d_qk) : d_qk;
   const std::size_t K = cfg.determinants;
   const std::size_t k_tot = lay.k_tot;
@@ -6762,41 +7133,27 @@ void eval_single_electron_batch_impl(
   const std::size_t k_base = s_idx * K;
   const double s_scale = (s_idx < cfg.state_scale.size()) ? cfg.state_scale[s_idx] : 0.0;
   const std::size_t rank = cfg.lowrank_rank;
-  const bool use_lemma =
-      (ne > rank + 1) && !(std::is_same_v<T, float> && !cfg.use_layer_norm && ne <= 24);
+  const bool use_lemma = (ne > rank + 1) && !(std::is_same_v<T, float> && !cfg.use_layer_norm && ne <= 24);
   const T inv_sqrt_qk = static_cast<T>(1.0 / std::sqrt(static_cast<double>(qk_dim)));
   const T* P = d_params;
 
   const std::size_t def_smem = ctx.props().shared_mem_per_block;
   const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
-  const std::size_t smem_l0_base_req =
-      align_up_se(4 * d_a * sizeof(T)) +
-      align_up_se(4 * ne * sizeof(T)) +
-      align_up_se(4 * d_qk * sizeof(T)) +
-      align_up_se(4 * H * sizeof(T)) * 3 +
-      align_up_se(d_a * sizeof(T));
-  const std::size_t smem_dense_no_b_req =
-      align_up_se(ne * qk_dim * sizeof(T)) +
-      align_up_se(ne * qk_dim * sizeof(T)) +
-      align_up_se(ne * v_dim * sizeof(T)) +
-      align_up_se(4 * ne * sizeof(T));
+  const std::size_t smem_l0_base_req = align_up_se(4 * d_a * sizeof(T)) + align_up_se(4 * ne * sizeof(T)) +
+                                       align_up_se(4 * d_qk * sizeof(T)) + align_up_se(4 * H * sizeof(T)) * 3 +
+                                       align_up_se(d_a * sizeof(T));
+  const std::size_t smem_dense_no_b_req = align_up_se(ne * qk_dim * sizeof(T)) + align_up_se(ne * qk_dim * sizeof(T)) +
+                                          align_up_se(ne * v_dim * sizeof(T)) + align_up_se(4 * ne * sizeof(T));
   const std::size_t dim_req = rank + 1;
   const std::size_t smem_no_minv_req =
-      align_up_se(ne * rank * sizeof(T), 16) +
-      align_up_se(8 * ne * sizeof(T), 16) * 2 +
-      align_up_se(8 * dim_req * dim_req * sizeof(double), 16) +
-      align_up_se(8 * dim_req * sizeof(double), 16);
-  const std::size_t smem_small_req =
-      align_up_se(ne * ne * sizeof(double)) +
-      align_up_se(rank * ne * sizeof(double)) +
-      align_up_se(ne * rank * sizeof(T)) +
-      align_up_se(4 * ne * ne * sizeof(double)) +
-      align_up_se(4 * ne * sizeof(double));
+      align_up_se(ne * rank * sizeof(T), 16) + align_up_se(8 * ne * sizeof(T), 16) * 2 +
+      align_up_se(8 * dim_req * dim_req * sizeof(double), 16) + align_up_se(8 * dim_req * sizeof(double), 16);
+  const std::size_t smem_small_req = align_up_se(ne * ne * sizeof(double)) + align_up_se(rank * ne * sizeof(double)) +
+                                     align_up_se(ne * rank * sizeof(T)) + align_up_se(4 * ne * ne * sizeof(double)) +
+                                     align_up_se(4 * ne * sizeof(double));
   const bool smem_fits =
-      (smem_l0_base_req + 256 <= max_smem) &&
-      (n_dense == 0 || smem_dense_no_b_req + 256 <= max_smem) &&
-      (use_lemma ? (smem_no_minv_req + 256 <= max_smem)
-                 : (ne <= 4 || smem_small_req + 256 <= max_smem));
+      (smem_l0_base_req + 256 <= max_smem) && (n_dense == 0 || smem_dense_no_b_req + 256 <= max_smem) &&
+      (use_lemma ? (smem_no_minv_req + 256 <= max_smem) : (ne <= 4 || smem_small_req + 256 <= max_smem));
   // Without normalization the small-Slater FP32 path
   // can amplify row-update rounding near a node. Use the dense reference.
   const bool unstable_small = std::is_same_v<T, float> && !use_lemma && !cfg.use_layer_norm;
@@ -6804,11 +7161,10 @@ void eval_single_electron_batch_impl(
   const char* dense = std::getenv("FERMINET_SE_FULL_FORWARD");
   // Dense-V at high rank amplifies FP32 row-update errors near nodes.
   const bool unstable_v = std::is_same_v<T, float> && cfg.attn_mode == "dense_v" && 2 * rank >= ne;
-  const bool prefer_full = (dense && *dense) ? *dense == '1'
-                                            : prefer_full_forward<T>(ctx.props(), cfg, B, total_moves);
+  const bool prefer_full = (dense && *dense) ? *dense == '1' : prefer_full_forward<T>(ctx.props(), cfg, B, total_moves);
   // Incremental feature kernels use a four-column stride per atom (ZORA needs eight) and no J_eN.
-  if (lay.has_en_jastrow || lay.feat_spec.cfg.zora_features || !smem_fits || unstable_small ||
-      unstable_v || prefer_full) {
+  if (lay.has_en_jastrow || lay.feat_spec.cfg.zora_features || !smem_fits || unstable_small || unstable_v ||
+      prefer_full) {
     stats.se_fallback_moves += total_moves;
     DeviceArena& fb_arena = ctx.arena();
     constexpr std::size_t kFbChunk = 4096;
@@ -6818,10 +7174,8 @@ void eval_single_electron_batch_impl(
       T* d_R_fb = fb_arena.alloc<T>(cnt * D);
       T* d_s_fb = (d_sign_out != nullptr) ? (d_sign_out + off) : fb_arena.alloc<T>(cnt);
       T* d_la_fb = (d_log_abs_out != nullptr) ? (d_log_abs_out + off) : fb_arena.alloc<T>(cnt);
-      se_scatter_fallback_moves_kernel<T>
-          <<<static_cast<unsigned int>((cnt * D + 255) / 256), 256, 0, ctx.stream()>>>(
-              off, cnt, ne, d_group_walker, d_group_elec, d_move_group,
-              d_R_base, d_move_pos_3, d_R_fb);
+      se_scatter_fallback_moves_kernel<T><<<static_cast<unsigned int>((cnt * D + 255) / 256), 256, 0, ctx.stream()>>>(
+          off, cnt, ne, d_group_walker, d_group_elec, d_move_group, d_R_base, d_move_pos_3, d_R_fb);
       FERMINET_CUDA_LAUNCH_CHECK();
       eval_log_psi_fallback_fn(ctx, cnt, d_R_fb, d_s_fb, d_la_fb);
     }
@@ -6868,38 +7222,33 @@ void eval_single_electron_batch_impl(
 
   // Dynamically size walker chunk `B_chunk_max` and move chunk `Q_chunk_max` from available VRAM!
   const std::size_t avail_vram = ctx.free_and_total_vram().first + arena.reusable_bytes();
-  const std::size_t budget =
-      (workspace_budget > 0) ? std::min(workspace_budget, avail_vram / 2) : (avail_vram / 2);
+  const std::size_t budget = (workspace_budget > 0) ? std::min(workspace_budget, avail_vram / 2) : (avail_vram / 2);
   const std::size_t cache_budget = std::max<std::size_t>(64ULL << 20, (budget * 2) / 5);
   const std::size_t move_budget = std::max<std::size_t>(64ULL << 20, (budget * 2) / 5);
 
   // On 1:32/1:64 FP64 GPUs (T4 sm_75, L4 sm_89, RTX), SeDf64 delivers 48-bit (~3e-15) precision
   // on 100% FP32 pipes (zero FP64 pipe stalls, zero FP32 Woodbury drift over 5+ sweeps!).
   // On native 1:2 FP64 DMMA GPUs (A100 sm_80, H100 sm_90+), native IEEE double is already fast!
-  const bool has_fast_fp64 =
-      (ctx.props().major == 8 && ctx.props().minor == 0) || (ctx.props().major >= 9);
+  const bool has_fast_fp64 = (ctx.props().major == 8 && ctx.props().minor == 0) || (ctx.props().major >= 9);
   const bool use_df64_inv = std::is_same_v<T, float> && !has_fast_fp64;
   constexpr std::size_t inv_elem_bytes = 8;  // sizeof(SeDf64) == sizeof(double) == 8!
-  const std::size_t persist_bytes_per_walker =
-      (ne * (l0_cols + n_dense * dn_cols + d_u + d_a) +
-       H * ne * (ne + 2) + n_upairs * h_tot +
-       K * ne * ne + 2 * K * ne * rank) * sizeof(T) +
-      (use_lemma ? (K * (ne * ne + rank * ne) * inv_elem_bytes) : 0) +
-      (ne + 2 * K + 2) * sizeof(double) + 4096;
+  const std::size_t persist_bytes_per_walker = (ne * (l0_cols + n_dense * dn_cols + d_u + d_a) + H * ne * (ne + 2) +
+                                                n_upairs * h_tot + K * ne * ne + 2 * K * ne * rank) *
+                                                   sizeof(T) +
+                                               (use_lemma ? (K * (ne * ne + rank * ne) * inv_elem_bytes) : 0) +
+                                               (ne + 2 * K + 2) * sizeof(double) + 4096;
   const std::size_t bytes_per_base_walker =
-      persist_bytes_per_walker +
-      (ne * d_g * 2) * sizeof(T) +
-      (use_lemma ? (K * ne * ne * sizeof(double)) : 0);
+      persist_bytes_per_walker + (ne * d_g * 2) * sizeof(T) + (use_lemma ? (K * ne * ne * sizeof(double)) : 0);
   const std::size_t B_chunk_max = std::max<std::size_t>(
-      1, std::min<std::size_t>(B, std::min<std::size_t>(1024, cache_budget / std::max<std::size_t>(1, bytes_per_base_walker))));
+      1, std::min<std::size_t>(
+             B, std::min<std::size_t>(1024, cache_budget / std::max<std::size_t>(1, bytes_per_base_walker))));
 
-  const std::size_t bytes_per_move =
-      (d_g * 3 + l0_cols + n_dense * dn_cols + d_u + na +
-       ne * (h_tot + 2 * d_a + proj_width + K * rank) +
-       K * (ne + rank)) * sizeof(T) +
-      (2 * K + 2) * sizeof(double) + 1024;
-  const std::size_t Q_chunk_max = std::max<std::size_t>(
-      64, std::min<std::size_t>(32768, move_budget / std::max<std::size_t>(1, bytes_per_move)));
+  const std::size_t bytes_per_move = (d_g * 3 + l0_cols + n_dense * dn_cols + d_u + na +
+                                      ne * (h_tot + 2 * d_a + proj_width + K * rank) + K * (ne + rank)) *
+                                         sizeof(T) +
+                                     (2 * K + 2) * sizeof(double) + 1024;
+  const std::size_t Q_chunk_max =
+      std::max<std::size_t>(64, std::min<std::size_t>(32768, move_budget / std::max<std::size_t>(1, bytes_per_move)));
 
   const std::size_t smem_direct_slater =
       640 + align_up_se(ne * ne * sizeof(T)) + align_up_se(ne * rank * sizeof(T)) * 2;
@@ -6910,20 +7259,20 @@ void eval_single_electron_batch_impl(
   const std::size_t persist_cap = std::min<std::size_t>(1536ULL << 20, avail_vram / 2);
   const std::size_t need_persist_bytes = B * persist_bytes_per_walker;
   const bool use_persistent_cache =
-      (B <= 1024) &&
-      (need_persist_bytes <= persist_cap) &&
-      (B * bytes_per_base_walker <= (avail_vram * 3) / 5);
+      (B <= 1024) && (need_persist_bytes <= persist_cap) && (B * bytes_per_base_walker <= (avail_vram * 3) / 5);
   const std::size_t param_span = use_persistent_cache ? se_compute_param_span(sys, cfg, lay) : 0;
   const std::uint64_t cur_cfg_fp =
       use_persistent_cache ? se_compute_config_fingerprint(sys, cfg, lay, s_idx, s_scale, param_span) : 0;
   static const bool prof_se = (std::getenv("FERMINET_PROF_SE") != nullptr);
   auto prof_mark = [&](CudaEventHandle& ev) {
-    if (!prof_se) return;
+    if (!prof_se)
+      return;
     ev.ensure_created(0);
     ev.record(ctx.stream());
   };
   auto prof_ms = [](const CudaEventHandle& a, const CudaEventHandle& b) -> float {
-    if (!a || !b) return 0.0f;
+    if (!a || !b)
+      return 0.0f;
     return b.elapsed_ms(a);
   };
   CudaEventHandle ev_t0;
@@ -6935,29 +7284,22 @@ void eval_single_electron_batch_impl(
   SeBaseCache<T>* pcache_ptr = nullptr;
   if (use_persistent_cache) {
     cache_lk.lock();
-    pcache_ptr = &pool_pair.second.acquire(
-        ctx.device_id(), d_params, s_idx, cur_cfg_fp, need_persist_bytes, persist_cap);
+    pcache_ptr =
+        &pool_pair.second.acquire(ctx.device_id(), d_params, s_idx, cur_cfg_fp, need_persist_bytes, persist_cap);
   }
 
-  const bool cache_key_ok =
-      use_persistent_cache && pcache_ptr != nullptr && pcache_ptr->valid &&
-      (pcache_ptr->device_id == ctx.device_id()) &&
-      (pcache_ptr->d_params_ptr == d_params) &&
-      (pcache_ptr->d_atoms_ptr == d_atoms) &&
-      (pcache_ptr->d_spins_ptr == d_spins) &&
-      (pcache_ptr->cfg_fp == cur_cfg_fp) &&
-      (pcache_ptr->active_state_idx == s_idx) &&
-      (pcache_ptr->s_scale == s_scale) &&
-      (pcache_ptr->B == B) && (pcache_ptr->ne == ne) && (pcache_ptr->na == na) &&
-      (pcache_ptr->K == K) && (pcache_ptr->rank == rank) &&
-      (pcache_ptr->d_g == d_g) && (pcache_ptr->d_a == d_a) &&
-      (pcache_ptr->H == H) && (pcache_ptr->qk_dim == qk_dim) && (pcache_ptr->v_dim == v_dim) &&
-      (pcache_ptr->n_dense == n_dense) && (pcache_ptr->num_layers == cfg.num_layers) &&
-      (pcache_ptr->use_layer_norm == cfg.use_layer_norm) &&
-      (pcache_ptr->nj_enabled == nj_enabled) &&
-      (pcache_ptr->add_simple_ee == add_simple_ee) &&
-      (pcache_ptr->use_lemma == use_lemma) &&
-      (pcache_ptr->use_df64_inv == use_df64_inv);
+  const bool cache_key_ok = use_persistent_cache && pcache_ptr != nullptr && pcache_ptr->valid &&
+                            (pcache_ptr->device_id == ctx.device_id()) && (pcache_ptr->d_params_ptr == d_params) &&
+                            (pcache_ptr->d_atoms_ptr == d_atoms) && (pcache_ptr->d_spins_ptr == d_spins) &&
+                            (pcache_ptr->cfg_fp == cur_cfg_fp) && (pcache_ptr->active_state_idx == s_idx) &&
+                            (pcache_ptr->s_scale == s_scale) && (pcache_ptr->B == B) && (pcache_ptr->ne == ne) &&
+                            (pcache_ptr->na == na) && (pcache_ptr->K == K) && (pcache_ptr->rank == rank) &&
+                            (pcache_ptr->d_g == d_g) && (pcache_ptr->d_a == d_a) && (pcache_ptr->H == H) &&
+                            (pcache_ptr->qk_dim == qk_dim) && (pcache_ptr->v_dim == v_dim) &&
+                            (pcache_ptr->n_dense == n_dense) && (pcache_ptr->num_layers == cfg.num_layers) &&
+                            (pcache_ptr->use_layer_norm == cfg.use_layer_norm) &&
+                            (pcache_ptr->nj_enabled == nj_enabled) && (pcache_ptr->add_simple_ee == add_simple_ee) &&
+                            (pcache_ptr->use_lemma == use_lemma) && (pcache_ptr->use_df64_inv == use_df64_inv);
 
   std::uint64_t* d_hash2 = use_persistent_cache ? arena.alloc_zero<std::uint64_t>(2, ctx.stream()) : nullptr;
   unsigned int* d_diff_stats4 = cache_key_ok ? arena.alloc_zero<unsigned int>(4, ctx.stream()) : nullptr;
@@ -6969,28 +7311,24 @@ void eval_single_electron_batch_impl(
   int* d_upd1_ql = cache_key_ok ? arena.alloc<int>(B) : nullptr;
 
   if (use_persistent_cache) {
-    const unsigned int h_blks = static_cast<unsigned int>(
-        std::max<std::size_t>(1, std::min<std::size_t>(64, (param_span + 255) / 256)));
-    se_hash_params_kernel<T><<<h_blks, 256, 0, ctx.stream()>>>(
-        d_params, param_span, d_atoms, na * 3, d_spins, ne, d_hash2);
+    const unsigned int h_blks =
+        static_cast<unsigned int>(std::max<std::size_t>(1, std::min<std::size_t>(64, (param_span + 255) / 256)));
+    se_hash_params_kernel<T>
+        <<<h_blks, 256, 0, ctx.stream()>>>(d_params, param_span, d_atoms, na * 3, d_spins, ne, d_hash2);
     FERMINET_CUDA_LAUNCH_CHECK();
     if (cache_key_ok) {
       SeBaseCache<T>& pcache = *pcache_ptr;
-      const bool s0_ok = pcache.slots[0].valid && (pcache.slots[0].B == B) &&
-                         (pcache.slots[0].ne == ne) && (pcache.slots[0].n_dense == n_dense);
-      const bool s1_ok = pcache.slots[1].valid && (pcache.slots[1].B == B) &&
-                         (pcache.slots[1].ne == ne) && (pcache.slots[1].n_dense == n_dense);
+      const bool s0_ok = pcache.slots[0].valid && (pcache.slots[0].B == B) && (pcache.slots[0].ne == ne) &&
+                         (pcache.slots[0].n_dense == n_dense);
+      const bool s1_ok = pcache.slots[1].valid && (pcache.slots[1].B == B) && (pcache.slots[1].ne == ne) &&
+                         (pcache.slots[1].n_dense == n_dense);
       const unsigned int diff_blks = static_cast<unsigned int>((B + 3) / 4);
       se_diff_and_match_walkers_kernel<T><<<diff_blks, 128, 0, ctx.stream()>>>(
-          B, ne, d_R_base, pcache.d_R_base.data(),
-          s0_ok, s0_ok ? pcache.slots[0].d_wq_start.data() : nullptr,
-          s0_ok ? pcache.slots[0].d_wq_end.data() : nullptr,
-          s0_ok ? pcache.slots[0].d_move_e.data() : nullptr,
-          s0_ok ? pcache.slots[0].d_move_pos.data() : nullptr,
-          s1_ok, s1_ok ? pcache.slots[1].d_wq_start.data() : nullptr,
-          s1_ok ? pcache.slots[1].d_wq_end.data() : nullptr,
-          s1_ok ? pcache.slots[1].d_move_e.data() : nullptr,
-          s1_ok ? pcache.slots[1].d_move_pos.data() : nullptr,
+          B, ne, d_R_base, pcache.d_R_base.data(), s0_ok, s0_ok ? pcache.slots[0].d_wq_start.data() : nullptr,
+          s0_ok ? pcache.slots[0].d_wq_end.data() : nullptr, s0_ok ? pcache.slots[0].d_move_e.data() : nullptr,
+          s0_ok ? pcache.slots[0].d_move_pos.data() : nullptr, s1_ok,
+          s1_ok ? pcache.slots[1].d_wq_start.data() : nullptr, s1_ok ? pcache.slots[1].d_wq_end.data() : nullptr,
+          s1_ok ? pcache.slots[1].d_move_e.data() : nullptr, s1_ok ? pcache.slots[1].d_move_pos.data() : nullptr,
           d_diff_stats4, d_upd0_w, d_upd0_e, d_upd0_ql, d_upd1_w, d_upd1_e, d_upd1_ql);
       FERMINET_CUDA_LAUNCH_CHECK();
     }
@@ -7006,20 +7344,18 @@ void eval_single_electron_batch_impl(
     const std::size_t stats_off = hash_off + 2 * sizeof(std::uint64_t);
     std::uint8_t* stg_raw = ctx.staging_ptr<std::uint8_t>(stats_off + 4 * sizeof(unsigned int));
     int* stg = reinterpret_cast<int*>(stg_raw);
-    FERMINET_CUDA_CHECK(cudaMemcpyAsync(stg, d_group_walker, num_groups * sizeof(int),
-                                        cudaMemcpyDeviceToHost, ctx.stream()));
+    FERMINET_CUDA_CHECK(
+        cudaMemcpyAsync(stg, d_group_walker, num_groups * sizeof(int), cudaMemcpyDeviceToHost, ctx.stream()));
     FERMINET_CUDA_CHECK(cudaMemcpyAsync(stg + num_groups, d_group_elec, num_groups * sizeof(int),
                                         cudaMemcpyDeviceToHost, ctx.stream()));
-    FERMINET_CUDA_CHECK(cudaMemcpyAsync(stg + 2 * num_groups, d_group_q_offsets,
-                                        (num_groups + 1) * sizeof(int),
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(stg + 2 * num_groups, d_group_q_offsets, (num_groups + 1) * sizeof(int),
                                         cudaMemcpyDeviceToHost, ctx.stream()));
     if (use_persistent_cache) {
       FERMINET_CUDA_CHECK(cudaMemcpyAsync(stg_raw + hash_off, d_hash2, 2 * sizeof(std::uint64_t),
                                           cudaMemcpyDeviceToHost, ctx.stream()));
     }
     if (cache_key_ok) {
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(stg_raw + stats_off, d_diff_stats4,
-                                          4 * sizeof(unsigned int),
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(stg_raw + stats_off, d_diff_stats4, 4 * sizeof(unsigned int),
                                           cudaMemcpyDeviceToHost, ctx.stream()));
     }
     ctx.synchronize();
@@ -7047,38 +7383,35 @@ void eval_single_electron_batch_impl(
     if (n_pair_layers <= 16) {
       SePairWeightOffsets offs{};
       offs.off[0] = lay.attn_l0.pair_w.off_w;
-      for (std::size_t d = 0; d < n_dense; ++d) offs.off[1 + d] = lay.dense_attn[d].pair_w.off_w;
+      for (std::size_t d = 0; d < n_dense; ++d)
+        offs.off[1 + d] = lay.dense_attn[d].pair_w.off_w;
       se_pack_pair_weights_kernel<T>
           <<<static_cast<unsigned int>((kPairFeatDim * h_tot + 255) / 256), 256, 0, ctx.stream()>>>(
               P, offs, n_pair_layers, H, w_pair_cat);
       FERMINET_CUDA_LAUNCH_CHECK();
     } else {
-      FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
-          w_pair_cat, h_tot * sizeof(T), P + lay.attn_l0.pair_w.off_w, H * sizeof(T),
-          H * sizeof(T), kPairFeatDim, cudaMemcpyDeviceToDevice, ctx.stream()));
+      FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(w_pair_cat, h_tot * sizeof(T), P + lay.attn_l0.pair_w.off_w, H * sizeof(T),
+                                            H * sizeof(T), kPairFeatDim, cudaMemcpyDeviceToDevice, ctx.stream()));
       for (std::size_t d = 0; d < n_dense; ++d) {
-        FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
-            w_pair_cat + (1 + d) * H, h_tot * sizeof(T), P + lay.dense_attn[d].pair_w.off_w,
-            H * sizeof(T), H * sizeof(T), kPairFeatDim, cudaMemcpyDeviceToDevice, ctx.stream()));
+        FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(w_pair_cat + (1 + d) * H, h_tot * sizeof(T),
+                                              P + lay.dense_attn[d].pair_w.off_w, H * sizeof(T), H * sizeof(T),
+                                              kPairFeatDim, cudaMemcpyDeviceToDevice, ctx.stream()));
       }
     }
   }
 
   T* w_l0_qkv = arena.alloc<T>(d_g * l0_cols);
-  se_pack_qkv_weights_kernel<T>
-      <<<static_cast<unsigned int>((d_g * l0_cols + 255) / 256), 256, 0, ctx.stream()>>>(
-          d_g, d_qk, d_qk, d_a, 0, P + lay.attn_l0.q_w.off_w, inv_sqrt_qk,
-          P + lay.attn_l0.k_w.off_w, P + lay.attn_l0.v_w.off_w, nullptr, w_l0_qkv);
+  se_pack_qkv_weights_kernel<T><<<static_cast<unsigned int>((d_g * l0_cols + 255) / 256), 256, 0, ctx.stream()>>>(
+      d_g, d_qk, d_qk, d_a, 0, P + lay.attn_l0.q_w.off_w, inv_sqrt_qk, P + lay.attn_l0.k_w.off_w,
+      P + lay.attn_l0.v_w.off_w, nullptr, w_l0_qkv);
   FERMINET_CUDA_LAUNCH_CHECK();
 
   std::vector<T*> w_dn_qkvga(n_dense, nullptr);
   for (std::size_t d = 0; d < n_dense; ++d) {
     w_dn_qkvga[d] = arena.alloc<T>(d_g * dn_cols);
-    se_pack_qkv_weights_kernel<T>
-        <<<static_cast<unsigned int>((d_g * dn_cols + 255) / 256), 256, 0, ctx.stream()>>>(
-            d_g, d_qk, d_qk, d_a, d_a, P + lay.dense_attn[d].q_w.off_w, inv_sqrt_qk,
-            P + lay.dense_attn[d].k_w.off_w, P + lay.dense_attn[d].v_w.off_w,
-            P + lay.dense_mlp[d].w_ga.off_w, w_dn_qkvga[d]);
+    se_pack_qkv_weights_kernel<T><<<static_cast<unsigned int>((d_g * dn_cols + 255) / 256), 256, 0, ctx.stream()>>>(
+        d_g, d_qk, d_qk, d_a, d_a, P + lay.dense_attn[d].q_w.off_w, inv_sqrt_qk, P + lay.dense_attn[d].k_w.off_w,
+        P + lay.dense_attn[d].v_w.off_w, P + lay.dense_mlp[d].w_ga.off_w, w_dn_qkvga[d]);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 
@@ -7087,8 +7420,8 @@ void eval_single_electron_batch_impl(
   if (use_lemma) {
     const std::size_t nv = K * rank * ne;
     v_active_f64 = arena.alloc<double>(nv);
-    se_cast_to_f64_kernel<T><<<static_cast<unsigned int>((nv + 255) / 256), 256, 0, ctx.stream()>>>(
-        nv, v_active, v_active_f64);
+    se_cast_to_f64_kernel<T>
+        <<<static_cast<unsigned int>((nv + 255) / 256), 256, 0, ctx.stream()>>>(nv, v_active, v_active_f64);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 
@@ -7135,8 +7468,7 @@ void eval_single_electron_batch_impl(
     double* d_signs_base = nullptr;
     double* d_logdets_base = nullptr;
     std::uint8_t* d_det_bad = nullptr;
-    std::uint8_t* d_walker_fallback =
-        (use_lemma && !can_direct_smem) ? arena.alloc<std::uint8_t>(B_c) : nullptr;
+    std::uint8_t* d_walker_fallback = (use_lemma && !can_direct_smem) ? arena.alloc<std::uint8_t>(B_c) : nullptr;
     double* d_j_tot_base = nullptr;
     double* d_j_e_base = nullptr;
 
@@ -7153,22 +7485,17 @@ void eval_single_electron_batch_impl(
       const bool params_match = cache_key_ok && (cur_h0 == pcache.h0) && (cur_h1 == pcache.h1);
       const std::size_t dim_wb = rank + 1;
       const std::size_t ne_pad_wb = (ne & 1u) ? ne : (ne + 1);
-      const std::size_t smem_wb =
-          align_up_se(ne * sizeof(T), 16) +
-          align_up_se(rank * ne_pad_wb * sizeof(T), 16) +
-          align_up_se(dim_wb * ne * inv_elem_bytes, 16) * 2 +
-          align_up_se(dim_wb * dim_wb * inv_elem_bytes, 16) +
-          align_up_se(8 * dim_wb * inv_elem_bytes, 16) +
-          align_up_se(dim_wb * sizeof(int), 16);
-      const std::size_t smem_jas_upd =
-          nj_enabled ? (align_up_se((kPairFeatDim + 2 * d_u) * d_h * sizeof(T)) +
-                        align_up_se(d_h * sizeof(T)) * 2 +
-                        align_up_se(4 * d_u * sizeof(T)) * 2)
-                     : 0;
-      const bool can_inc_update =
-          (n_dense <= 16) &&
-          (!nj_enabled || (d_u <= 32 && d_h <= 64 && smem_jas_upd + 256 <= max_smem)) &&
-          (!use_lemma || (smem_wb + 256 <= max_smem));
+      const std::size_t smem_wb = align_up_se(ne * sizeof(T), 16) + align_up_se(rank * ne_pad_wb * sizeof(T), 16) +
+                                  align_up_se(dim_wb * ne * inv_elem_bytes, 16) * 2 +
+                                  align_up_se(dim_wb * dim_wb * inv_elem_bytes, 16) +
+                                  align_up_se(8 * dim_wb * inv_elem_bytes, 16) + align_up_se(dim_wb * sizeof(int), 16);
+      const std::size_t smem_jas_upd = nj_enabled
+                                           ? (align_up_se((kPairFeatDim + 2 * d_u) * d_h * sizeof(T)) +
+                                              align_up_se(d_h * sizeof(T)) * 2 + align_up_se(4 * d_u * sizeof(T)) * 2)
+                                           : 0;
+      const bool can_inc_update = (n_dense <= 16) &&
+                                  (!nj_enabled || (d_u <= 32 && d_h <= 64 && smem_jas_upd + 256 <= max_smem)) &&
+                                  (!use_lemma || (smem_wb + 256 <= max_smem));
 
       if (params_match && h_n_moved_multi == 0 && h_n_moved_1 == 0) {
         // OUTCOME A: 0 electrons moved (e.g. MTM reverse x_star or repeated ECP) -> 100% cache hit!
@@ -7184,9 +7511,7 @@ void eval_single_electron_batch_impl(
         stats.se_updated_walkers += h_n_moved_1;
         const int latest = pcache.next_slot ^ 1;
         const int slot_idx =
-            (h_n_match0 == h_n_moved_1 && h_n_match1 == h_n_moved_1)
-                ? latest
-                : ((h_n_match0 == h_n_moved_1) ? 0 : 1);
+            (h_n_match0 == h_n_moved_1 && h_n_match1 == h_n_moved_1) ? latest : ((h_n_match0 == h_n_moved_1) ? 0 : 1);
         const SeStageBSlot<T>& sl = pcache.slots[slot_idx];
         const std::size_t M_upd = static_cast<std::size_t>(h_n_moved_1);
         const int* d_uw = (slot_idx == 0) ? d_upd0_w : d_upd1_w;
@@ -7201,16 +7526,11 @@ void eval_single_electron_batch_impl(
           const unsigned int j_blks = static_cast<unsigned int>((M_upd + 3) / 4);
           se_cache_update_jastrow_kernel<T><<<j_blks, 128, smem_jas_upd, ctx.stream()>>>(
               M_upd, ne, nj_enabled, d_u, d_h, nj_scale, damping, add_simple_ee, jp.n_alpha,
-              add_simple_ee ? (P + jp.off_ee_par) : nullptr,
-              add_simple_ee ? (P + jp.off_ee_anti) : nullptr,
-              d_uw, d_ue, d_uql,
-              pcache.d_R_base.data(), d_spins, sl.d_move_pos.data(),
-              nj_enabled ? pcache.d_u_ctx_base.data() : nullptr,
-              nj_enabled ? sl.d_u_ctx_q.data() : nullptr,
-              nj_enabled ? (P + lay.nj.w1.off_w) : nullptr,
-              nj_enabled ? (P + lay.nj.off_b1) : nullptr,
-              nj_enabled ? (P + lay.nj.w2.off_w) : nullptr,
-              pcache.d_j_tot_base.data(), pcache.d_j_e_base.data());
+              add_simple_ee ? (P + jp.off_ee_par) : nullptr, add_simple_ee ? (P + jp.off_ee_anti) : nullptr, d_uw, d_ue,
+              d_uql, pcache.d_R_base.data(), d_spins, sl.d_move_pos.data(),
+              nj_enabled ? pcache.d_u_ctx_base.data() : nullptr, nj_enabled ? sl.d_u_ctx_q.data() : nullptr,
+              nj_enabled ? (P + lay.nj.w1.off_w) : nullptr, nj_enabled ? (P + lay.nj.off_b1) : nullptr,
+              nj_enabled ? (P + lay.nj.w2.off_w) : nullptr, pcache.d_j_tot_base.data(), pcache.d_j_e_base.data());
           FERMINET_CUDA_LAUNCH_CHECK();
         }
 
@@ -7226,19 +7546,13 @@ void eval_single_electron_batch_impl(
           (void)configure_se_smem<145, T>(ctx, se_cache_update_rows_and_logits_kernel<T>, smem_r);
         }
         se_cache_update_rows_and_logits_kernel<T><<<static_cast<unsigned int>(M_upd), 128, smem_r, ctx.stream()>>>(
-            M_upd, ne, H, qk_dim, v_dim, l0_cols, n_dense, dn_cols, h_tot, nj_enabled, d_u,
-            !use_lemma, K, rank, d_uw, d_ue, d_uql,
-            sl.d_move_pos.data(), sl.d_l0_qkv_q.data(), dn_ptrs,
-            nj_enabled ? sl.d_u_ctx_q.data() : nullptr,
-            (h_tot > 0) ? sl.d_b_e_q.data() : nullptr,
-            sl.d_da1e_q.data(), sl.d_env_lr_e_q.data(),
-            pcache.d_R_base.data(), pcache.d_l0_qkv_base.data(), pcache.d_l0_logits_base.data(),
-            (h_tot > 0) ? pcache.d_b_u_all_base.data() : nullptr,
-            nj_enabled ? pcache.d_u_ctx_base.data() : nullptr,
-            pcache.d_a1e_base.data(), pcache.d_env_lr_base.data(),
-            use_l0_o_cache ? pcache.d_l0_m_base.data() : nullptr,
-            use_l0_o_cache ? pcache.d_l0_S_base.data() : nullptr,
-            use_l0_o_cache ? pcache.d_l0_O_base.data() : nullptr,
+            M_upd, ne, H, qk_dim, v_dim, l0_cols, n_dense, dn_cols, h_tot, nj_enabled, d_u, !use_lemma, K, rank, d_uw,
+            d_ue, d_uql, sl.d_move_pos.data(), sl.d_l0_qkv_q.data(), dn_ptrs,
+            nj_enabled ? sl.d_u_ctx_q.data() : nullptr, (h_tot > 0) ? sl.d_b_e_q.data() : nullptr, sl.d_da1e_q.data(),
+            sl.d_env_lr_e_q.data(), pcache.d_R_base.data(), pcache.d_l0_qkv_base.data(), pcache.d_l0_logits_base.data(),
+            (h_tot > 0) ? pcache.d_b_u_all_base.data() : nullptr, nj_enabled ? pcache.d_u_ctx_base.data() : nullptr,
+            pcache.d_a1e_base.data(), pcache.d_env_lr_base.data(), use_l0_o_cache ? pcache.d_l0_m_base.data() : nullptr,
+            use_l0_o_cache ? pcache.d_l0_S_base.data() : nullptr, use_l0_o_cache ? pcache.d_l0_O_base.data() : nullptr,
             pcache.d_walker_age.data());
         FERMINET_CUDA_LAUNCH_CHECK();
 
@@ -7254,28 +7568,22 @@ void eval_single_electron_batch_impl(
 
           const dim3 wb_grid(static_cast<unsigned int>(K), static_cast<unsigned int>(M_upd));
           if (use_df64_inv) {
-            (void)configure_se_smem<142, T>(ctx, se_cache_woodbury_update_kernel<T, SeDf64>,
-                                            smem_wb);
+            (void)configure_se_smem<142, T>(ctx, se_cache_woodbury_update_kernel<T, SeDf64>, smem_wb);
             se_cache_woodbury_update_kernel<T, SeDf64><<<wb_grid, 256, smem_wb, ctx.stream()>>>(
-                M_upd, sl.Q_saved, ne, ns0, s1, ns1, K, rank, kMaxWbAge, kWbMaxC, kWbMinPiv, kWbMaxInv,
-                d_uw, d_ue, d_uql, pcache.d_walker_age.data(),
-                sl.d_da1e_q.data(), sl.d_env_lr_e_q.data(), sl.d_olr_spin.data(),
+                M_upd, sl.Q_saved, ne, ns0, s1, ns1, K, rank, kMaxWbAge, kWbMaxC, kWbMinPiv, kWbMaxInv, d_uw, d_ue,
+                d_uql, pcache.d_walker_age.data(), sl.d_da1e_q.data(), sl.d_env_lr_e_q.data(), sl.d_olr_spin.data(),
                 pcache.d_a1e_base.data(), pcache.d_env_lr_base.data(), pcache.d_P_base.data(),
-                pcache.d_Minv_df64.data(), pcache.d_Bmat_df64.data(),
-                pcache.d_signs_base.data(), pcache.d_logdets_base.data(), pcache.d_det_bad.data(),
-                d_ref_cnt, d_ref_w, d_ref_k);
+                pcache.d_Minv_df64.data(), pcache.d_Bmat_df64.data(), pcache.d_signs_base.data(),
+                pcache.d_logdets_base.data(), pcache.d_det_bad.data(), d_ref_cnt, d_ref_w, d_ref_k);
             FERMINET_CUDA_LAUNCH_CHECK();
           } else {
-            (void)configure_se_smem<141, T>(ctx, se_cache_woodbury_update_kernel<T, double>,
-                                            smem_wb);
+            (void)configure_se_smem<141, T>(ctx, se_cache_woodbury_update_kernel<T, double>, smem_wb);
             se_cache_woodbury_update_kernel<T, double><<<wb_grid, 256, smem_wb, ctx.stream()>>>(
-                M_upd, sl.Q_saved, ne, ns0, s1, ns1, K, rank, kMaxWbAge, kWbMaxC, kWbMinPiv, kWbMaxInv,
-                d_uw, d_ue, d_uql, pcache.d_walker_age.data(),
-                sl.d_da1e_q.data(), sl.d_env_lr_e_q.data(), sl.d_olr_spin.data(),
-                pcache.d_a1e_base.data(), pcache.d_env_lr_base.data(), pcache.d_P_base.data(),
-                pcache.d_Minv_f64.data(), pcache.d_Bmat_f64.data(),
-                pcache.d_signs_base.data(), pcache.d_logdets_base.data(), pcache.d_det_bad.data(),
-                d_ref_cnt, d_ref_w, d_ref_k);
+                M_upd, sl.Q_saved, ne, ns0, s1, ns1, K, rank, kMaxWbAge, kWbMaxC, kWbMinPiv, kWbMaxInv, d_uw, d_ue,
+                d_uql, pcache.d_walker_age.data(), sl.d_da1e_q.data(), sl.d_env_lr_e_q.data(), sl.d_olr_spin.data(),
+                pcache.d_a1e_base.data(), pcache.d_env_lr_base.data(), pcache.d_P_base.data(), pcache.d_Minv_f64.data(),
+                pcache.d_Bmat_f64.data(), pcache.d_signs_base.data(), pcache.d_logdets_base.data(),
+                pcache.d_det_bad.data(), d_ref_cnt, d_ref_w, d_ref_k);
             FERMINET_CUDA_LAUNCH_CHECK();
           }
 
@@ -7285,8 +7593,8 @@ void eval_single_electron_batch_impl(
           prof_mark(ev_wb);
 
           unsigned int* stg_rc = ctx.staging_ptr<unsigned int>(1);
-          FERMINET_CUDA_CHECK(cudaMemcpyAsync(stg_rc, d_ref_cnt, sizeof(unsigned int),
-                                              cudaMemcpyDeviceToHost, ctx.stream()));
+          FERMINET_CUDA_CHECK(
+              cudaMemcpyAsync(stg_rc, d_ref_cnt, sizeof(unsigned int), cudaMemcpyDeviceToHost, ctx.stream()));
           ctx.synchronize();
           const std::size_t n_ref = static_cast<std::size_t>(stg_rc[0]);
           prof_n_ref = n_ref;
@@ -7298,27 +7606,22 @@ void eval_single_electron_batch_impl(
             std::uint8_t* d_bad_ref = arena.alloc<std::uint8_t>(n_ref);
             se_assemble_refresh_m_f64_kernel<T>
                 <<<static_cast<unsigned int>((n_ref * ne * ne + 255) / 256), 256, 0, ctx.stream()>>>(
-                    n_ref, ne, K, rank, d_ref_w, d_ref_k,
-                    pcache.d_a1e_base.data(), pcache.d_P_base.data(), v_active_f64, d_M_ref);
+                    n_ref, ne, K, rank, d_ref_w, d_ref_k, pcache.d_a1e_base.data(), pcache.d_P_base.data(),
+                    v_active_f64, d_M_ref);
             FERMINET_CUDA_LAUNCH_CHECK();
-            launch_se_fp64_slogdet_inv_cond(
-                ctx, arena, n_ref, ne, d_M_ref, kCondLimit,
-                d_s_ref, d_ld_ref, d_Minv_ref, d_bad_ref);
+            launch_se_fp64_slogdet_inv_cond(ctx, arena, n_ref, ne, d_M_ref, kCondLimit, d_s_ref, d_ld_ref, d_Minv_ref,
+                                            d_bad_ref);
             if (use_df64_inv) {
-              se_scatter_refresh_and_bmat_kernel<SeDf64>
-                  <<<static_cast<unsigned int>(n_ref), 256, 0, ctx.stream()>>>(
-                      n_ref, ne, K, rank, d_ref_w, d_ref_k,
-                      d_s_ref, d_ld_ref, d_Minv_ref, d_bad_ref, v_active_f64,
-                      pcache.d_signs_base.data(), pcache.d_logdets_base.data(),
-                      pcache.d_Minv_df64.data(), pcache.d_Bmat_df64.data(), pcache.d_det_bad.data());
+              se_scatter_refresh_and_bmat_kernel<SeDf64><<<static_cast<unsigned int>(n_ref), 256, 0, ctx.stream()>>>(
+                  n_ref, ne, K, rank, d_ref_w, d_ref_k, d_s_ref, d_ld_ref, d_Minv_ref, d_bad_ref, v_active_f64,
+                  pcache.d_signs_base.data(), pcache.d_logdets_base.data(), pcache.d_Minv_df64.data(),
+                  pcache.d_Bmat_df64.data(), pcache.d_det_bad.data());
               FERMINET_CUDA_LAUNCH_CHECK();
             } else {
-              se_scatter_refresh_and_bmat_kernel<double>
-                  <<<static_cast<unsigned int>(n_ref), 256, 0, ctx.stream()>>>(
-                      n_ref, ne, K, rank, d_ref_w, d_ref_k,
-                      d_s_ref, d_ld_ref, d_Minv_ref, d_bad_ref, v_active_f64,
-                      pcache.d_signs_base.data(), pcache.d_logdets_base.data(),
-                      pcache.d_Minv_f64.data(), pcache.d_Bmat_f64.data(), pcache.d_det_bad.data());
+              se_scatter_refresh_and_bmat_kernel<double><<<static_cast<unsigned int>(n_ref), 256, 0, ctx.stream()>>>(
+                  n_ref, ne, K, rank, d_ref_w, d_ref_k, d_s_ref, d_ld_ref, d_Minv_ref, d_bad_ref, v_active_f64,
+                  pcache.d_signs_base.data(), pcache.d_logdets_base.data(), pcache.d_Minv_f64.data(),
+                  pcache.d_Bmat_f64.data(), pcache.d_det_bad.data());
               FERMINET_CUDA_LAUNCH_CHECK();
             }
           }
@@ -7335,8 +7638,7 @@ void eval_single_electron_batch_impl(
       if (need_stage_a) {
         pcache.valid = false;
         pcache.invalidate_slots();
-        pcache.release_unused_buffers(use_lemma, use_df64_inv, use_l0_o_cache,
-                                      h_tot > 0, nj_enabled, any_jastrow);
+        pcache.release_unused_buffers(use_lemma, use_df64_inv, use_l0_o_cache, h_tot > 0, nj_enabled, any_jastrow);
         pcache.d_R_base.resize(B_c * D, false, ctx.stream());
         pcache.d_l0_qkv_base.resize(B_c * ne * l0_cols, false, ctx.stream());
         pcache.d_l0_logits_base.resize(B_c * H * ne * ne, false, ctx.stream());
@@ -7345,12 +7647,14 @@ void eval_single_electron_batch_impl(
           pcache.d_l0_S_base.resize(B_c * H * ne, false, ctx.stream());
           pcache.d_l0_O_base.resize(B_c * ne * d_a, false, ctx.stream());
         }
-        if (h_tot > 0) pcache.d_b_u_all_base.resize(B_c * n_upairs * h_tot, false, ctx.stream());
+        if (h_tot > 0)
+          pcache.d_b_u_all_base.resize(B_c * n_upairs * h_tot, false, ctx.stream());
         pcache.d_dn_qkvga_base.resize(n_dense);
         for (std::size_t d = 0; d < n_dense; ++d) {
           pcache.d_dn_qkvga_base[d].resize(B_c * ne * dn_cols, false, ctx.stream());
         }
-        if (nj_enabled) pcache.d_u_ctx_base.resize(B_c * ne * d_u, false, ctx.stream());
+        if (nj_enabled)
+          pcache.d_u_ctx_base.resize(B_c * ne * d_u, false, ctx.stream());
         pcache.d_a1e_base.resize(B_c * K * ne * ne, false, ctx.stream());
         pcache.d_env_lr_base.resize(B_c * K * ne * rank, false, ctx.stream());
         pcache.d_walker_age.resize(B_c, false, ctx.stream());
@@ -7385,7 +7689,8 @@ void eval_single_electron_batch_impl(
       d_l0_S_base = use_l0_o_cache ? pcache.d_l0_S_base.data() : nullptr;
       d_l0_O_base = use_l0_o_cache ? pcache.d_l0_O_base.data() : nullptr;
       d_b_u_all_base = (h_tot > 0) ? pcache.d_b_u_all_base.data() : nullptr;
-      for (std::size_t d = 0; d < n_dense; ++d) d_dn_qkvga_base[d] = pcache.d_dn_qkvga_base[d].data();
+      for (std::size_t d = 0; d < n_dense; ++d)
+        d_dn_qkvga_base[d] = pcache.d_dn_qkvga_base[d].data();
       d_u_ctx_base = nj_enabled ? pcache.d_u_ctx_base.data() : nullptr;
       d_a1e_base = pcache.d_a1e_base.data();
       d_env_lr_base = pcache.d_env_lr_base.data();
@@ -7435,8 +7740,7 @@ void eval_single_electron_batch_impl(
       // Reuse `pair_f_u` between bias projection and Neural Jastrow when `n_upairs <= 8192`!
       const bool reuse_pair_f_u = (h_tot > 0) && nj_enabled && (n_upairs <= 8192);
       DeviceMatrixView<T> pair_f_u_saved =
-          reuse_pair_f_u ? make_device_arena_matrix<T>(arena, B_c * n_upairs, kPairFeatDim)
-                         : DeviceMatrixView<T>{};
+          reuse_pair_f_u ? make_device_arena_matrix<T>(arena, B_c * n_upairs, kPairFeatDim) : DeviceMatrixView<T>{};
       {
         DeviceArenaScope bb_scope(arena);
         DeviceMatrixView<T> g0 = make_device_arena_matrix<T>(arena, B_c * ne, d_g);
@@ -7445,8 +7749,7 @@ void eval_single_electron_batch_impl(
           DeviceMatrixView<T> feat = make_device_arena_matrix<T>(arena, B_c * ne, d_in);
           se_build_1e_feat_rae_base_kernel<T>
               <<<static_cast<unsigned int>((B_c * ne + 255) / 256), 256, 0, ctx.stream()>>>(
-                  B_c, ne, na, lay.feat_spec.cfg.rescale_inputs, d_R_c, d_atoms, d_spins,
-                  d_r_ae, feat.data());
+                  B_c, ne, na, lay.feat_spec.cfg.rescale_inputs, d_R_c, d_atoms, d_spins, d_r_ae, feat.data());
           FERMINET_CUDA_LAUNCH_CHECK();
           blas::gemm<T>(ctx, feat, ConstDeviceMatrixView<T>(P + lay.embed.off_w, d_in, d_g), g0);
         }
@@ -7454,8 +7757,7 @@ void eval_single_electron_batch_impl(
         if (h_tot > 0) {
           DeviceArenaScope rbf_scope(arena);
           DeviceMatrixView<T> pair_f_u =
-              reuse_pair_f_u ? pair_f_u_saved
-                             : make_device_arena_matrix<T>(arena, B_c * n_upairs, kPairFeatDim);
+              reuse_pair_f_u ? pair_f_u_saved : make_device_arena_matrix<T>(arena, B_c * n_upairs, kPairFeatDim);
           se_build_upair_rbf_base_kernel<T>
               <<<static_cast<unsigned int>((B_c * n_upairs * 32 + 255) / 256), 256, 0, ctx.stream()>>>(
                   B_c, ne, n_upairs, d_R_c, d_spins, pair_f_u.data(), 0);
@@ -7484,17 +7786,15 @@ void eval_single_electron_batch_impl(
               DeviceMatrixView<T> zn = make_device_arena_matrix<T>(arena, B_c * ne, mr.out_dim);
               blas::gemm<T>(ctx, z, ConstDeviceMatrixView<T>(P + mr.off_w, mr.in_dim, mr.out_dim), zn);
               if (p + 1 < n_mlp) {
-                se_tanh_bias_kernel<T>
-                    <<<static_cast<unsigned int>((zn.size() + 255) / 256), 256, 0, ctx.stream()>>>(
-                        zn.data(), P + mr.off_b, zn.data(), B_c * ne, mr.out_dim);
+                se_tanh_bias_kernel<T><<<static_cast<unsigned int>((zn.size() + 255) / 256), 256, 0, ctx.stream()>>>(
+                    zn.data(), P + mr.off_b, zn.data(), B_c * ne, mr.out_dim);
                 FERMINET_CUDA_LAUNCH_CHECK();
                 z = zn;
               } else {
                 const T* gs_ptr = (t > 0) ? (P + lay.g0_scale[t - 1].off) : nullptr;
                 const T* ns_ptr = cfg.use_layer_norm ? (P + lay.norm_g[t].off) : nullptr;
                 se_fused_tanh_res_g0_rmsnorm_kernel<T><<<rn_blks, 128, 0, ctx.stream()>>>(
-                    g_in.data(), zn.data(), P + mr.off_b, g0.data(), gs_ptr, ns_ptr,
-                    g_base.data(), B_c * ne, d_g);
+                    g_in.data(), zn.data(), P + mr.off_b, g0.data(), gs_ptr, ns_ptr, g_base.data(), B_c * ne, d_g);
                 FERMINET_CUDA_LAUNCH_CHECK();
               }
             }
@@ -7506,18 +7806,17 @@ void eval_single_electron_batch_impl(
             DeviceArenaScope l0_scope(arena);
             T* out = lay.attn_l0.has_out_proj ? arena.alloc<T>(B_c * ne * d_a) : a_base.data();
             se_base_biased_attn_kernel<T><<<attn_blks, 128, smem_attn, ctx.stream()>>>(
-                B_c, ne, H, qk_dim, v_dim,
-                d_l0_qkv_base, d_l0_qkv_base + d_qk, d_l0_qkv_base + 2 * d_qk,
-                d_b_u_all_base, h_tot, 0, out, false, d_l0_logits_base,
-                l0_cols, l0_cols, l0_cols, d_l0_m_base, d_l0_S_base, d_l0_O_base);
+                B_c, ne, H, qk_dim, v_dim, d_l0_qkv_base, d_l0_qkv_base + d_qk, d_l0_qkv_base + 2 * d_qk,
+                d_b_u_all_base, h_tot, 0, out, false, d_l0_logits_base, l0_cols, l0_cols, l0_cols, d_l0_m_base,
+                d_l0_S_base, d_l0_O_base);
             FERMINET_CUDA_LAUNCH_CHECK();
             if (lay.attn_l0.has_out_proj) {
               blas::gemm<T>(ctx, ConstDeviceMatrixView<T>(out, B_c * ne, d_a),
                             ConstDeviceMatrixView<T>(P + lay.attn_l0.o_w.off_w, d_a, d_a), a_base);
             }
             if (cfg.use_layer_norm) {
-              se_rmsnorm_warp_kernel<T><<<rn_blks, 128, 0, ctx.stream()>>>(
-                  a_base.data(), P + lay.norm_a0.off, a_base.data(), B_c * ne, d_a);
+              se_rmsnorm_warp_kernel<T>
+                  <<<rn_blks, 128, 0, ctx.stream()>>>(a_base.data(), P + lay.norm_a0.off, a_base.data(), B_c * ne, d_a);
               FERMINET_CUDA_LAUNCH_CHECK();
             }
           } else if (d_idx < n_dense && lay.dense_steps[d_idx] == t) {
@@ -7529,38 +7828,31 @@ void eval_single_electron_batch_impl(
             DeviceArenaScope dn_tmp_scope(arena);
             const std::size_t width = da.is_dense_v ? d_a : d_qk;
             T* projected = arena.alloc<T>(B_c * ne * width);
-            FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
-                projected, width * sizeof(T), dn_buf + (da.is_dense_v ? 2 * d_qk : 0),
-                dn_cols * sizeof(T), width * sizeof(T),
-                B_c * ne, cudaMemcpyDeviceToDevice, ctx.stream()));
-            blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
-                          B_c * ne, width, d_a, da.is_dense_v ? T(1) : inv_sqrt_qk, a_base.data(), d_a,
-                          P + (da.is_dense_v ? da.v_w_a.off_w : da.q_w_a.off_w), width,
-                          T(1), projected, width);
+            FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(projected, width * sizeof(T), dn_buf + (da.is_dense_v ? 2 * d_qk : 0),
+                                                  dn_cols * sizeof(T), width * sizeof(T), B_c * ne,
+                                                  cudaMemcpyDeviceToDevice, ctx.stream()));
+            blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, B_c * ne, width, d_a,
+                          da.is_dense_v ? T(1) : inv_sqrt_qk, a_base.data(), d_a,
+                          P + (da.is_dense_v ? da.v_w_a.off_w : da.q_w_a.off_w), width, T(1), projected, width);
             T* h_tmp = arena.alloc<T>(B_c * ne * d_a);
             se_base_biased_attn_kernel<T><<<attn_blks, 128, smem_attn, ctx.stream()>>>(
-                B_c, ne, H, qk_dim, v_dim,
-                da.is_dense_v ? dn_buf : projected, dn_buf + d_qk,
-                da.is_dense_v ? projected : dn_buf + 2 * d_qk,
-                d_b_u_all_base, h_tot, (1 + d_idx) * H, da.has_out_proj ? h_tmp : a_base.data(),
-                !da.has_out_proj, nullptr, da.is_dense_v ? dn_cols : d_qk, dn_cols,
-                da.is_dense_v ? d_a : dn_cols);
+                B_c, ne, H, qk_dim, v_dim, da.is_dense_v ? dn_buf : projected, dn_buf + d_qk,
+                da.is_dense_v ? projected : dn_buf + 2 * d_qk, d_b_u_all_base, h_tot, (1 + d_idx) * H,
+                da.has_out_proj ? h_tmp : a_base.data(), !da.has_out_proj, nullptr, da.is_dense_v ? dn_cols : d_qk,
+                dn_cols, da.is_dense_v ? d_a : dn_cols);
             FERMINET_CUDA_LAUNCH_CHECK();
             if (da.has_out_proj) {
               blas::gemm<T>(ctx, ConstDeviceMatrixView<T>(h_tmp, B_c * ne, d_a),
                             ConstDeviceMatrixView<T>(P + da.o_w.off_w, d_a, d_a), a_base, T(1), T(1));
             }
 
-            FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
-                h_tmp, d_a * sizeof(T), dn_buf + 2 * d_qk + d_a, dn_cols * sizeof(T),
-                d_a * sizeof(T), B_c * ne, cudaMemcpyDeviceToDevice, ctx.stream()));
-            blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
-                          B_c * ne, d_a, d_a, T(1), a_base.data(), d_a,
-                          P + dm.w_aa.off_w, d_a, T(1), h_tmp, d_a);
+            FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(h_tmp, d_a * sizeof(T), dn_buf + 2 * d_qk + d_a, dn_cols * sizeof(T),
+                                                  d_a * sizeof(T), B_c * ne, cudaMemcpyDeviceToDevice, ctx.stream()));
+            blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, B_c * ne, d_a, d_a, T(1),
+                          a_base.data(), d_a, P + dm.w_aa.off_w, d_a, T(1), h_tmp, d_a);
             const T* ns_a = cfg.use_layer_norm ? (P + lay.dense_norm_a[d_idx].off) : nullptr;
             se_fused_tanh_res_g0_rmsnorm_kernel<T><<<rn_blks, 128, 0, ctx.stream()>>>(
-                a_base.data(), h_tmp, P + dm.off_b_a, nullptr, nullptr, ns_a,
-                a_base.data(), B_c * ne, d_a);
+                a_base.data(), h_tmp, P + dm.off_b_a, nullptr, nullptr, ns_a, a_base.data(), B_c * ne, d_a);
             FERMINET_CUDA_LAUNCH_CHECK();
             ++d_idx;
           }
@@ -7585,7 +7877,7 @@ void eval_single_electron_batch_impl(
         se_deinterleave_spins_kernel<T>
             <<<static_cast<unsigned int>((B_c * ne * d_a + 255) / 256), 256, 0, ctx.stream()>>>(
                 B_c, ne, ns0, s1, ns1, d_a, a_base.data(), a_spin);
-FERMINET_CUDA_LAUNCH_CHECK();
+        FERMINET_CUDA_LAUNCH_CHECK();
 
         T* olr_spin = arena.alloc<T>(B_c * ne * mr_act);
         {
@@ -7593,18 +7885,15 @@ FERMINET_CUDA_LAUNCH_CHECK();
           for (std::size_t ch = 0; ch < n_ch; ++ch) {
             const std::size_t ns = lay.active_spin_counts[ch];
             const T* w_lr_ch = (ch == 0) ? olr_w0 : olr_w1;
-            blas::gemm<T>(ctx,
-                          ConstDeviceMatrixView<T>(a_spin + r_off * d_a, B_c * ns, d_a),
-                          ConstDeviceMatrixView<T>(w_lr_ch + k_base * rank,
-                                                   d_a, mr_act, mr_full),
+            blas::gemm<T>(ctx, ConstDeviceMatrixView<T>(a_spin + r_off * d_a, B_c * ns, d_a),
+                          ConstDeviceMatrixView<T>(w_lr_ch + k_base * rank, d_a, mr_act, mr_full),
                           DeviceMatrixView<T>(olr_spin + r_off * mr_act, B_c * ns, mr_act));
             r_off += B_c * ns;
           }
         }
-        se_base_env_plr_kernel<T>
-            <<<static_cast<unsigned int>((B_c * ne * mr_act + 255) / 256), 256, 0, ctx.stream()>>>(
-                B_c, ne, na, ns0, s1, ns1, k_base, K, k_tot, rank, null_lr,
-                lr_pi0, lr_sig0, lr_pi1, lr_sig1, d_r_ae, olr_spin, d_env_lr_base, d_P_base);
+        se_base_env_plr_kernel<T><<<static_cast<unsigned int>((B_c * ne * mr_act + 255) / 256), 256, 0, ctx.stream()>>>(
+            B_c, ne, na, ns0, s1, ns1, k_base, K, k_tot, rank, null_lr, lr_pi0, lr_sig0, lr_pi1, lr_sig1, d_r_ae,
+            olr_spin, d_env_lr_base, d_P_base);
         FERMINET_CUDA_LAUNCH_CHECK();
 
         T* o1_spin = arena.alloc<T>(B_c * ne * m1_act);
@@ -7612,10 +7901,8 @@ FERMINET_CUDA_LAUNCH_CHECK();
           std::size_t r_off = 0;
           for (std::size_t ch = 0; ch < n_ch; ++ch) {
             const std::size_t ns = lay.active_spin_counts[ch];
-            blas::gemm<T>(ctx,
-                          ConstDeviceMatrixView<T>(g_spin + r_off * d_g, B_c * ns, d_g),
-                          ConstDeviceMatrixView<T>(P + lay.orbital_1e[ch].off_w + k_base * ne,
-                                                   d_g, m1_act, m1_full),
+            blas::gemm<T>(ctx, ConstDeviceMatrixView<T>(g_spin + r_off * d_g, B_c * ns, d_g),
+                          ConstDeviceMatrixView<T>(P + lay.orbital_1e[ch].off_w + k_base * ne, d_g, m1_act, m1_full),
                           DeviceMatrixView<T>(o1_spin + r_off * m1_act, B_c * ns, m1_act));
             r_off += B_c * ns;
           }
@@ -7623,29 +7910,24 @@ FERMINET_CUDA_LAUNCH_CHECK();
         double* d_M_base_f64 = use_lemma ? arena.alloc<double>(B_c * K * ne * ne) : nullptr;
         se_base_a1e_and_m_f64_kernel<T>
             <<<static_cast<unsigned int>((B_c * K * ne * ne + 255) / 256), 256, 0, ctx.stream()>>>(
-                B_c, ne, na, ns0, s1, ns1, k_base, K, k_tot, rank, null_1e,
-                o1_spin, orb1_b0, orb1_b1, e1_pi0, e1_sig0, e1_pi1, e1_sig1,
-                d_r_ae, d_P_base, v_active, d_a1e_base, d_M_base_f64);
+                B_c, ne, na, ns0, s1, ns1, k_base, K, k_tot, rank, null_1e, o1_spin, orb1_b0, orb1_b1, e1_pi0, e1_sig0,
+                e1_pi1, e1_sig1, d_r_ae, d_P_base, v_active, d_a1e_base, d_M_base_f64);
         FERMINET_CUDA_LAUNCH_CHECK();
 
         if (use_lemma) {
           DeviceArenaScope inv_tmp_scope(arena);
           double* d_Minv_stage_f64 = use_df64_inv ? arena.alloc<double>(B_c * K * ne * ne) : d_Minv_f64;
           double* d_Bmat_stage_f64 = use_df64_inv ? arena.alloc<double>(B_c * K * rank * ne) : d_Bmat_f64;
-          launch_se_fp64_slogdet_inv_cond(
-              ctx, arena, B_c * K, ne, d_M_base_f64, kCondLimit,
-              d_signs_base, d_logdets_base, d_Minv_stage_f64, d_det_bad);
+          launch_se_fp64_slogdet_inv_cond(ctx, arena, B_c * K, ne, d_M_base_f64, kCondLimit, d_signs_base,
+                                          d_logdets_base, d_Minv_stage_f64, d_det_bad);
 
           // B_mat_f64[w, k] = V_active_f64[k] @ M_inv_f64[w, k]
           for (std::size_t k = 0; k < K; ++k) {
-            blas::gemm_strided_batched<double>(
-                ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
-                rank, ne, ne, 1.0,
-                v_active_f64 + k * rank * ne, ne, 0LL,
-                d_Minv_stage_f64 + k * ne * ne, ne, static_cast<long long>(K * ne * ne),
-                0.0,
-                d_Bmat_stage_f64 + k * rank * ne, ne, static_cast<long long>(K * rank * ne),
-                B_c);
+            blas::gemm_strided_batched<double>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, rank, ne, ne,
+                                               1.0, v_active_f64 + k * rank * ne, ne, 0LL,
+                                               d_Minv_stage_f64 + k * ne * ne, ne, static_cast<long long>(K * ne * ne),
+                                               0.0, d_Bmat_stage_f64 + k * rank * ne, ne,
+                                               static_cast<long long>(K * rank * ne), B_c);
           }
           if (use_df64_inv) {
             const std::size_t n_minv = B_c * K * ne * ne;
@@ -7655,7 +7937,7 @@ FERMINET_CUDA_LAUNCH_CHECK();
             FERMINET_CUDA_LAUNCH_CHECK();
             se_cast_f64_to_df64_kernel<<<static_cast<unsigned int>((n_bmat + 255) / 256), 256, 0, ctx.stream()>>>(
                 n_bmat, d_Bmat_stage_f64, d_Bmat_df64);
-FERMINET_CUDA_LAUNCH_CHECK();
+            FERMINET_CUDA_LAUNCH_CHECK();
           }
         }
       }
@@ -7691,30 +7973,24 @@ FERMINET_CUDA_LAUNCH_CHECK();
             FERMINET_CUDA_LAUNCH_CHECK();
             DeviceMatrixView<T> h_t = make_device_arena_matrix<T>(arena, B_c * u_len, d_h);
             blas::gemm<T>(ctx, pctx_t, ConstDeviceMatrixView<T>(P + lay.nj.w1.off_w, pair_in, d_h), h_t);
-            se_tanh_bias_kernel<T>
-                <<<static_cast<unsigned int>((h_t.size() + 255) / 256), 256, 0, ctx.stream()>>>(
-                    h_t.data(), P + lay.nj.off_b1, h_t.data(), B_c * u_len, d_h);
+            se_tanh_bias_kernel<T><<<static_cast<unsigned int>((h_t.size() + 255) / 256), 256, 0, ctx.stream()>>>(
+                h_t.data(), P + lay.nj.off_b1, h_t.data(), B_c * u_len, d_h);
             FERMINET_CUDA_LAUNCH_CHECK();
-            DeviceMatrixView<T> z_t =
-                (u_len == n_upairs) ? z_u : make_device_arena_matrix<T>(arena, B_c * u_len, 1);
+            DeviceMatrixView<T> z_t = (u_len == n_upairs) ? z_u : make_device_arena_matrix<T>(arena, B_c * u_len, 1);
             blas::gemm<T>(ctx, h_t, ConstDeviceMatrixView<T>(P + lay.nj.w2.off_w, d_h, 1), z_t);
             if (u_len < n_upairs) {
-              FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
-                  z_u.data() + up0, n_upairs * sizeof(T), z_t.data(), u_len * sizeof(T),
-                  u_len * sizeof(T), B_c, cudaMemcpyDeviceToDevice, ctx.stream()));
+              FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(z_u.data() + up0, n_upairs * sizeof(T), z_t.data(),
+                                                    u_len * sizeof(T), u_len * sizeof(T), B_c, cudaMemcpyDeviceToDevice,
+                                                    ctx.stream()));
             }
           }
           z_u_ptr = z_u.data();
         }
         const std::size_t smem_je = (ne <= 256) ? (ne * sizeof(double)) : 0;
-        se_base_jastrow_per_elec_kernel<T>
-            <<<static_cast<unsigned int>(B_c), 128, smem_je, ctx.stream()>>>(
-                B_c, ne, n_upairs, cfg.pair_jastrow_scale,
-                damping,
-                d_R_c, z_u_ptr, add_simple_ee, jp.n_alpha,
-                add_simple_ee ? (P + jp.off_ee_par) : nullptr,
-                add_simple_ee ? (P + jp.off_ee_anti) : nullptr,
-                d_j_tot_base, d_j_e_base);
+        se_base_jastrow_per_elec_kernel<T><<<static_cast<unsigned int>(B_c), 128, smem_je, ctx.stream()>>>(
+            B_c, ne, n_upairs, cfg.pair_jastrow_scale, damping, d_R_c, z_u_ptr, add_simple_ee, jp.n_alpha,
+            add_simple_ee ? (P + jp.off_ee_par) : nullptr, add_simple_ee ? (P + jp.off_ee_anti) : nullptr, d_j_tot_base,
+            d_j_e_base);
         FERMINET_CUDA_LAUNCH_CHECK();
       }
 
@@ -7753,9 +8029,8 @@ FERMINET_CUDA_LAUNCH_CHECK();
 
     // Always reduce `d_walker_fallback` from current `d_det_bad` when `ne` is too large for in-SMEM LU
     if (d_walker_fallback != nullptr) {
-      se_reduce_walker_fallback_kernel
-          <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_c, K, d_det_bad, d_walker_fallback);
+      se_reduce_walker_fallback_kernel<<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
+          B_c, K, d_det_bad, d_walker_fallback);
       FERMINET_CUDA_LAUNCH_CHECK();
     }
 
@@ -7764,12 +8039,13 @@ FERMINET_CUDA_LAUNCH_CHECK();
     bool any_walker_fb = false;
     if (d_walker_fallback != nullptr) {
       std::uint8_t* stg_fb = ctx.staging_ptr<std::uint8_t>(B_c);
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(stg_fb, d_walker_fallback, B_c * sizeof(std::uint8_t),
-                                          cudaMemcpyDeviceToHost, ctx.stream()));
+      FERMINET_CUDA_CHECK(
+          cudaMemcpyAsync(stg_fb, d_walker_fallback, B_c * sizeof(std::uint8_t), cudaMemcpyDeviceToHost, ctx.stream()));
       ctx.synchronize();
       for (std::size_t w = 0; w < B_c; ++w) {
         h_walker_fb[w] = stg_fb[w];
-        if (stg_fb[w] != 0) any_walker_fb = true;
+        if (stg_fb[w] != 0)
+          any_walker_fb = true;
       }
     }
 
@@ -7797,7 +8073,8 @@ FERMINET_CUDA_LAUNCH_CHECK();
         for (std::size_t g = g0; g < g1; ++g) {
           const std::size_t wl = static_cast<std::size_t>(h_gw[g]) - w0;
           if (h_walker_fb[wl] != 0) {
-            for (int q = h_gq[g]; q < h_gq[g + 1]; ++q) h_fb_moves.push_back(q);
+            for (int q = h_gq[g]; q < h_gq[g + 1]; ++q)
+              h_fb_moves.push_back(q);
           } else {
             all_fb = false;
           }
@@ -7813,23 +8090,25 @@ FERMINET_CUDA_LAUNCH_CHECK();
       // Build spin-channel move index lists + walker-tile ranges `[q_start, q_end)` on host (tiny!)
       std::vector<int> h_idx_ch0, h_idx_ch1, h_move_slot(Q_c, 0);
       h_idx_ch0.reserve(Q_c);
-      if (n_ch == 2) h_idx_ch1.reserve(Q_c);
+      if (n_ch == 2)
+        h_idx_ch1.reserve(Q_c);
       std::vector<int> h_wt_wloc, h_wt_qstart, h_wt_qend;
-      const std::size_t slot_bytes_est =
-          (Q_c * (3 + l0_cols + n_dense * dn_cols + d_u + K * ne + K * rank +
-                  ne * h_tot + (use_lemma ? (ne * K * rank) : 0))) * sizeof(T);
+      const std::size_t slot_bytes_est = (Q_c * (3 + l0_cols + n_dense * dn_cols + d_u + K * ne + K * rank +
+                                                 ne * h_tot + (use_lemma ? (ne * K * rank) : 0))) *
+                                         sizeof(T);
       const std::size_t slot_cap = std::min<std::size_t>(512ULL << 20, avail_vram / 5);
-      bool want_save_slot =
-          use_persistent_cache && (g0 == 0) && (g1 == num_groups) && (Q_c == total_moves) &&
-          (Q_c <= 8192) && (n_dense <= 16) && (slot_bytes_est <= slot_cap);
+      bool want_save_slot = use_persistent_cache && (g0 == 0) && (g1 == num_groups) && (Q_c == total_moves) &&
+                            (Q_c <= 8192) && (n_dense <= 16) && (slot_bytes_est <= slot_cap);
       std::vector<int> h_wq_start(want_save_slot ? B : 0, 0);
       std::vector<int> h_wq_end(want_save_slot ? B : 0, 0);
-      // Verify per-walker group contiguity (each walker `gw` must occupy a single contiguous range `[wq_start, wq_end)`!)
+      // Verify per-walker group contiguity (each walker `gw` must occupy a single contiguous range `[wq_start,
+      // wq_end)`!)
       std::vector<std::uint8_t> seen_w(want_save_slot ? B : 0, 0);
       constexpr std::size_t kMovesPerTile = 64;
       std::size_t max_moves_per_tile = 0;
       std::size_t cur_w = static_cast<std::size_t>(h_gw[g0]);
-      if (want_save_slot && cur_w < B) seen_w[cur_w] = 1;
+      if (want_save_slot && cur_w < B)
+        seen_w[cur_w] = 1;
       std::size_t cur_qs = 0;
       for (std::size_t g = g0; g < g1; ++g) {
         const std::size_t gw = static_cast<std::size_t>(h_gw[g]);
@@ -7837,8 +8116,10 @@ FERMINET_CUDA_LAUNCH_CHECK();
         const std::size_t g_qe = static_cast<std::size_t>(h_gq[g + 1]) - q0;
         if (gw != cur_w) {
           if (want_save_slot) {
-            if (gw >= B || seen_w[gw] != 0) want_save_slot = false;
-            else seen_w[gw] = 1;
+            if (gw >= B || seen_w[gw] != 0)
+              want_save_slot = false;
+            else
+              seen_w[gw] = 1;
           }
           for (std::size_t t0 = cur_qs; t0 < g_qs; t0 += kMovesPerTile) {
             const std::size_t t1 = std::min(t0 + kMovesPerTile, g_qs);
@@ -7899,11 +8180,14 @@ FERMINET_CUDA_LAUNCH_CHECK();
         for (std::size_t d = 0; d < n_dense; ++d) {
           save_dst->d_dn_qkvga_q[d].resize(Q_c * dn_cols, false, ctx.stream());
         }
-        if (nj_enabled) save_dst->d_u_ctx_q.resize(Q_c * d_u, false, ctx.stream());
+        if (nj_enabled)
+          save_dst->d_u_ctx_q.resize(Q_c * d_u, false, ctx.stream());
         save_dst->d_da1e_q.resize(Q_c * K * ne, false, ctx.stream());
         save_dst->d_env_lr_e_q.resize(Q_c * K * rank, false, ctx.stream());
-        if (h_tot > 0) save_dst->d_b_e_q.resize(Q_c * ne * h_tot, false, ctx.stream());
-        if (use_lemma) save_dst->d_olr_spin.resize(Q_c * ne * K * rank, false, ctx.stream());
+        if (h_tot > 0)
+          save_dst->d_b_e_q.resize(Q_c * ne * h_tot, false, ctx.stream());
+        if (use_lemma)
+          save_dst->d_olr_spin.resize(Q_c * ne * K * rank, false, ctx.stream());
       }
       // Pack all per-chunk host index arrays (+ slot wq_start/wq_end) into ONE single HtoD upload!
       const std::size_t pack_ints =
@@ -7912,42 +8196,49 @@ FERMINET_CUDA_LAUNCH_CHECK();
       std::vector<int> h_pack(pack_ints);
       std::size_t p_off = 0;
       std::copy_n(h_wt_wloc.data(), N_wtiles, h_pack.data() + p_off);
-      int* d_wt_wloc = d_pack_meta + p_off; p_off += N_wtiles;
+      int* d_wt_wloc = d_pack_meta + p_off;
+      p_off += N_wtiles;
       std::copy_n(h_wt_qstart.data(), N_wtiles, h_pack.data() + p_off);
-      int* d_wt_qstart = d_pack_meta + p_off; p_off += N_wtiles;
+      int* d_wt_qstart = d_pack_meta + p_off;
+      p_off += N_wtiles;
       std::copy_n(h_wt_qend.data(), N_wtiles, h_pack.data() + p_off);
-      int* d_wt_qend = d_pack_meta + p_off; p_off += N_wtiles;
+      int* d_wt_qend = d_pack_meta + p_off;
+      p_off += N_wtiles;
       std::copy_n(h_move_slot.data(), Q_c, h_pack.data() + p_off);
-      int* d_move_slot_chunk = d_pack_meta + p_off; p_off += Q_c;
+      int* d_move_slot_chunk = d_pack_meta + p_off;
+      p_off += Q_c;
       int* d_idx0_chunk = nullptr;
       int* d_idx1_chunk = nullptr;
       if (n0 > 0 && n1 > 0) {
         std::copy_n(h_idx_ch0.data(), n0, h_pack.data() + p_off);
-        d_idx0_chunk = d_pack_meta + p_off; p_off += n0;
+        d_idx0_chunk = d_pack_meta + p_off;
+        p_off += n0;
         std::copy_n(h_idx_ch1.data(), n1, h_pack.data() + p_off);
-        d_idx1_chunk = d_pack_meta + p_off; p_off += n1;
+        d_idx1_chunk = d_pack_meta + p_off;
+        p_off += n1;
       }
       int* d_wqs_pack = nullptr;
       int* d_wqe_pack = nullptr;
       if (save_dst) {
         std::copy_n(h_wq_start.data(), B, h_pack.data() + p_off);
-        d_wqs_pack = d_pack_meta + p_off; p_off += B;
+        d_wqs_pack = d_pack_meta + p_off;
+        p_off += B;
         std::copy_n(h_wq_end.data(), B, h_pack.data() + p_off);
-        d_wqe_pack = d_pack_meta + p_off; p_off += B;
+        d_wqe_pack = d_pack_meta + p_off;
+        p_off += B;
       }
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_pack_meta, h_pack.data(), pack_ints * sizeof(int),
-                                          cudaMemcpyHostToDevice, ctx.stream()));
+      FERMINET_CUDA_CHECK(
+          cudaMemcpyAsync(d_pack_meta, h_pack.data(), pack_ints * sizeof(int), cudaMemcpyHostToDevice, ctx.stream()));
       if (save_dst) {
-        FERMINET_CUDA_CHECK(cudaMemcpyAsync(save_dst->d_wq_start.data(), d_wqs_pack,
-                                            B * sizeof(int), cudaMemcpyDeviceToDevice, ctx.stream()));
-        FERMINET_CUDA_CHECK(cudaMemcpyAsync(save_dst->d_wq_end.data(), d_wqe_pack,
-                                            B * sizeof(int), cudaMemcpyDeviceToDevice, ctx.stream()));
-        se_build_slot_move_meta_kernel
-            <<<static_cast<unsigned int>((Q_c + 255) / 256), 256, 0, ctx.stream()>>>(
-                Q_c, q0, d_group_elec, d_move_group, save_dst->d_move_e.data());
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(save_dst->d_wq_start.data(), d_wqs_pack, B * sizeof(int),
+                                            cudaMemcpyDeviceToDevice, ctx.stream()));
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(save_dst->d_wq_end.data(), d_wqe_pack, B * sizeof(int),
+                                            cudaMemcpyDeviceToDevice, ctx.stream()));
+        se_build_slot_move_meta_kernel<<<static_cast<unsigned int>((Q_c + 255) / 256), 256, 0, ctx.stream()>>>(
+            Q_c, q0, d_group_elec, d_move_group, save_dst->d_move_e.data());
         FERMINET_CUDA_LAUNCH_CHECK();
-        FERMINET_CUDA_CHECK(cudaMemcpyAsync(save_dst->d_move_pos.data(), d_move_pos_3 + q0 * 3,
-                                            Q_c * 3 * sizeof(T), cudaMemcpyDeviceToDevice, ctx.stream()));
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(save_dst->d_move_pos.data(), d_move_pos_3 + q0 * 3, Q_c * 3 * sizeof(T),
+                                            cudaMemcpyDeviceToDevice, ctx.stream()));
       }
 
       // -----------------------------------------------------------------------
@@ -7970,11 +8261,9 @@ FERMINET_CUDA_LAUNCH_CHECK();
         {
           DeviceArenaScope f_scope(arena);
           DeviceMatrixView<T> feat_q = make_device_arena_matrix<T>(arena, Q_c, d_in);
-          se_build_1e_feat_rae_moves_kernel<T>
-              <<<static_cast<unsigned int>((Q_c + 255) / 256), 256, 0, ctx.stream()>>>(
-                  Q_c, q0, na, lay.feat_spec.cfg.rescale_inputs,
-                  d_group_elec, d_move_group, d_move_pos_3, d_atoms, d_spins,
-                  d_r_ae_q, feat_q.data());
+          se_build_1e_feat_rae_moves_kernel<T><<<static_cast<unsigned int>((Q_c + 255) / 256), 256, 0, ctx.stream()>>>(
+              Q_c, q0, na, lay.feat_spec.cfg.rescale_inputs, d_group_elec, d_move_group, d_move_pos_3, d_atoms, d_spins,
+              d_r_ae_q, feat_q.data());
           FERMINET_CUDA_LAUNCH_CHECK();
           blas::gemm<T>(ctx, feat_q, ConstDeviceMatrixView<T>(P + lay.embed.off_w, d_in, d_g), g0_q);
         }
@@ -7996,17 +8285,15 @@ FERMINET_CUDA_LAUNCH_CHECK();
               DeviceMatrixView<T> zn = make_device_arena_matrix<T>(arena, Q_c, mr.out_dim);
               blas::gemm<T>(ctx, z, ConstDeviceMatrixView<T>(P + mr.off_w, mr.in_dim, mr.out_dim), zn);
               if (p + 1 < n_mlp) {
-                se_tanh_bias_kernel<T>
-                    <<<static_cast<unsigned int>((zn.size() + 255) / 256), 256, 0, ctx.stream()>>>(
-                        zn.data(), P + mr.off_b, zn.data(), Q_c, mr.out_dim);
+                se_tanh_bias_kernel<T><<<static_cast<unsigned int>((zn.size() + 255) / 256), 256, 0, ctx.stream()>>>(
+                    zn.data(), P + mr.off_b, zn.data(), Q_c, mr.out_dim);
                 FERMINET_CUDA_LAUNCH_CHECK();
                 z = zn;
               } else {
                 const T* gs_ptr = (t > 0) ? (P + lay.g0_scale[t - 1].off) : nullptr;
                 const T* ns_ptr = cfg.use_layer_norm ? (P + lay.norm_g[t].off) : nullptr;
                 se_fused_tanh_res_g0_rmsnorm_kernel<T><<<rn_q_blks, 128, 0, ctx.stream()>>>(
-                    g_in.data(), zn.data(), P + mr.off_b, g0_q.data(), gs_ptr, ns_ptr,
-                    g_q.data(), Q_c, d_g);
+                    g_in.data(), zn.data(), P + mr.off_b, g0_q.data(), gs_ptr, ns_ptr, g_q.data(), Q_c, d_g);
                 FERMINET_CUDA_LAUNCH_CHECK();
               }
             }
@@ -8040,18 +8327,16 @@ FERMINET_CUDA_LAUNCH_CHECK();
             d_o1_ch0 = arena.alloc<T>(n0 * m1_act);
             if (n1 == 0) {
               blas::gemm<T>(ctx, g_q,
-                            ConstDeviceMatrixView<T>(P + lay.orbital_1e[0].off_w + k_base * ne,
-                                                     d_g, m1_act, m1_full),
+                            ConstDeviceMatrixView<T>(P + lay.orbital_1e[0].off_w + k_base * ne, d_g, m1_act, m1_full),
                             DeviceMatrixView<T>(d_o1_ch0, n0, m1_act));
             } else {
               T* d_g0 = arena.alloc<T>(n0 * d_g);
               se_gather_rows_by_idx_kernel<T>
-                  <<<static_cast<unsigned int>((n0 * d_g + 255) / 256), 256, 0, ctx.stream()>>>(
-                      n0, d_g, d_idx0_chunk, g_q.data(), d_g0);
+                  <<<static_cast<unsigned int>((n0 * d_g + 255) / 256), 256, 0, ctx.stream()>>>(n0, d_g, d_idx0_chunk,
+                                                                                                g_q.data(), d_g0);
               FERMINET_CUDA_LAUNCH_CHECK();
               blas::gemm<T>(ctx, ConstDeviceMatrixView<T>(d_g0, n0, d_g),
-                            ConstDeviceMatrixView<T>(P + lay.orbital_1e[0].off_w + k_base * ne,
-                                                     d_g, m1_act, m1_full),
+                            ConstDeviceMatrixView<T>(P + lay.orbital_1e[0].off_w + k_base * ne, d_g, m1_act, m1_full),
                             DeviceMatrixView<T>(d_o1_ch0, n0, m1_act));
             }
           }
@@ -8059,31 +8344,25 @@ FERMINET_CUDA_LAUNCH_CHECK();
             d_o1_ch1 = arena.alloc<T>(n1 * m1_act);
             if (n0 == 0) {
               blas::gemm<T>(ctx, g_q,
-                            ConstDeviceMatrixView<T>(P + lay.orbital_1e[1].off_w + k_base * ne,
-                                                     d_g, m1_act, m1_full),
+                            ConstDeviceMatrixView<T>(P + lay.orbital_1e[1].off_w + k_base * ne, d_g, m1_act, m1_full),
                             DeviceMatrixView<T>(d_o1_ch1, n1, m1_act));
             } else {
               T* d_g1 = arena.alloc<T>(n1 * d_g);
               se_gather_rows_by_idx_kernel<T>
-                  <<<static_cast<unsigned int>((n1 * d_g + 255) / 256), 256, 0, ctx.stream()>>>(
-                      n1, d_g, d_idx1_chunk, g_q.data(), d_g1);
+                  <<<static_cast<unsigned int>((n1 * d_g + 255) / 256), 256, 0, ctx.stream()>>>(n1, d_g, d_idx1_chunk,
+                                                                                                g_q.data(), d_g1);
               FERMINET_CUDA_LAUNCH_CHECK();
               blas::gemm<T>(ctx, ConstDeviceMatrixView<T>(d_g1, n1, d_g),
-                            ConstDeviceMatrixView<T>(P + lay.orbital_1e[1].off_w + k_base * ne,
-                                                     d_g, m1_act, m1_full),
+                            ConstDeviceMatrixView<T>(P + lay.orbital_1e[1].off_w + k_base * ne, d_g, m1_act, m1_full),
                             DeviceMatrixView<T>(d_o1_ch1, n1, m1_act));
             }
           }
           const std::size_t tot_da = Q_c * (m1_act + K * rank);
           se_build_da1e_and_envlr_e_kernel<T>
               <<<static_cast<unsigned int>((tot_da + 255) / 256), 256, 0, ctx.stream()>>>(
-                  Q_c, q0, w0, ne, na, s1, ns1, k_base, K, k_tot, rank,
-                  use_lemma, null_1e, null_lr,
-                  d_group_walker, d_group_elec, d_move_group, d_move_slot,
-                  d_o1_ch0, d_o1_ch1, orb1_b0, orb1_b1,
-                  e1_pi0, e1_sig0, e1_pi1, e1_sig1,
-                  lr_pi0, lr_sig0, lr_pi1, lr_sig1,
-                  d_r_ae_q, d_a1e_base, d_da1e_q, d_env_lr_e_q);
+                  Q_c, q0, w0, ne, na, s1, ns1, k_base, K, k_tot, rank, use_lemma, null_1e, null_lr, d_group_walker,
+                  d_group_elec, d_move_group, d_move_slot, d_o1_ch0, d_o1_ch1, orb1_b0, orb1_b1, e1_pi0, e1_sig0,
+                  e1_pi1, e1_sig1, lr_pi0, lr_sig0, lr_pi1, lr_sig1, d_r_ae_q, d_a1e_base, d_da1e_q, d_env_lr_e_q);
           FERMINET_CUDA_LAUNCH_CHECK();
         }
       }  // `b1_scope` freed!
@@ -8097,44 +8376,32 @@ FERMINET_CUDA_LAUNCH_CHECK();
       if (h_tot > 0 || any_jastrow) {
         const std::size_t pair_in = kPairFeatDim + 2 * d_u;
         const std::size_t smem_fused_b2 =
-            align_up_se(kPairFeatDim * h_tot * sizeof(T)) +
-            align_up_se(ne * 3 * sizeof(T)) +
+            align_up_se(kPairFeatDim * h_tot * sizeof(T)) + align_up_se(ne * 3 * sizeof(T)) +
             align_up_se(ne * sizeof(T)) +
-            (nj_enabled ? (align_up_se(pair_in * d_h * sizeof(T)) +
-                           align_up_se(d_h * sizeof(T)) * 2 +
-                           align_up_se(ne * d_u * sizeof(T)) +
-                           align_up_se(4 * d_u * sizeof(T)))
+            (nj_enabled ? (align_up_se(pair_in * d_h * sizeof(T)) + align_up_se(d_h * sizeof(T)) * 2 +
+                           align_up_se(ne * d_u * sizeof(T)) + align_up_se(4 * d_u * sizeof(T)))
                         : 0);
-        const bool can_fuse_b2 =
-            (!nj_enabled || (d_u <= 32 && d_h <= 64)) &&
-            configure_se_smem<1, T>(ctx, se_pair_rbf_bias_jastrow_fused_kernel<T>, smem_fused_b2);
+        const bool can_fuse_b2 = (!nj_enabled || (d_u <= 32 && d_h <= 64)) &&
+                                 configure_se_smem<1, T>(ctx, se_pair_rbf_bias_jastrow_fused_kernel<T>, smem_fused_b2);
         if (can_fuse_b2) {
           se_pair_rbf_bias_jastrow_fused_kernel<T>
               <<<static_cast<unsigned int>(G_c), 128, smem_fused_b2, ctx.stream()>>>(
-                  g0, G_c, q0, w0, ne, h_tot, nj_enabled, d_u, d_h, nj_scale, damping,
-                  add_simple_ee, jp.n_alpha,
-                  add_simple_ee ? (P + jp.off_ee_par) : nullptr,
-                  add_simple_ee ? (P + jp.off_ee_anti) : nullptr,
-                  d_group_walker, d_group_elec, d_group_q_offsets,
-                  d_R_c, d_spins, d_move_pos_3, w_pair_cat,
-                  d_u_ctx_base, d_u_ctx_q,
-                  nj_enabled ? (P + lay.nj.w1.off_w) : nullptr,
-                  nj_enabled ? (P + lay.nj.off_b1) : nullptr,
-                  nj_enabled ? (P + lay.nj.w2.off_w) : nullptr,
+                  g0, G_c, q0, w0, ne, h_tot, nj_enabled, d_u, d_h, nj_scale, damping, add_simple_ee, jp.n_alpha,
+                  add_simple_ee ? (P + jp.off_ee_par) : nullptr, add_simple_ee ? (P + jp.off_ee_anti) : nullptr,
+                  d_group_walker, d_group_elec, d_group_q_offsets, d_R_c, d_spins, d_move_pos_3, w_pair_cat,
+                  d_u_ctx_base, d_u_ctx_q, nj_enabled ? (P + lay.nj.w1.off_w) : nullptr,
+                  nj_enabled ? (P + lay.nj.off_b1) : nullptr, nj_enabled ? (P + lay.nj.w2.off_w) : nullptr,
                   d_j_tot_base, d_j_e_base, d_b_e_q, d_j_tot_q);
           FERMINET_CUDA_LAUNCH_CHECK();
         } else {
           DeviceArenaScope b2_fb_scope(arena);
           DeviceMatrixView<T> pf_e = make_device_arena_matrix<T>(arena, Q_c * ne, kPairFeatDim);
           DeviceMatrixView<T> pctx_e =
-              nj_enabled ? make_device_arena_matrix<T>(arena, Q_c * ne, pair_in)
-                         : DeviceMatrixView<T>{};
+              nj_enabled ? make_device_arena_matrix<T>(arena, Q_c * ne, pair_in) : DeviceMatrixView<T>{};
           se_build_move_pair_rbf_pctx_kernel<T>
               <<<static_cast<unsigned int>((Q_c * ne + 255) / 256), 256, 0, ctx.stream()>>>(
-                  Q_c, q0, w0, ne, nj_enabled, d_u,
-                  d_group_walker, d_group_elec, d_move_group,
-                  d_R_c, d_spins, d_move_pos_3, d_u_ctx_base, d_u_ctx_q,
-                  pf_e.data(), pctx_e.data());
+                  Q_c, q0, w0, ne, nj_enabled, d_u, d_group_walker, d_group_elec, d_move_group, d_R_c, d_spins,
+                  d_move_pos_3, d_u_ctx_base, d_u_ctx_q, pf_e.data(), pctx_e.data());
           FERMINET_CUDA_LAUNCH_CHECK();
           if (h_tot > 0) {
             blas::gemm<T>(ctx, pf_e, ConstDeviceMatrixView<T>(w_pair_cat, kPairFeatDim, h_tot),
@@ -8144,9 +8411,8 @@ FERMINET_CUDA_LAUNCH_CHECK();
           if (nj_enabled) {
             DeviceMatrixView<T> h_e = make_device_arena_matrix<T>(arena, Q_c * ne, d_h);
             blas::gemm<T>(ctx, pctx_e, ConstDeviceMatrixView<T>(P + lay.nj.w1.off_w, pair_in, d_h), h_e);
-            se_tanh_bias_kernel<T>
-                <<<static_cast<unsigned int>((h_e.size() + 255) / 256), 256, 0, ctx.stream()>>>(
-                    h_e.data(), P + lay.nj.off_b1, h_e.data(), Q_c * ne, d_h);
+            se_tanh_bias_kernel<T><<<static_cast<unsigned int>((h_e.size() + 255) / 256), 256, 0, ctx.stream()>>>(
+                h_e.data(), P + lay.nj.off_b1, h_e.data(), Q_c * ne, d_h);
             FERMINET_CUDA_LAUNCH_CHECK();
             DeviceMatrixView<T> z_e = make_device_arena_matrix<T>(arena, Q_c * ne, 1);
             blas::gemm<T>(ctx, h_e, ConstDeviceMatrixView<T>(P + lay.nj.w2.off_w, d_h, 1), z_e);
@@ -8156,10 +8422,9 @@ FERMINET_CUDA_LAUNCH_CHECK();
             se_reduce_move_jastrow_kernel<T>
                 <<<static_cast<unsigned int>((Q_c * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
                     Q_c, q0, w0, ne, nj_scale, damping, z_e_ptr, add_simple_ee, jp.n_alpha,
-                    add_simple_ee ? (P + jp.off_ee_par) : nullptr,
-                    add_simple_ee ? (P + jp.off_ee_anti) : nullptr,
-                    d_group_walker, d_group_elec, d_move_group,
-                    d_R_c, d_move_pos_3, d_j_tot_base, d_j_e_base, d_j_tot_q);
+                    add_simple_ee ? (P + jp.off_ee_par) : nullptr, add_simple_ee ? (P + jp.off_ee_anti) : nullptr,
+                    d_group_walker, d_group_elec, d_move_group, d_R_c, d_move_pos_3, d_j_tot_base, d_j_e_base,
+                    d_j_tot_q);
             FERMINET_CUDA_LAUNCH_CHECK();
           }
         }
@@ -8173,33 +8438,24 @@ FERMINET_CUDA_LAUNCH_CHECK();
       {
         DeviceArenaScope l0_scope(arena);
         T* out = lay.attn_l0.has_out_proj ? arena.alloc<T>(Q_c * ne * d_a) : a_cur.data();
-        const std::size_t smem_l0_base =
-            align_up_se(4 * d_a * sizeof(T)) +
-            align_up_se(4 * ne * sizeof(T)) +
-            align_up_se(4 * d_qk * sizeof(T)) +
-            align_up_se(4 * H * sizeof(T)) * 3 +
-            align_up_se(d_a * sizeof(T));
+        const std::size_t smem_l0_base = align_up_se(4 * d_a * sizeof(T)) + align_up_se(4 * ne * sizeof(T)) +
+                                         align_up_se(4 * d_qk * sizeof(T)) + align_up_se(4 * H * sizeof(T)) * 3 +
+                                         align_up_se(d_a * sizeof(T));
         const std::size_t smem_l0_kv =
             smem_l0_base + align_up_se(ne * d_a * sizeof(T)) + align_up_se(ne * d_qk * sizeof(T));
-        const T* norm_a0_ptr = cfg.use_layer_norm && !lay.attn_l0.has_out_proj
-                                   ? (P + lay.norm_a0.off) : nullptr;
+        const T* norm_a0_ptr = cfg.use_layer_norm && !lay.attn_l0.has_out_proj ? (P + lay.norm_a0.off) : nullptr;
         if (configure_se_smem<2, T>(ctx, se_l0_incr_attn_rmsnorm_kernel<T, true>, smem_l0_kv)) {
-          se_l0_incr_attn_rmsnorm_kernel<T, true>
-              <<<static_cast<unsigned int>(G_c), 128, smem_l0_kv, ctx.stream()>>>(
-                  g0, G_c, q0, w0, ne, H, qk_dim, v_dim, h_tot,
-                  d_group_walker, d_group_elec, d_group_q_offsets,
-                  d_l0_qkv_base, d_l0_logits_base, d_l0_qkv_q, d_b_e_q, norm_a0_ptr, out,
-                  d_l0_m_base, d_l0_S_base, d_l0_O_base);
+          se_l0_incr_attn_rmsnorm_kernel<T, true><<<static_cast<unsigned int>(G_c), 128, smem_l0_kv, ctx.stream()>>>(
+              g0, G_c, q0, w0, ne, H, qk_dim, v_dim, h_tot, d_group_walker, d_group_elec, d_group_q_offsets,
+              d_l0_qkv_base, d_l0_logits_base, d_l0_qkv_q, d_b_e_q, norm_a0_ptr, out, d_l0_m_base, d_l0_S_base,
+              d_l0_O_base);
           FERMINET_CUDA_LAUNCH_CHECK();
         } else {
-          (void)configure_se_smem<3, T>(ctx, se_l0_incr_attn_rmsnorm_kernel<T, false>,
-                                        smem_l0_base);
-          se_l0_incr_attn_rmsnorm_kernel<T, false>
-              <<<static_cast<unsigned int>(G_c), 128, smem_l0_base, ctx.stream()>>>(
-                  g0, G_c, q0, w0, ne, H, qk_dim, v_dim, h_tot,
-                  d_group_walker, d_group_elec, d_group_q_offsets,
-                  d_l0_qkv_base, d_l0_logits_base, d_l0_qkv_q, d_b_e_q, norm_a0_ptr, out,
-                  d_l0_m_base, d_l0_S_base, d_l0_O_base);
+          (void)configure_se_smem<3, T>(ctx, se_l0_incr_attn_rmsnorm_kernel<T, false>, smem_l0_base);
+          se_l0_incr_attn_rmsnorm_kernel<T, false><<<static_cast<unsigned int>(G_c), 128, smem_l0_base, ctx.stream()>>>(
+              g0, G_c, q0, w0, ne, H, qk_dim, v_dim, h_tot, d_group_walker, d_group_elec, d_group_q_offsets,
+              d_l0_qkv_base, d_l0_logits_base, d_l0_qkv_q, d_b_e_q, norm_a0_ptr, out, d_l0_m_base, d_l0_S_base,
+              d_l0_O_base);
           FERMINET_CUDA_LAUNCH_CHECK();
         }
         if (lay.attn_l0.has_out_proj) {
@@ -8227,33 +8483,27 @@ FERMINET_CUDA_LAUNCH_CHECK();
           const auto& da = lay.dense_attn[d];
           const auto& dm = lay.dense_mlp[d];
           const std::size_t width = da.is_dense_v ? d_a : d_qk;
-          blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
-                        Q_c * ne, width, d_a, da.is_dense_v ? T(1) : inv_sqrt_qk, a_cur.data(), d_a,
-                        P + (da.is_dense_v ? da.v_w_a.off_w : da.q_w_a.off_w), width,
-                        T(0), projected, width);
+          blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, Q_c * ne, width, d_a,
+                        da.is_dense_v ? T(1) : inv_sqrt_qk, a_cur.data(), d_a,
+                        P + (da.is_dense_v ? da.v_w_a.off_w : da.q_w_a.off_w), width, T(0), projected, width);
           if (da.has_out_proj) {
             FERMINET_CUDA_CHECK(cudaMemsetAsync(ha_buf.data(), 0, ha_buf.size() * sizeof(T), ctx.stream()));
           }
 
-          launch_se_dense_attn<T>(
-              ctx, N_wtiles, g0, G_c, q0, w0, ne, H, qk_dim, v_dim, h_tot, (1 + d) * H,
-              d_wt_wloc, d_wt_qstart, d_wt_qend,
-              d_group_walker, d_group_elec, d_group_q_offsets, d_move_group,
-              d_dn_qkvga_base[d], d_b_u_all_base, d_dn_qkvga_q[d], d_b_e_q,
-              da.is_dense_v ? nullptr : projected, da.is_dense_v ? projected : nullptr,
-              da.has_out_proj ? ha_buf.data() : a_cur.data());
+          launch_se_dense_attn<T>(ctx, N_wtiles, g0, G_c, q0, w0, ne, H, qk_dim, v_dim, h_tot, (1 + d) * H, d_wt_wloc,
+                                  d_wt_qstart, d_wt_qend, d_group_walker, d_group_elec, d_group_q_offsets, d_move_group,
+                                  d_dn_qkvga_base[d], d_b_u_all_base, d_dn_qkvga_q[d], d_b_e_q,
+                                  da.is_dense_v ? nullptr : projected, da.is_dense_v ? projected : nullptr,
+                                  da.has_out_proj ? ha_buf.data() : a_cur.data());
           if (da.has_out_proj) {
-            blas::gemm<T>(ctx, ha_buf, ConstDeviceMatrixView<T>(P + da.o_w.off_w, d_a, d_a),
-                          a_cur, T(1), T(1));
+            blas::gemm<T>(ctx, ha_buf, ConstDeviceMatrixView<T>(P + da.o_w.off_w, d_a, d_a), a_cur, T(1), T(1));
           }
 
           blas::gemm<T>(ctx, a_cur, ConstDeviceMatrixView<T>(P + dm.w_aa.off_w, d_a, d_a), ha_buf);
           const T* ns_a = cfg.use_layer_norm ? (P + lay.dense_norm_a[d].off) : nullptr;
           se_dense_mlp_res_rmsnorm_kernel<T><<<dm_blks, 128, 0, ctx.stream()>>>(
-              Q_c, q0, w0, ne, d_a, dn_cols, 2 * d_qk + d_a,
-              d_group_walker, d_group_elec, d_move_group,
-              d_dn_qkvga_base[d], d_dn_qkvga_q[d], ha_buf.data(), P + dm.off_b_a, ns_a,
-              a_cur.data());
+              Q_c, q0, w0, ne, d_a, dn_cols, 2 * d_qk + d_a, d_group_walker, d_group_elec, d_move_group,
+              d_dn_qkvga_base[d], d_dn_qkvga_q[d], ha_buf.data(), P + dm.off_b_a, ns_a, a_cur.data());
           FERMINET_CUDA_LAUNCH_CHECK();
         }
       }
@@ -8278,21 +8528,17 @@ FERMINET_CUDA_LAUNCH_CHECK();
         FERMINET_CUDA_LAUNCH_CHECK();
 
         if (n_ch == 2 && ns0 == ns1 && olr_stride >= 0) {
-          blas::gemm_strided_batched<T>(
-              ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
-              Q_c * ns0, mr_act, d_a, T(1),
-              d_a_spin, d_a, static_cast<long long>(Q_c * ns0 * d_a),
-              olr_w0 + k_base * rank, mr_full, olr_stride,
-              T(0), d_olr_spin, mr_act, static_cast<long long>(Q_c * ns0 * mr_act), 2);
+          blas::gemm_strided_batched<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, Q_c * ns0, mr_act,
+                                        d_a, T(1), d_a_spin, d_a, static_cast<long long>(Q_c * ns0 * d_a),
+                                        olr_w0 + k_base * rank, mr_full, olr_stride, T(0), d_olr_spin, mr_act,
+                                        static_cast<long long>(Q_c * ns0 * mr_act), 2);
         } else {
           std::size_t r_off = 0;
           for (std::size_t ch = 0; ch < n_ch; ++ch) {
             const std::size_t ns = lay.active_spin_counts[ch];
             const T* w_lr_ch = (ch == 0) ? olr_w0 : olr_w1;
-            blas::gemm<T>(ctx,
-                          ConstDeviceMatrixView<T>(d_a_spin + r_off * d_a, Q_c * ns, d_a),
-                          ConstDeviceMatrixView<T>(w_lr_ch + k_base * rank,
-                                                   d_a, mr_act, mr_full),
+            blas::gemm<T>(ctx, ConstDeviceMatrixView<T>(d_a_spin + r_off * d_a, Q_c * ns, d_a),
+                          ConstDeviceMatrixView<T>(w_lr_ch + k_base * rank, d_a, mr_act, mr_full),
                           DeviceMatrixView<T>(d_olr_spin + r_off * mr_act, Q_c * ns, mr_act));
             r_off += Q_c * ns;
           }
@@ -8303,14 +8549,10 @@ FERMINET_CUDA_LAUNCH_CHECK();
           const std::size_t dim = rank + 1;
           const std::size_t ne_pad = (ne & 1u) ? ne : (ne + 1);
           const std::size_t smem_no_minv =
-              align_up_se(ne * rank * sizeof(T), 16) +
-              align_up_se(8 * ne * sizeof(T), 16) * 2 +
-              align_up_se(8 * dim * dim * sizeof(double), 16) +
-              align_up_se(8 * dim * sizeof(double), 16);
+              align_up_se(ne * rank * sizeof(T), 16) + align_up_se(8 * ne * sizeof(T), 16) * 2 +
+              align_up_se(8 * dim * dim * sizeof(double), 16) + align_up_se(8 * dim * sizeof(double), 16);
           const std::size_t smem_with_minv =
-              smem_no_minv +
-              align_up_se(ne * ne_pad * sizeof(T), 16) +
-              align_up_se(ne * rank * sizeof(T), 16) * 2;
+              smem_no_minv + align_up_se(ne * ne_pad * sizeof(T), 16) + align_up_se(ne * rank * sizeof(T), 16) * 2;
           const bool use_smem_minv = (smem_with_minv + 256 <= max_smem);
           const std::size_t smem_lem = use_smem_minv ? smem_with_minv : smem_no_minv;
 
@@ -8329,10 +8571,8 @@ FERMINET_CUDA_LAUNCH_CHECK();
           const double kMinPivRatio = 1.0e-8;
 
           const std::size_t smem_single =
-              align_up_se(4 * ne * sizeof(T), 16) +
-              align_up_se(4 * ne * inv_elem_bytes, 16) +
-              align_up_se(4 * dim * dim * inv_elem_bytes, 16) +
-              align_up_se(4 * dim * inv_elem_bytes, 16);
+              align_up_se(4 * ne * sizeof(T), 16) + align_up_se(4 * ne * inv_elem_bytes, 16) +
+              align_up_se(4 * dim * dim * inv_elem_bytes, 16) + align_up_se(4 * dim * inv_elem_bytes, 16);
           if (max_moves_per_tile <= 4 && (smem_single + 256 <= max_smem)) {
             const unsigned int sm_blks = static_cast<unsigned int>((Q_c * K + 3) / 4);
             auto launch_single = [&](auto rank_tag) {
@@ -8341,30 +8581,26 @@ FERMINET_CUDA_LAUNCH_CHECK();
                 auto kernel = se_rank_rp1_lemma_single_move_kernel<T, kR, SeDf64>;
                 (void)configure_se_smem<150 + kR, T>(ctx, kernel, smem_single);
                 kernel<<<sm_blks, 128, smem_single, ctx.stream()>>>(
-                    q0, Q_c, w0, ne, ns0, s1, ns1, K, rank, kMaxCLimit, kMinPivRatio,
-                    d_group_walker, d_group_elec, d_move_group,
-                    can_direct_smem ? d_det_bad : nullptr,
-                    d_Minv_df64, d_Bmat_df64, d_a1e_base, d_P_base, d_env_lr_base,
-                    d_signs_base, d_logdets_base, d_da1e_q, d_env_lr_e_q, d_olr_spin,
-                    d_direct_cnt, d_direct_ql, d_direct_k, d_move_fb, d_move_fb_cnt,
-                    d_signs_q, d_logdets_q);
+                    q0, Q_c, w0, ne, ns0, s1, ns1, K, rank, kMaxCLimit, kMinPivRatio, d_group_walker, d_group_elec,
+                    d_move_group, can_direct_smem ? d_det_bad : nullptr, d_Minv_df64, d_Bmat_df64, d_a1e_base, d_P_base,
+                    d_env_lr_base, d_signs_base, d_logdets_base, d_da1e_q, d_env_lr_e_q, d_olr_spin, d_direct_cnt,
+                    d_direct_ql, d_direct_k, d_move_fb, d_move_fb_cnt, d_signs_q, d_logdets_q);
                 FERMINET_CUDA_LAUNCH_CHECK();
               } else {
                 auto kernel = se_rank_rp1_lemma_single_move_kernel<T, kR, double>;
                 (void)configure_se_smem<130 + kR, T>(ctx, kernel, smem_single);
                 kernel<<<sm_blks, 128, smem_single, ctx.stream()>>>(
-                    q0, Q_c, w0, ne, ns0, s1, ns1, K, rank, kMaxCLimit, kMinPivRatio,
-                    d_group_walker, d_group_elec, d_move_group,
-                    can_direct_smem ? d_det_bad : nullptr,
-                    d_Minv_f64, d_Bmat_f64, d_a1e_base, d_P_base, d_env_lr_base,
-                    d_signs_base, d_logdets_base, d_da1e_q, d_env_lr_e_q, d_olr_spin,
-                    d_direct_cnt, d_direct_ql, d_direct_k, d_move_fb, d_move_fb_cnt,
-                    d_signs_q, d_logdets_q);
+                    q0, Q_c, w0, ne, ns0, s1, ns1, K, rank, kMaxCLimit, kMinPivRatio, d_group_walker, d_group_elec,
+                    d_move_group, can_direct_smem ? d_det_bad : nullptr, d_Minv_f64, d_Bmat_f64, d_a1e_base, d_P_base,
+                    d_env_lr_base, d_signs_base, d_logdets_base, d_da1e_q, d_env_lr_e_q, d_olr_spin, d_direct_cnt,
+                    d_direct_ql, d_direct_k, d_move_fb, d_move_fb_cnt, d_signs_q, d_logdets_q);
                 FERMINET_CUDA_LAUNCH_CHECK();
               }
             };
-            if (rank == 16) launch_single(std::integral_constant<int, 16>{});
-            else launch_single(std::integral_constant<int, 0>{});
+            if (rank == 16)
+              launch_single(std::integral_constant<int, 16>{});
+            else
+              launch_single(std::integral_constant<int, 0>{});
           } else {
             const double walker_max_c = std::is_same_v<T, float> ? 1.0e2 : kMaxCLimit;
             const double walker_min_piv = std::is_same_v<T, float> ? 1.0e-3 : kMinPivRatio;
@@ -8376,52 +8612,50 @@ FERMINET_CUDA_LAUNCH_CHECK();
                 auto kernel = se_rank_rp1_lemma_walker_kernel<T, kR, kM, SeDf64>;
                 (void)configure_se_smem<170 + kR * 2 + (kM ? 1 : 0), T>(ctx, kernel, smem_lem);
                 kernel<<<wt_grid, 256, smem_lem, ctx.stream()>>>(
-                    N_wtiles, q0, Q_c, ne, ns0, s1, ns1, K, rank, walker_max_c, walker_min_piv,
-                    d_wt_wloc, d_wt_qstart, d_wt_qend, d_group_elec, d_move_group,
-                    can_direct_smem ? d_det_bad : nullptr,
-                    d_Minv_df64, d_Bmat_df64, d_a1e_base, d_P_base, d_env_lr_base,
-                    d_signs_base, d_logdets_base, d_da1e_q, d_env_lr_e_q, d_olr_spin,
-                    d_direct_cnt, d_direct_ql, d_direct_k, d_move_fb, d_move_fb_cnt,
+                    N_wtiles, q0, Q_c, ne, ns0, s1, ns1, K, rank, walker_max_c, walker_min_piv, d_wt_wloc, d_wt_qstart,
+                    d_wt_qend, d_group_elec, d_move_group, can_direct_smem ? d_det_bad : nullptr, d_Minv_df64,
+                    d_Bmat_df64, d_a1e_base, d_P_base, d_env_lr_base, d_signs_base, d_logdets_base, d_da1e_q,
+                    d_env_lr_e_q, d_olr_spin, d_direct_cnt, d_direct_ql, d_direct_k, d_move_fb, d_move_fb_cnt,
                     d_signs_q, d_logdets_q);
                 FERMINET_CUDA_LAUNCH_CHECK();
               } else {
                 auto kernel = se_rank_rp1_lemma_walker_kernel<T, kR, kM, double>;
                 (void)configure_se_smem<100 + kR * 2 + (kM ? 1 : 0), T>(ctx, kernel, smem_lem);
                 kernel<<<wt_grid, 256, smem_lem, ctx.stream()>>>(
-                    N_wtiles, q0, Q_c, ne, ns0, s1, ns1, K, rank, walker_max_c, walker_min_piv,
-                    d_wt_wloc, d_wt_qstart, d_wt_qend, d_group_elec, d_move_group,
-                    can_direct_smem ? d_det_bad : nullptr,
-                    d_Minv_f64, d_Bmat_f64, d_a1e_base, d_P_base, d_env_lr_base,
-                    d_signs_base, d_logdets_base, d_da1e_q, d_env_lr_e_q, d_olr_spin,
-                    d_direct_cnt, d_direct_ql, d_direct_k, d_move_fb, d_move_fb_cnt,
+                    N_wtiles, q0, Q_c, ne, ns0, s1, ns1, K, rank, walker_max_c, walker_min_piv, d_wt_wloc, d_wt_qstart,
+                    d_wt_qend, d_group_elec, d_move_group, can_direct_smem ? d_det_bad : nullptr, d_Minv_f64,
+                    d_Bmat_f64, d_a1e_base, d_P_base, d_env_lr_base, d_signs_base, d_logdets_base, d_da1e_q,
+                    d_env_lr_e_q, d_olr_spin, d_direct_cnt, d_direct_ql, d_direct_k, d_move_fb, d_move_fb_cnt,
                     d_signs_q, d_logdets_q);
                 FERMINET_CUDA_LAUNCH_CHECK();
               }
             };
             if (rank == 16) {
-              if (use_smem_minv) launch_lemma(std::integral_constant<int, 16>{}, std::true_type{});
-              else launch_lemma(std::integral_constant<int, 16>{}, std::false_type{});
+              if (use_smem_minv)
+                launch_lemma(std::integral_constant<int, 16>{}, std::true_type{});
+              else
+                launch_lemma(std::integral_constant<int, 16>{}, std::false_type{});
             } else {
-              if (use_smem_minv) launch_lemma(std::integral_constant<int, 0>{}, std::true_type{});
-              else launch_lemma(std::integral_constant<int, 0>{}, std::false_type{});
+              if (use_smem_minv)
+                launch_lemma(std::integral_constant<int, 0>{}, std::true_type{});
+              else
+                launch_lemma(std::integral_constant<int, 0>{}, std::false_type{});
             }
           }
 
           if (can_direct_smem) {
             unsigned int* stg_cnt = ctx.staging_ptr<unsigned int>(1);
-            FERMINET_CUDA_CHECK(cudaMemcpyAsync(stg_cnt, d_direct_cnt, sizeof(unsigned int),
-                                                cudaMemcpyDeviceToHost, ctx.stream()));
+            FERMINET_CUDA_CHECK(
+                cudaMemcpyAsync(stg_cnt, d_direct_cnt, sizeof(unsigned int), cudaMemcpyDeviceToHost, ctx.stream()));
             ctx.synchronize();
             const std::size_t n_direct = static_cast<std::size_t>(stg_cnt[0]);
             if (n_direct > 0) {
-              (void)configure_se_smem<4, T>(ctx, se_direct_flagged_slater_kernel<T>,
-                                            smem_direct_slater);
+              (void)configure_se_smem<4, T>(ctx, se_direct_flagged_slater_kernel<T>, smem_direct_slater);
               se_direct_flagged_slater_kernel<T>
                   <<<static_cast<unsigned int>(n_direct), 256, smem_direct_slater, ctx.stream()>>>(
-                      n_direct, q0, w0, Q_c, ne, ns0, s1, ns1, K, rank,
-                      d_direct_ql, d_direct_k, d_group_walker, d_group_elec, d_move_group,
-                      d_a1e_base, d_env_lr_base, v_active, d_da1e_q, d_env_lr_e_q, d_olr_spin,
-                      d_signs_q, d_logdets_q);
+                      n_direct, q0, w0, Q_c, ne, ns0, s1, ns1, K, rank, d_direct_ql, d_direct_k, d_group_walker,
+                      d_group_elec, d_move_group, d_a1e_base, d_env_lr_base, v_active, d_da1e_q, d_env_lr_e_q,
+                      d_olr_spin, d_signs_q, d_logdets_q);
               FERMINET_CUDA_LAUNCH_CHECK();
             }
           } else {
@@ -8438,51 +8672,42 @@ FERMINET_CUDA_LAUNCH_CHECK();
               std::copy_n(stg_mfb, Q_c, h_move_fb.data());
               for (std::size_t g = g0; g < g1; ++g) {
                 const std::size_t wl = static_cast<std::size_t>(h_gw[g]) - w0;
-                if (any_walker_fb && h_walker_fb[wl] != 0) continue;
+                if (any_walker_fb && h_walker_fb[wl] != 0)
+                  continue;
                 for (int q = h_gq[g]; q < h_gq[g + 1]; ++q) {
                   const std::size_t ql = static_cast<std::size_t>(q) - q0;
-                  if (h_move_fb[ql] != 0) h_fb_moves.push_back(q);
+                  if (h_move_fb[ql] != 0)
+                    h_fb_moves.push_back(q);
                 }
               }
             }
           }
         } else if (ne <= 4) {
           const std::size_t n_qk = Q_c * K;
-          se_direct_tiny4_slater_kernel<T>
-              <<<static_cast<unsigned int>((n_qk + 255) / 256), 256, 0, ctx.stream()>>>(
-                  Q_c, q0, w0, ne, ns0, s1, ns1, K, rank,
-                  d_group_walker, d_group_elec, d_move_group,
-                  d_a1e_base, d_env_lr_base, v_active, d_da1e_q, d_env_lr_e_q, d_olr_spin,
-                  d_signs_q, d_logdets_q);
+          se_direct_tiny4_slater_kernel<T><<<static_cast<unsigned int>((n_qk + 255) / 256), 256, 0, ctx.stream()>>>(
+              Q_c, q0, w0, ne, ns0, s1, ns1, K, rank, d_group_walker, d_group_elec, d_move_group, d_a1e_base,
+              d_env_lr_base, v_active, d_da1e_q, d_env_lr_e_q, d_olr_spin, d_signs_q, d_logdets_q);
           FERMINET_CUDA_LAUNCH_CHECK();
         } else {
           const std::size_t smem_small_1 =
-              align_up_se(4 * ne * ne * sizeof(double), 16) +
-              align_up_se(4 * ne * sizeof(double), 16);
+              align_up_se(4 * ne * ne * sizeof(double), 16) + align_up_se(4 * ne * sizeof(double), 16);
           if (max_moves_per_tile == 1 &&
-              configure_se_smem<6, T>(ctx, se_direct_small_slater_single_move_kernel<T>,
-                                      smem_small_1)) {
+              configure_se_smem<6, T>(ctx, se_direct_small_slater_single_move_kernel<T>, smem_small_1)) {
             const unsigned int sm_blks = static_cast<unsigned int>((Q_c * K + 3) / 4);
             se_direct_small_slater_single_move_kernel<T><<<sm_blks, 128, smem_small_1, ctx.stream()>>>(
-                q0, w0, Q_c, ne, ns0, s1, ns1, K, rank,
-                d_group_walker, d_group_elec, d_move_group,
-                d_a1e_base, d_env_lr_base, v_active, d_da1e_q, d_env_lr_e_q, d_olr_spin,
-                d_signs_q, d_logdets_q);
+                q0, w0, Q_c, ne, ns0, s1, ns1, K, rank, d_group_walker, d_group_elec, d_move_group, d_a1e_base,
+                d_env_lr_base, v_active, d_da1e_q, d_env_lr_e_q, d_olr_spin, d_signs_q, d_logdets_q);
             FERMINET_CUDA_LAUNCH_CHECK();
           } else {
             const dim3 sl_grid(static_cast<unsigned int>(G_c), static_cast<unsigned int>(K));
             const std::size_t smem_small =
-                align_up_se(ne * ne * sizeof(double)) +
-                align_up_se(rank * ne * sizeof(double)) +
-                align_up_se(ne * rank * sizeof(T)) +
-                align_up_se(4 * ne * ne * sizeof(double)) +
+                align_up_se(ne * ne * sizeof(double)) + align_up_se(rank * ne * sizeof(double)) +
+                align_up_se(ne * rank * sizeof(T)) + align_up_se(4 * ne * ne * sizeof(double)) +
                 align_up_se(4 * ne * sizeof(double));
             (void)configure_se_smem<5, T>(ctx, se_direct_small_slater_kernel<T>, smem_small);
             se_direct_small_slater_kernel<T><<<sl_grid, 128, smem_small, ctx.stream()>>>(
-                g0, G_c, q0, w0, Q_c, ne, ns0, s1, ns1, K, rank,
-                d_group_walker, d_group_elec, d_group_q_offsets,
-                d_a1e_base, d_env_lr_base, v_active, d_da1e_q, d_env_lr_e_q, d_olr_spin,
-                d_signs_q, d_logdets_q);
+                g0, G_c, q0, w0, Q_c, ne, ns0, s1, ns1, K, rank, d_group_walker, d_group_elec, d_group_q_offsets,
+                d_a1e_base, d_env_lr_base, v_active, d_da1e_q, d_env_lr_e_q, d_olr_spin, d_signs_q, d_logdets_q);
             FERMINET_CUDA_LAUNCH_CHECK();
           }
         }
@@ -8501,12 +8726,9 @@ FERMINET_CUDA_LAUNCH_CHECK();
       }
 
       // Stage B.6: Combine LogSumExp + Jastrow + state_scale
-      se_combine_logsumexp_kernel<T>
-          <<<static_cast<unsigned int>((Q_c * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
-              Q_c, q0, w0, K, d_group_walker, d_move_group, d_walker_fallback,
-              d_signs_q, d_logdets_q, d_j_tot_q, s_scale,
-              lay.has_det_weights ? P + lay.off_det_log_weights + k_base : nullptr,
-              d_sign_out, d_log_abs_out);
+      se_combine_logsumexp_kernel<T><<<static_cast<unsigned int>((Q_c * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
+          Q_c, q0, w0, K, d_group_walker, d_move_group, d_walker_fallback, d_signs_q, d_logdets_q, d_j_tot_q, s_scale,
+          lay.has_det_weights ? P + lay.off_det_log_weights + k_base : nullptr, d_sign_out, d_log_abs_out);
       FERMINET_CUDA_LAUNCH_CHECK();
       prof_mark(ev_b6);
 
@@ -8518,12 +8740,10 @@ FERMINET_CUDA_LAUNCH_CHECK();
       std::fprintf(stderr,
                    "[PROF-SE %s B=%zu ne=%zu Q=%zu] diff=%.2f wb=%.2f ref=%.2f(n=%zu) stA=%.2f | "
                    "B1=%.2f B2=%.2f B3=%.2f B4=%.2f B5o=%.2f B5s=%.2f B6=%.2f | tot=%.2f ms\n",
-                   prof_hit, B, ne, total_moves,
-                   prof_ms(ev_t0, ev_diff), prof_ms(ev_diff, ev_wb), prof_ms(ev_wb, ev_ref), prof_n_ref,
-                   prof_ms(ev_diff, ev_sta),
-                   prof_ms(ev_b0, ev_b1), prof_ms(ev_b1, ev_b2), prof_ms(ev_b2, ev_b3),
-                   prof_ms(ev_b3, ev_b4), prof_ms(ev_b4, ev_b5o), prof_ms(ev_b5o, ev_b5s),
-                   prof_ms(ev_b5s, ev_b6), prof_ms(ev_t0, ev_b6));
+                   prof_hit, B, ne, total_moves, prof_ms(ev_t0, ev_diff), prof_ms(ev_diff, ev_wb),
+                   prof_ms(ev_wb, ev_ref), prof_n_ref, prof_ms(ev_diff, ev_sta), prof_ms(ev_b0, ev_b1),
+                   prof_ms(ev_b1, ev_b2), prof_ms(ev_b2, ev_b3), prof_ms(ev_b3, ev_b4), prof_ms(ev_b4, ev_b5o),
+                   prof_ms(ev_b5o, ev_b5s), prof_ms(ev_b5s, ev_b6), prof_ms(ev_t0, ev_b6));
       prof_mark(ev_t0);
     }
 
@@ -8541,15 +8761,12 @@ FERMINET_CUDA_LAUNCH_CHECK();
         T* d_R_fb = arena.alloc<T>(cnt * D);
         T* d_s_fb = arena.alloc<T>(cnt);
         T* d_la_fb = arena.alloc<T>(cnt);
-        se_build_fallback_R_kernel<T>
-            <<<static_cast<unsigned int>((cnt * D + 255) / 256), 256, 0, ctx.stream()>>>(
-                cnt, ne, d_fb_idx, d_group_walker, d_group_elec, d_move_group,
-                d_R_base, d_move_pos_3, d_R_fb);
+        se_build_fallback_R_kernel<T><<<static_cast<unsigned int>((cnt * D + 255) / 256), 256, 0, ctx.stream()>>>(
+            cnt, ne, d_fb_idx, d_group_walker, d_group_elec, d_move_group, d_R_base, d_move_pos_3, d_R_fb);
         FERMINET_CUDA_LAUNCH_CHECK();
         eval_log_psi_fallback_fn(ctx, cnt, d_R_fb, d_s_fb, d_la_fb);
-        se_scatter_fallback_out_kernel<T>
-            <<<static_cast<unsigned int>((cnt + 255) / 256), 256, 0, ctx.stream()>>>(
-                cnt, d_fb_idx, d_s_fb, d_la_fb, d_sign_out, d_log_abs_out);
+        se_scatter_fallback_out_kernel<T><<<static_cast<unsigned int>((cnt + 255) / 256), 256, 0, ctx.stream()>>>(
+            cnt, d_fb_idx, d_s_fb, d_la_fb, d_sign_out, d_log_abs_out);
         FERMINET_CUDA_LAUNCH_CHECK();
       }
     }

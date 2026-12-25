@@ -101,10 +101,7 @@ void gather_walker_rows_cuda(CudaContext& ctx,
                              T* d_R_sub_out);
 
 template <typename T>
-void cast_f64_to_t_cuda(CudaContext& ctx,
-                        std::size_t n,
-                        const double* d_src_f64,
-                        T* d_dst_t);
+void cast_f64_to_t_cuda(CudaContext& ctx, std::size_t n, const double* d_src_f64, T* d_dst_t);
 
 void mean_f64_columns_cuda(CudaContext& ctx,
                            std::size_t B,
@@ -147,7 +144,8 @@ void compute_smc_weights_mean1_cuda(CudaContext& ctx,
 
 /// 100% VRAM-resident end-to-end GPU VMC trainer (`T = float` for `fp32`/`tf32`, `T = double` for `fp64`):
 ///   - Zero per-step `[B, D]`, `[P]`, or `[B, P]` PCIe copies across pretraining, burn-in, and VMC steps.
-///   - Host STO-3G Hartree-Fock (`< 5 ms`) -> GPU `GpuScfTarget<T>` + `eval_orbitals_mse_grad_batch` + `GpuAdamOptimizer`.
+///   - Host STO-3G Hartree-Fock (`< 5 ms`) -> GPU `GpuScfTarget<T>` + `eval_orbitals_mse_grad_batch` +
+///   `GpuAdamOptimizer`.
 ///   - Persistent `d_spring_O_ [B, P]` reuse for `GpuSpringOptimizer` (with automatic `step_column_sharded`
 ///     fallback when `B * P * sizeof(T) > spring_max_dense_bytes`, preventing OOM at `B = 4096, P = 1.7M`).
 ///   - Exact `.npz` checkpoint interchangeability with CPU `train::Trainer`.
@@ -181,9 +179,8 @@ class GpuTrainer {
   /// Frozen-parameter curvature EMA warmup (`steps` MCMC sweeps + Kronecker Fisher EMA accumulation).
   void warmup_curvature(int steps = 10);
   train::TrainStepStats step();
-  std::vector<train::TrainStepStats> run(
-      std::int64_t num_steps = -1,
-      const std::function<bool(const train::TrainStepStats&)>& callback = {});
+  std::vector<train::TrainStepStats> run(std::int64_t num_steps = -1,
+                                         const std::function<bool(const train::TrainStepStats&)>& callback = {});
 
   train::BenchmarkReport benchmark(int iters = 5);
   std::pair<double, double> evaluate_energy();
@@ -229,12 +226,8 @@ class GpuTrainer {
   const opt::SecondOrderState* second_order_state() const noexcept {
     return second_order_ ? &second_order_->state() : nullptr;
   }
-  const opt::GpuEkSpringOptimizer<T>* ekspring_optimizer() const noexcept {
-    return ekspring_.get();
-  }
-  const ferminet::opt::LifecycleController& lifecycle_controller() const noexcept {
-    return lifecycle_ctrl_;
-  }
+  const opt::GpuEkSpringOptimizer<T>* ekspring_optimizer() const noexcept { return ekspring_.get(); }
+  const ferminet::opt::LifecycleController& lifecycle_controller() const noexcept { return lifecycle_ctrl_; }
   std::string lifecycle_phase_name() const { return std::string(lifecycle_ctrl_.phase_name()); }
   const std::vector<ferminet::opt::LifecycleTransitionEvent>& lifecycle_transitions() const noexcept {
     return lifecycle_ctrl_.transitions();
@@ -307,20 +300,19 @@ class GpuTrainer {
   void step_spinor_phase(StepPhaseContext& sctx);
   bool step_excited_objectives_phase(StepPhaseContext& sctx);
   void step_standard_energy_clip_and_opt_phase(StepPhaseContext& sctx);
-  void step_standard_optimizer_phase(
-      StepPhaseContext& sctx,
-      int inner_m,
-      bool single_state,
-      bool use_is_weights,
-      bool use_ek_ps_clip_e,
-      const T* d_opt_energy,
-      const T* d_w_active,
-      const double* d_w_f64_active,
-      const GpuLossStats& lstats,
-      double& ps_base_mean,
-      bool& ran_second_order_step,
-      double& max_step_fs,
-      double& min_rnc_ess);
+  void step_standard_optimizer_phase(StepPhaseContext& sctx,
+                                     int inner_m,
+                                     bool single_state,
+                                     bool use_is_weights,
+                                     bool use_ek_ps_clip_e,
+                                     const T* d_opt_energy,
+                                     const T* d_w_active,
+                                     const double* d_w_f64_active,
+                                     const GpuLossStats& lstats,
+                                     double& ps_base_mean,
+                                     bool& ran_second_order_step,
+                                     double& max_step_fs,
+                                     double& min_rnc_ess);
   void step_finalize_and_log_phase(StepPhaseContext& sctx);
   void run_burn_in_sweeps(int n, std::uint64_t seed_base, const char* label);
   void run_pending_restore_warmup();
@@ -329,14 +321,10 @@ class GpuTrainer {
   void round2_set_horizon(std::int64_t horizon);
   bool homotopy_deformed_at_step(std::int64_t step_t) const noexcept;
   void sgdr_begin_step_check();
-  void sgdr_end_step_update(const train::TrainStepStats& st,
-                            bool rolled_back,
-                            bool step_was_homotopy_deformed);
+  void sgdr_end_step_update(const train::TrainStepStats& st, bool rolled_back, bool step_was_homotopy_deformed);
   void save_good_snapshot();
   void rollback_to_good_snapshot(const char* reason);
-  void evaluate_relativistic_observables_gpu(std::uint64_t step_idx,
-                                             bool grad_cached,
-                                             train::TrainStepStats& st);
+  void evaluate_relativistic_observables_gpu(std::uint64_t step_idx, bool grad_cached, train::TrainStepStats& st);
   ferminet::opt::CheckpointPayload make_checkpoint_payload();
   void log_step(const train::TrainStepStats& st);
   void sync_ema_params_to_host() const noexcept;
@@ -414,47 +402,48 @@ class GpuTrainer {
   bool spring_use_sharded_ = false;
 
   // Persistent VRAM buffers (zero per-step cudaMalloc / PCIe copy):
-  DeviceBuffer<T> d_R_;               ///< `[B * sample_coord_dim_]`
-  DeviceBuffer<double> d_spins_f64_;  ///< `[B * ne]` dynamical spins (spinor mode)
-  DeviceBuffer<T> d_E_L_;             ///< `[B]` bare physical local energy
-  DeviceBuffer<T> d_E_eff_;           ///< `[B]` penalized local energy (when ST-VMC / spin penalty active)
-  DeviceBuffer<T> d_sign_;            ///< `[B]` cached primal sign for penalties/observables
-  DeviceBuffer<T> d_log_abs_;         ///< `[B]` cached primal `ln|Psi|` for penalties/observables
-  DeviceBuffer<double> d_ch_n_f64_;   ///< `[B]` per-walker core-hole `N_L(R)` (FP64)
-  DeviceBuffer<double> d_ch_excl_f64_;///< `[B]` per-walker `max_chi_excl` (FP64)
-  DeviceBuffer<T> d_E_im_t_;          ///< `[B]` (complex SPRING)
-  DeviceBuffer<double> d_E_re_f64_;   ///< `[B]` FP64 spinor local energy real
-  DeviceBuffer<double> d_E_im_f64_;   ///< `[B]` FP64 spinor local energy imag
-  DeviceBuffer<double> d_w_re_f64_;   ///< `[B]` FP64 complex Wirtinger cotangent real
-  DeviceBuffer<double> d_w_im_f64_;   ///< `[B]` FP64 complex Wirtinger cotangent imag
-  DeviceBuffer<double> d_grad_r_re_f64_; ///< `[B * D]` cached Euclidean spatial grad real
-  DeviceBuffer<double> d_grad_r_im_f64_; ///< `[B * D]` cached Euclidean spatial grad imag
-  DeviceBuffer<T> d_grad_r_scalar_;   ///< `[B * D]` cached Euclidean spatial grad (scalar ZORA)
-  DeviceBuffer<T> d_grad_weights_;    ///< `[B]` `(E_clip - center) / B`
-  DeviceBuffer<T> d_spring_eps_bar_;  ///< `[B]` `(E_clip - center) / sqrt(B)`
-  DeviceBuffer<T> d_uniform_w_b_;     ///< `[B]` uniform `1.0` walker weights
-  DeviceBuffer<T> d_smc_weights_;     ///< `[B]` SMC mean-1 importance weights in `T`
-  DeviceBuffer<double> d_smc_weights_f64_; ///< `[B]` SMC mean-1 importance weights in FP64
-  DeviceBuffer<T> d_grad_;            ///< `[P]` parameter gradient
-  DeviceBuffer<T> d_spring_O_;        ///< `[B * P]` reused score matrix when `<= spring_max_dense_bytes`
-  DeviceBuffer<T> d_spring_O_im_;     ///< `[B * P]` reused imag score matrix (spinor SPRING)
-  DeviceBuffer<T> d_sub_R_;           ///< `[r * sample_coord_dim_]` subsample walkers for K-SPRING / EK-SPRING
-  DeviceBuffer<T> d_oos_R_;           ///< `[r_oos * sample_coord_dim_]` disjoint OOS walkers for EK-SPRING v2 trust region
-  DeviceBuffer<T> d_sub_O_;           ///< `[r * P]` compact subsample score matrix (ZERO `[B, P]` VRAM!)
-  DeviceBuffer<std::size_t> d_sub_idx_; ///< `[r]` device subsample walker indices
-  DeviceBuffer<std::size_t> d_oos_idx_; ///< `[r_oos]` device disjoint OOS walker indices
-  DeviceBuffer<std::size_t> d_rem_idx_; ///< `[B - r]` device complement walker indices (split VJP)
-  PinnedHostBuffer<std::size_t> h_idx_pinned_; ///< Dedicated pinned staging for async index uploads (never aliases ctx_.staging_ptr)
-  DeviceBuffer<T> d_rem_R_;             ///< `[(B - r) * D]` complement walkers (split VJP)
-  DeviceBuffer<T> d_sub_w_;             ///< `[r]` subsample walker weights (split VJP)
-  DeviceBuffer<T> d_rem_w_;             ///< `[B - r]` complement walker weights (split VJP)
-  DeviceBuffer<T> d_grad_rem_;          ///< `[P]` complement parameter gradient (split VJP)
-  DeviceBuffer<T> d_last_good_params_;///< `[P]` NaN / symmetry rollback snapshot
-  DeviceBuffer<T> d_last_good_R_;     ///< `[B * sample_coord_dim_]` NaN / symmetry rollback snapshot
-  DeviceBuffer<double> d_last_good_ema_params_; ///< `[P]` NaN rollback snapshot of FP64 EMA
-  DeviceBuffer<T> d_ps_energy_w_;     ///< `[B]` PS-Clip energy Huber weights (EK-SPRING)
-  DeviceBuffer<T> d_sgdr_best_params_;///< `[P]` SGDR best-basin parameter snapshot
-  DeviceBuffer<T> d_sgdr_best_R_;     ///< `[B * sample_coord_dim_]` SGDR best-basin walkers
+  DeviceBuffer<T> d_R_;                     ///< `[B * sample_coord_dim_]`
+  DeviceBuffer<double> d_spins_f64_;        ///< `[B * ne]` dynamical spins (spinor mode)
+  DeviceBuffer<T> d_E_L_;                   ///< `[B]` bare physical local energy
+  DeviceBuffer<T> d_E_eff_;                 ///< `[B]` penalized local energy (when ST-VMC / spin penalty active)
+  DeviceBuffer<T> d_sign_;                  ///< `[B]` cached primal sign for penalties/observables
+  DeviceBuffer<T> d_log_abs_;               ///< `[B]` cached primal `ln|Psi|` for penalties/observables
+  DeviceBuffer<double> d_ch_n_f64_;         ///< `[B]` per-walker core-hole `N_L(R)` (FP64)
+  DeviceBuffer<double> d_ch_excl_f64_;      ///< `[B]` per-walker `max_chi_excl` (FP64)
+  DeviceBuffer<T> d_E_im_t_;                ///< `[B]` (complex SPRING)
+  DeviceBuffer<double> d_E_re_f64_;         ///< `[B]` FP64 spinor local energy real
+  DeviceBuffer<double> d_E_im_f64_;         ///< `[B]` FP64 spinor local energy imag
+  DeviceBuffer<double> d_w_re_f64_;         ///< `[B]` FP64 complex Wirtinger cotangent real
+  DeviceBuffer<double> d_w_im_f64_;         ///< `[B]` FP64 complex Wirtinger cotangent imag
+  DeviceBuffer<double> d_grad_r_re_f64_;    ///< `[B * D]` cached Euclidean spatial grad real
+  DeviceBuffer<double> d_grad_r_im_f64_;    ///< `[B * D]` cached Euclidean spatial grad imag
+  DeviceBuffer<T> d_grad_r_scalar_;         ///< `[B * D]` cached Euclidean spatial grad (scalar ZORA)
+  DeviceBuffer<T> d_grad_weights_;          ///< `[B]` `(E_clip - center) / B`
+  DeviceBuffer<T> d_spring_eps_bar_;        ///< `[B]` `(E_clip - center) / sqrt(B)`
+  DeviceBuffer<T> d_uniform_w_b_;           ///< `[B]` uniform `1.0` walker weights
+  DeviceBuffer<T> d_smc_weights_;           ///< `[B]` SMC mean-1 importance weights in `T`
+  DeviceBuffer<double> d_smc_weights_f64_;  ///< `[B]` SMC mean-1 importance weights in FP64
+  DeviceBuffer<T> d_grad_;                  ///< `[P]` parameter gradient
+  DeviceBuffer<T> d_spring_O_;              ///< `[B * P]` reused score matrix when `<= spring_max_dense_bytes`
+  DeviceBuffer<T> d_spring_O_im_;           ///< `[B * P]` reused imag score matrix (spinor SPRING)
+  DeviceBuffer<T> d_sub_R_;                 ///< `[r * sample_coord_dim_]` subsample walkers for K-SPRING / EK-SPRING
+  DeviceBuffer<T> d_oos_R_;  ///< `[r_oos * sample_coord_dim_]` disjoint OOS walkers for EK-SPRING v2 trust region
+  DeviceBuffer<T> d_sub_O_;  ///< `[r * P]` compact subsample score matrix (ZERO `[B, P]` VRAM!)
+  DeviceBuffer<std::size_t> d_sub_idx_;  ///< `[r]` device subsample walker indices
+  DeviceBuffer<std::size_t> d_oos_idx_;  ///< `[r_oos]` device disjoint OOS walker indices
+  DeviceBuffer<std::size_t> d_rem_idx_;  ///< `[B - r]` device complement walker indices (split VJP)
+  PinnedHostBuffer<std::size_t>
+      h_idx_pinned_;            ///< Dedicated pinned staging for async index uploads (never aliases ctx_.staging_ptr)
+  DeviceBuffer<T> d_rem_R_;     ///< `[(B - r) * D]` complement walkers (split VJP)
+  DeviceBuffer<T> d_sub_w_;     ///< `[r]` subsample walker weights (split VJP)
+  DeviceBuffer<T> d_rem_w_;     ///< `[B - r]` complement walker weights (split VJP)
+  DeviceBuffer<T> d_grad_rem_;  ///< `[P]` complement parameter gradient (split VJP)
+  DeviceBuffer<T> d_last_good_params_;           ///< `[P]` NaN / symmetry rollback snapshot
+  DeviceBuffer<T> d_last_good_R_;                ///< `[B * sample_coord_dim_]` NaN / symmetry rollback snapshot
+  DeviceBuffer<double> d_last_good_ema_params_;  ///< `[P]` NaN rollback snapshot of FP64 EMA
+  DeviceBuffer<T> d_ps_energy_w_;                ///< `[B]` PS-Clip energy Huber weights (EK-SPRING)
+  DeviceBuffer<T> d_sgdr_best_params_;           ///< `[P]` SGDR best-basin parameter snapshot
+  DeviceBuffer<T> d_sgdr_best_R_;                ///< `[B * sample_coord_dim_]` SGDR best-basin walkers
   double sgdr_best_ema_energy_ = std::numeric_limits<double>::infinity();
   bool sgdr_has_best_ = false;
   double sgdr_cycle_ema_energy_ = 0.0;
@@ -467,7 +456,7 @@ class GpuTrainer {
   bool has_good_ema_snapshot_ = false;
   std::int64_t last_good_step_ = -1;
   double good_var_ema_ = 0.0;
-  DeviceBuffer<double> d_ema_params_;   ///< `[P]` VRAM-resident FP64 parameter EMA
+  DeviceBuffer<double> d_ema_params_;  ///< `[P]` VRAM-resident FP64 parameter EMA
   mutable std::vector<double> ema_params_;
   bool ema_initialized_ = false;
   mutable bool ema_host_dirty_ = false;
@@ -536,9 +525,8 @@ class CudaTrainerRunner {
   /// Frozen-parameter curvature EMA warmup (`steps` MCMC sweeps + Kronecker Fisher EMA accumulation).
   void warmup_curvature(int steps = 10);
   train::TrainStepStats step();
-  std::vector<train::TrainStepStats> run(
-      std::int64_t num_steps = -1,
-      const std::function<bool(const train::TrainStepStats&)>& callback = {});
+  std::vector<train::TrainStepStats> run(std::int64_t num_steps = -1,
+                                         const std::function<bool(const train::TrainStepStats&)>& callback = {});
 
   train::BenchmarkReport benchmark(int iters = 5);
   std::pair<double, double> evaluate_energy();

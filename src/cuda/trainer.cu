@@ -19,7 +19,8 @@ __global__ void blend_pretrain_log_psi_kernel(std::size_t B,
                                               T* out_sign,
                                               T* out_log) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= B) return;
+  if (b >= B)
+    return;
 
   const double sn = (nn_sign != nullptr) ? static_cast<double>(nn_sign[b]) : 1.0;
   const double ss = (scf_sign != nullptr) ? static_cast<double>(scf_sign[b]) : 1.0;
@@ -29,12 +30,14 @@ __global__ void blend_pretrain_log_psi_kernel(std::size_t B,
   const bool bad_nn = (w_nn > 0.0) && (sn == 0.0 || !isfinite(ln));
   const bool bad_scf = (w_scf > 0.0) && (ss == 0.0 || !isfinite(ls));
   if (bad_nn || bad_scf) {
-    if (out_sign != nullptr) out_sign[b] = T(0);
+    if (out_sign != nullptr)
+      out_sign[b] = T(0);
     out_log[b] = static_cast<T>(-INFINITY);
     return;
   }
 
-  if (out_sign != nullptr) out_sign[b] = T(1);
+  if (out_sign != nullptr)
+    out_sign[b] = T(1);
   out_log[b] = static_cast<T>(w_nn * ln + w_scf * ls);
 }
 
@@ -46,7 +49,8 @@ __global__ void gather_walker_rows_kernel(std::size_t r,
                                           T* R_sub_out) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t tot = r * D;
-  if (idx >= tot) return;
+  if (idx >= tot)
+    return;
   const std::size_t row = idx / D;
   const std::size_t col = idx % D;
   const std::size_t src_row = indices[row];
@@ -63,7 +67,8 @@ void gather_walker_rows_cuda(CudaContext& ctx,
                              const std::size_t* d_indices,
                              T* d_R_sub_out) {
   const std::size_t tot = r * D;
-  if (tot == 0) return;
+  if (tot == 0)
+    return;
   const unsigned int blocks = static_cast<unsigned int>((tot + 255) / 256);
   gather_walker_rows_kernel<T><<<blocks, 256, 0, ctx.stream()>>>(r, D, d_R_full, d_indices, d_R_sub_out);
   FERMINET_CUDA_LAUNCH_CHECK();
@@ -79,12 +84,13 @@ void blend_pretrain_log_psi_cuda(CudaContext& ctx,
                                  const T* d_scf_log,
                                  T* d_out_sign,
                                  T* d_out_log) {
-  if (B == 0) return;
+  if (B == 0)
+    return;
   const double w_scf = scf_fraction;
   const double w_nn = 1.0 - scf_fraction;
   const unsigned int blocks = static_cast<unsigned int>((B + 255) / 256);
-  blend_pretrain_log_psi_kernel<T><<<blocks, 256, 0, ctx.stream()>>>(
-      B, w_nn, w_scf, d_nn_sign, d_nn_log, d_scf_sign, d_scf_log, d_out_sign, d_out_log);
+  blend_pretrain_log_psi_kernel<T><<<blocks, 256, 0, ctx.stream()>>>(B, w_nn, w_scf, d_nn_sign, d_nn_log, d_scf_sign,
+                                                                     d_scf_log, d_out_sign, d_out_log);
   FERMINET_CUDA_LAUNCH_CHECK();
 }
 
@@ -93,7 +99,8 @@ namespace {
 template <typename T>
 __global__ void cast_f64_to_t_tr_kernel(std::size_t n, const double* src, T* dst) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx < n) dst[idx] = static_cast<T>(src[idx]);
+  if (idx < n)
+    dst[idx] = static_cast<T>(src[idx]);
 }
 
 __global__ void reduce_f64_cols_mean_kernel(std::size_t B,
@@ -101,17 +108,20 @@ __global__ void reduce_f64_cols_mean_kernel(std::size_t B,
                                             const double* mat_b_x_cols,
                                             double* means_out) {
   const std::size_t c = blockIdx.x;
-  if (c >= cols) return;
+  if (c >= cols)
+    return;
   __shared__ double s_sum[256];
   double acc = 0.0;
   for (std::size_t b = threadIdx.x; b < B; b += blockDim.x) {
     const double v = mat_b_x_cols[b * cols + c];
-    if (isfinite(v)) acc += v;
+    if (isfinite(v))
+      acc += v;
   }
   s_sum[threadIdx.x] = acc;
   __syncthreads();
   for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
-    if (threadIdx.x < s) s_sum[threadIdx.x] += s_sum[threadIdx.x + s];
+    if (threadIdx.x < s)
+      s_sum[threadIdx.x] += s_sum[threadIdx.x + s];
     __syncthreads();
   }
   if (threadIdx.x == 0) {
@@ -127,7 +137,8 @@ __global__ void update_ema_params_f64_kernel(std::size_t n,
                                              double* ema_f64_inout,
                                              bool initialize) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= n) return;
+  if (idx >= n)
+    return;
   const double cur = static_cast<double>(params[idx]);
   if (initialize) {
     ema_f64_inout[idx] = cur;
@@ -137,14 +148,10 @@ __global__ void update_ema_params_f64_kernel(std::size_t n,
 }
 
 template <typename T>
-__global__ void axpby_f64_accum_kernel(std::size_t n,
-                                       double w_a,
-                                       const T* a,
-                                       double w_b,
-                                       const T* b,
-                                       T* out) {
+__global__ void axpby_f64_accum_kernel(std::size_t n, double w_a, const T* a, double w_b, const T* b, T* out) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= n) return;
+  if (idx >= n)
+    return;
   out[idx] = static_cast<T>(w_a * static_cast<double>(a[idx]) + w_b * static_cast<double>(b[idx]));
 }
 
@@ -157,10 +164,11 @@ void update_ema_params_f64_cuda(CudaContext& ctx,
                                 const T* d_params,
                                 double* d_ema_f64_inout,
                                 bool initialize) {
-  if (n == 0) return;
+  if (n == 0)
+    return;
   const unsigned int blocks = static_cast<unsigned int>((n + 255) / 256);
-  update_ema_params_f64_kernel<T><<<blocks, 256, 0, ctx.stream()>>>(
-      n, decay, 1.0 - decay, d_params, d_ema_f64_inout, initialize);
+  update_ema_params_f64_kernel<T>
+      <<<blocks, 256, 0, ctx.stream()>>>(n, decay, 1.0 - decay, d_params, d_ema_f64_inout, initialize);
   FERMINET_CUDA_LAUNCH_CHECK();
 }
 
@@ -174,10 +182,10 @@ void combine_kfac_stats_cuda(CudaContext& ctx,
   const std::size_t nb = out.num_blocks();
   auto combine_buf = [&](const DeviceBuffer<T>& ba, const DeviceBuffer<T>& bb, DeviceBuffer<T>& bo) {
     const std::size_t n = bo.size();
-    if (n == 0) return;
+    if (n == 0)
+      return;
     const unsigned int blocks = static_cast<unsigned int>((n + 255) / 256);
-    axpby_f64_accum_kernel<T><<<blocks, 256, 0, ctx.stream()>>>(
-        n, w_a, ba.data(), w_b, bb.data(), bo.data());
+    axpby_f64_accum_kernel<T><<<blocks, 256, 0, ctx.stream()>>>(n, w_a, ba.data(), w_b, bb.data(), bo.data());
     FERMINET_CUDA_LAUNCH_CHECK();
   };
   for (std::size_t i = 0; i < nb; ++i) {
@@ -197,11 +205,12 @@ void combine_kfac_stats_cuda(CudaContext& ctx,
 
 template <typename T>
 void cast_f64_to_t_cuda(CudaContext& ctx, std::size_t n, const double* d_src_f64, T* d_dst_t) {
-  if (n == 0) return;
+  if (n == 0)
+    return;
   if constexpr (std::is_same_v<T, double>) {
     if (d_src_f64 != d_dst_t) {
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(
-          d_dst_t, d_src_f64, n * sizeof(double), cudaMemcpyDeviceToDevice, ctx.stream()));
+      FERMINET_CUDA_CHECK(
+          cudaMemcpyAsync(d_dst_t, d_src_f64, n * sizeof(double), cudaMemcpyDeviceToDevice, ctx.stream()));
     }
   } else {
     const unsigned int blocks = static_cast<unsigned int>((n + 255) / 256);
@@ -215,18 +224,20 @@ void mean_f64_columns_cuda(CudaContext& ctx,
                            std::size_t cols,
                            const double* d_mat_b_x_cols,
                            double* h_means_out) {
-  if (cols == 0) return;
+  if (cols == 0)
+    return;
   if (B == 0) {
-    for (std::size_t c = 0; c < cols; ++c) h_means_out[c] = 0.0;
+    for (std::size_t c = 0; c < cols; ++c)
+      h_means_out[c] = 0.0;
     return;
   }
   DeviceArenaScope scope(ctx.arena());
   double* d_means = ctx.arena().alloc<double>(cols);
-  reduce_f64_cols_mean_kernel<<<static_cast<unsigned int>(cols), 256, 0, ctx.stream()>>>(
-      B, cols, d_mat_b_x_cols, d_means);
+  reduce_f64_cols_mean_kernel<<<static_cast<unsigned int>(cols), 256, 0, ctx.stream()>>>(B, cols, d_mat_b_x_cols,
+                                                                                         d_means);
   FERMINET_CUDA_LAUNCH_CHECK();
-  FERMINET_CUDA_CHECK(cudaMemcpyAsync(
-      h_means_out, d_means, cols * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
+  FERMINET_CUDA_CHECK(
+      cudaMemcpyAsync(h_means_out, d_means, cols * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
   ctx.synchronize();
 }
 
@@ -279,32 +290,39 @@ __global__ void smc_mean1_softmax_kernel(std::size_t B,
     const double rw = raw_log_w[b];
     if (isfinite(rw)) {
       const double lw = (log_weight_clip > 0.0) ? fmin(rw - center, log_weight_clip) : rw;
-      if (lw > local_max) local_max = lw;
+      if (lw > local_max)
+        local_max = lw;
     }
   }
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
     const double o = __shfl_xor_sync(0xffffffffu, local_max, off);
-    if (o > local_max) local_max = o;
+    if (o > local_max)
+      local_max = o;
   }
-  if (lane == 0) smem[wid] = local_max;
+  if (lane == 0)
+    smem[wid] = local_max;
   __syncthreads();
   if (wid == 0) {
     double m = (threadIdx.x < static_cast<unsigned int>(num_warps)) ? smem[threadIdx.x] : (-1.0 / 0.0);
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
       const double o = __shfl_xor_sync(0xffffffffu, m, off);
-      if (o > m) m = o;
+      if (o > m)
+        m = o;
     }
-    if (threadIdx.x == 0) smem[0] = m;
+    if (threadIdx.x == 0)
+      smem[0] = m;
   }
   __syncthreads();
   const double max_lw = smem[0];
 
   if (!isfinite(max_lw)) {
     for (std::size_t b = threadIdx.x; b < B; b += blockDim.x) {
-      if (w_out != nullptr) w_out[b] = T(1);
-      if (w_f64_out != nullptr) w_f64_out[b] = 1.0;
+      if (w_out != nullptr)
+        w_out[b] = T(1);
+      if (w_f64_out != nullptr)
+        w_f64_out[b] = 1.0;
     }
     return;
   }
@@ -323,7 +341,8 @@ __global__ void smc_mean1_softmax_kernel(std::size_t B,
   for (int off = 16; off > 0; off >>= 1) {
     s1_loc += __shfl_xor_sync(0xffffffffu, s1_loc, off);
   }
-  if (lane == 0) smem[wid] = s1_loc;
+  if (lane == 0)
+    smem[wid] = s1_loc;
   __syncthreads();
   if (wid == 0) {
     double ts1 = (threadIdx.x < static_cast<unsigned int>(num_warps)) ? smem[threadIdx.x] : 0.0;
@@ -331,7 +350,8 @@ __global__ void smc_mean1_softmax_kernel(std::size_t B,
     for (int off = 16; off > 0; off >>= 1) {
       ts1 += __shfl_xor_sync(0xffffffffu, ts1, off);
     }
-    if (threadIdx.x == 0) smem[0] = ts1;
+    if (threadIdx.x == 0)
+      smem[0] = ts1;
   }
   __syncthreads();
   const double s1 = smem[0];
@@ -347,8 +367,10 @@ __global__ void smc_mean1_softmax_kernel(std::size_t B,
         w = 0.0;
       }
     }
-    if (w_out != nullptr) w_out[b] = static_cast<T>(w);
-    if (w_f64_out != nullptr) w_f64_out[b] = w;
+    if (w_out != nullptr)
+      w_out[b] = static_cast<T>(w);
+    if (w_f64_out != nullptr)
+      w_f64_out[b] = w;
   }
 }
 
@@ -363,10 +385,12 @@ void compute_smc_weights_mean1_cuda(CudaContext& ctx,
                                     double log_weight_clip,
                                     T* d_weights_out,
                                     double* d_weights_f64_out) {
-  if (B == 0) return;
+  if (B == 0)
+    return;
   ctx.bind_device();
   std::size_t n_pow2 = 1;
-  while (n_pow2 < B) n_pow2 <<= 1;
+  while (n_pow2 < B)
+    n_pow2 <<= 1;
 
   DeviceArenaScope scope(ctx.arena());
   double* d_raw = ctx.arena().alloc<double>(B);
@@ -376,31 +400,34 @@ void compute_smc_weights_mean1_cuda(CudaContext& ctx,
 
   constexpr unsigned int kThreads = 256;
   const unsigned int p2_blocks = static_cast<unsigned int>((n_pow2 + kThreads - 1) / kThreads);
-  smc_prep_mean1_logw_kernel<T><<<p2_blocks, kThreads, 0, ctx.stream()>>>(
-      B, n_pow2, d_sign, d_log_abs, d_log_psi_prev, d_raw, d_sort, d_nfin);
+  smc_prep_mean1_logw_kernel<T>
+      <<<p2_blocks, kThreads, 0, ctx.stream()>>>(B, n_pow2, d_sign, d_log_abs, d_log_psi_prev, d_raw, d_sort, d_nfin);
   FERMINET_CUDA_LAUNCH_CHECK();
 
   if (log_weight_clip > 0.0) {
     landscape_kernels::run_bitonic_sort_f64(ctx, d_sort, n_pow2);
-    landscape_kernels::extract_finite_median_kernel<<<1, 1, 0, ctx.stream()>>>(
-        d_sort, d_nfin, d_med);
+    landscape_kernels::extract_finite_median_kernel<<<1, 1, 0, ctx.stream()>>>(d_sort, d_nfin, d_med);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 
-  smc_mean1_softmax_kernel<T><<<1, kThreads, 0, ctx.stream()>>>(
-      B, d_raw, d_med, log_weight_clip, d_weights_out, d_weights_f64_out);
+  smc_mean1_softmax_kernel<T>
+      <<<1, kThreads, 0, ctx.stream()>>>(B, d_raw, d_med, log_weight_clip, d_weights_out, d_weights_f64_out);
   FERMINET_CUDA_LAUNCH_CHECK();
 }
 
-template void update_ema_params_f64_cuda<float>(CudaContext&, std::size_t, double, const float*,
-                                                double*, bool);
-template void update_ema_params_f64_cuda<double>(CudaContext&, std::size_t, double, const double*,
-                                                 double*, bool);
-template void combine_kfac_stats_cuda<float>(CudaContext&, double, const DeviceKfacStats<float>&,
-                                             double, const DeviceKfacStats<float>&,
+template void update_ema_params_f64_cuda<float>(CudaContext&, std::size_t, double, const float*, double*, bool);
+template void update_ema_params_f64_cuda<double>(CudaContext&, std::size_t, double, const double*, double*, bool);
+template void combine_kfac_stats_cuda<float>(CudaContext&,
+                                             double,
+                                             const DeviceKfacStats<float>&,
+                                             double,
+                                             const DeviceKfacStats<float>&,
                                              DeviceKfacStats<float>&);
-template void combine_kfac_stats_cuda<double>(CudaContext&, double, const DeviceKfacStats<double>&,
-                                              double, const DeviceKfacStats<double>&,
+template void combine_kfac_stats_cuda<double>(CudaContext&,
+                                              double,
+                                              const DeviceKfacStats<double>&,
+                                              double,
+                                              const DeviceKfacStats<double>&,
                                               DeviceKfacStats<double>&);
 
 template void cast_f64_to_t_cuda<float>(CudaContext&, std::size_t, const double*, float*);
@@ -438,35 +465,121 @@ template void gather_walker_rows_cuda<double>(CudaContext&,
                                               const std::size_t*,
                                               double*);
 
-template ImportanceWeightStats compute_tempered_born_weights_cuda<float>(
-    CudaContext&, std::size_t, const float*, const float*, double, double, float*, double*);
-template ImportanceWeightStats compute_tempered_born_weights_cuda<double>(
-    CudaContext&, std::size_t, const double*, const double*, double, double, double*, double*);
+template ImportanceWeightStats compute_tempered_born_weights_cuda<float>(CudaContext&,
+                                                                         std::size_t,
+                                                                         const float*,
+                                                                         const float*,
+                                                                         double,
+                                                                         double,
+                                                                         float*,
+                                                                         double*);
+template ImportanceWeightStats compute_tempered_born_weights_cuda<double>(CudaContext&,
+                                                                          std::size_t,
+                                                                          const double*,
+                                                                          const double*,
+                                                                          double,
+                                                                          double,
+                                                                          double*,
+                                                                          double*);
 
-template ImportanceWeightStats compute_off_policy_weights_cuda<float>(
-    CudaContext&, std::size_t, const float*, const float*, const float*, double, double, double,
-    const double*, double, float*, double*);
-template ImportanceWeightStats compute_off_policy_weights_cuda<double>(
-    CudaContext&, std::size_t, const double*, const double*, const double*, double, double, double,
-    const double*, double, double*, double*);
+template ImportanceWeightStats compute_off_policy_weights_cuda<float>(CudaContext&,
+                                                                      std::size_t,
+                                                                      const float*,
+                                                                      const float*,
+                                                                      const float*,
+                                                                      double,
+                                                                      double,
+                                                                      double,
+                                                                      const double*,
+                                                                      double,
+                                                                      float*,
+                                                                      double*);
+template ImportanceWeightStats compute_off_policy_weights_cuda<double>(CudaContext&,
+                                                                       std::size_t,
+                                                                       const double*,
+                                                                       const double*,
+                                                                       const double*,
+                                                                       double,
+                                                                       double,
+                                                                       double,
+                                                                       const double*,
+                                                                       double,
+                                                                       double*,
+                                                                       double*);
 
-template PtSwapStats pt_replica_exchange_cuda<float>(
-    CudaContext&, std::size_t, std::size_t, int, const double*, int, std::size_t, std::uint64_t,
-    std::uint64_t, float*, float*, float*, float*, double*, double*);
-template PtSwapStats pt_replica_exchange_cuda<double>(
-    CudaContext&, std::size_t, std::size_t, int, const double*, int, std::size_t, std::uint64_t,
-    std::uint64_t, double*, double*, double*, double*, double*, double*);
+template PtSwapStats pt_replica_exchange_cuda<float>(CudaContext&,
+                                                     std::size_t,
+                                                     std::size_t,
+                                                     int,
+                                                     const double*,
+                                                     int,
+                                                     std::size_t,
+                                                     std::uint64_t,
+                                                     std::uint64_t,
+                                                     float*,
+                                                     float*,
+                                                     float*,
+                                                     float*,
+                                                     double*,
+                                                     double*);
+template PtSwapStats pt_replica_exchange_cuda<double>(CudaContext&,
+                                                      std::size_t,
+                                                      std::size_t,
+                                                      int,
+                                                      const double*,
+                                                      int,
+                                                      std::size_t,
+                                                      std::uint64_t,
+                                                      std::uint64_t,
+                                                      double*,
+                                                      double*,
+                                                      double*,
+                                                      double*,
+                                                      double*,
+                                                      double*);
 
-template ImportanceWeightStats compute_pt_stratified_weights_cuda<float>(
-    CudaContext&, std::size_t, int, const double*, const float*, const float*, double, float*,
-    double*, const float*, double, const double*, double);
-template ImportanceWeightStats compute_pt_stratified_weights_cuda<double>(
-    CudaContext&, std::size_t, int, const double*, const double*, const double*, double, double*,
-    double*, const double*, double, const double*, double);
+template ImportanceWeightStats compute_pt_stratified_weights_cuda<float>(CudaContext&,
+                                                                         std::size_t,
+                                                                         int,
+                                                                         const double*,
+                                                                         const float*,
+                                                                         const float*,
+                                                                         double,
+                                                                         float*,
+                                                                         double*,
+                                                                         const float*,
+                                                                         double,
+                                                                         const double*,
+                                                                         double);
+template ImportanceWeightStats compute_pt_stratified_weights_cuda<double>(CudaContext&,
+                                                                          std::size_t,
+                                                                          int,
+                                                                          const double*,
+                                                                          const double*,
+                                                                          const double*,
+                                                                          double,
+                                                                          double*,
+                                                                          double*,
+                                                                          const double*,
+                                                                          double,
+                                                                          const double*,
+                                                                          double);
 
-template void compute_smc_weights_mean1_cuda<float>(
-    CudaContext&, std::size_t, const float*, const float*, const double*, double, float*, double*);
-template void compute_smc_weights_mean1_cuda<double>(
-    CudaContext&, std::size_t, const double*, const double*, const double*, double, double*, double*);
+template void compute_smc_weights_mean1_cuda<float>(CudaContext&,
+                                                    std::size_t,
+                                                    const float*,
+                                                    const float*,
+                                                    const double*,
+                                                    double,
+                                                    float*,
+                                                    double*);
+template void compute_smc_weights_mean1_cuda<double>(CudaContext&,
+                                                     std::size_t,
+                                                     const double*,
+                                                     const double*,
+                                                     const double*,
+                                                     double,
+                                                     double*,
+                                                     double*);
 
 }  // namespace ferminet::cuda::detail

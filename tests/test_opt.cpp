@@ -41,32 +41,34 @@ namespace {
 using namespace ferminet;
 using namespace ferminet::opt;
 
-#define REQUIRE_TRUE(cond, msg)                                                      \
-  do {                                                                               \
-    if (!(cond)) {                                                                   \
-      std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));         \
-      std::exit(1);                                                                  \
-    }                                                                                \
+#define REQUIRE_TRUE(cond, msg)                                              \
+  do {                                                                       \
+    if (!(cond)) {                                                           \
+      std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
+      std::exit(1);                                                          \
+    }                                                                        \
   } while (0)
 
-#define REQUIRE_NEAR(val, ref, tol, msg)                                             \
-  do {                                                                               \
-    const double _v = (val);                                                         \
-    const double _r = (ref);                                                         \
-    const double _err = std::abs(_v - _r);                                           \
-    if (!std::isfinite(_err) || _err > (tol)) {                                      \
-      std::fprintf(stderr, "[FAIL] %s:%d: %s | got=%.16e ref=%.16e err=%.3e > %.3e\n",\
-                   __FILE__, __LINE__, (msg), _v, _r, _err, static_cast<double>(tol));\
-      std::exit(1);                                                                  \
-    }                                                                                \
+#define REQUIRE_NEAR(val, ref, tol, msg)                                                                              \
+  do {                                                                                                                \
+    const double _v = (val);                                                                                          \
+    const double _r = (ref);                                                                                          \
+    const double _err = std::abs(_v - _r);                                                                            \
+    if (!std::isfinite(_err) || _err > (tol)) {                                                                       \
+      std::fprintf(stderr, "[FAIL] %s:%d: %s | got=%.16e ref=%.16e err=%.3e > %.3e\n", __FILE__, __LINE__, (msg), _v, \
+                   _r, _err, static_cast<double>(tol));                                                               \
+      std::exit(1);                                                                                                   \
+    }                                                                                                                 \
   } while (0)
 
 double max_abs_diff(const double* a, const double* b, std::size_t n) {
   double m = 0.0;
   for (std::size_t i = 0; i < n; ++i) {
     const double d = std::abs(a[i] - b[i]);
-    if (!std::isfinite(d)) return std::numeric_limits<double>::infinity();
-    if (d > m) m = d;
+    if (!std::isfinite(d))
+      return std::numeric_limits<double>::infinity();
+    if (d > m)
+      m = d;
   }
   return m;
 }
@@ -94,14 +96,17 @@ struct GoldenSuite {
     REQUIRE_TRUE(ifile.good(), ("Cannot open golden idx: " + idx_path).c_str());
     std::string line;
     while (std::getline(ifile, line)) {
-      if (line.empty()) continue;
+      if (line.empty())
+        continue;
       std::istringstream iss(line);
       std::string name;
       std::size_t off = 0, count = 0, ndim = 0;
       iss >> name >> off >> count >> ndim;
       std::vector<std::size_t> shape(ndim);
-      for (std::size_t d = 0; d < ndim; ++d) iss >> shape[d];
-      if (shape.empty()) shape.push_back(count);
+      for (std::size_t d = 0; d < ndim; ++d)
+        iss >> shape[d];
+      if (shape.empty())
+        shape.push_back(count);
       core::Tensor<double> t(shape, false);
       REQUIRE_TRUE(t.size() == count && off + count <= raw.size(),
                    ("Invalid shape/offset in golden idx for " + name).c_str());
@@ -146,31 +151,28 @@ class FiveBlockSyntheticWavefunction final : public Wavefunction {
     //   3: QmcBlockedDense sigma [3,3,2,2]=36 -> offset 60, size 36
     //   4: Diagonal jastrow [2] (+ [4] phase weights if complex) -> offset 96, size 2 (or 6)
     blocks_.push_back(ParamBlockMeta{
-        "streams/0/single", 0, 16, 3, 4, 2, true, 12, true,
-        ParamBlockType::RepeatedDenseKronecker, {3, 4}});
+        "streams/0/single", 0, 16, 3, 4, 2, true, 12, true, ParamBlockType::RepeatedDenseKronecker, {3, 4}});
     blocks_.push_back(ParamBlockMeta{
-        "layernorm/0/scale_shift", 16, 8, 0, 0, 1, false, 0, false,
-        ParamBlockType::ScaleShiftDiagonal, {8}});
+        "layernorm/0/scale_shift", 16, 8, 0, 0, 1, false, 0, false, ParamBlockType::ScaleShiftDiagonal, {8}});
+    blocks_.push_back(
+        ParamBlockMeta{"head/dense", 24, 36, 8, 4, 1, true, 56, true, ParamBlockType::DenseKronecker, {8, 4}});
     blocks_.push_back(ParamBlockMeta{
-        "head/dense", 24, 36, 8, 4, 1, true, 56, true,
-        ParamBlockType::DenseKronecker, {8, 4}});
-    blocks_.push_back(ParamBlockMeta{
-        "envelope/0/sigma", 60, 36, 3, 6, 2, false, 0, false,
-        ParamBlockType::QmcBlockedDense, {3, 3, 2, 2}});
+        "envelope/0/sigma", 60, 36, 3, 6, 2, false, 0, false, ParamBlockType::QmcBlockedDense, {3, 3, 2, 2}});
     const std::size_t diag_sz = complex_ ? 6 : 2;
-    blocks_.push_back(ParamBlockMeta{
-        "jastrow/weights", 96, diag_sz, 0, 0, 1, false, 0, false,
-        ParamBlockType::Diagonal, {diag_sz}});
+    blocks_.push_back(
+        ParamBlockMeta{"jastrow/weights", 96, diag_sz, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {diag_sz}});
 
     params_.resize(96 + diag_sz, 0.0);
     core::PCG64 rng(seed);
     rng.fill_normal(params_.data(), params_.size(), 0.0, 0.25);
     // Initialize `gamma` near 1.0 and `c0, c1` non-zero:
-    for (int j = 0; j < 4; ++j) params_[16 + j] = 1.0 + 0.1 * rng.normal();
+    for (int j = 0; j < 4; ++j)
+      params_[16 + j] = 1.0 + 0.1 * rng.normal();
     params_[96] = 0.6;
     params_[97] = 0.2;
     if (complex_) {
-      for (int j = 0; j < 4; ++j) params_[98 + j] = 0.3 * (j + 1);
+      for (int j = 0; j < 4; ++j)
+        params_[98 + j] = 0.3 * (j + 1);
     }
   }
 
@@ -179,20 +181,14 @@ class FiveBlockSyntheticWavefunction final : public Wavefunction {
   std::size_t num_params() const noexcept override { return params_.size(); }
   const std::vector<ParamBlockMeta>& param_blocks() const noexcept override { return blocks_; }
 
-  void get_params(double* out) const override {
-    std::memcpy(out, params_.data(), params_.size() * sizeof(double));
-  }
-  void set_params(const double* in) override {
-    std::memcpy(params_.data(), in, params_.size() * sizeof(double));
-  }
+  void get_params(double* out) const override { std::memcpy(out, params_.data(), params_.size() * sizeof(double)); }
+  void set_params(const double* in) override { std::memcpy(params_.data(), in, params_.size() * sizeof(double)); }
 
   PsiVal eval_log_psi(core::ConstMatrixView R, core::Arena& arena) const override {
     return eval_param_grad(R, nullptr, nullptr, arena, nullptr);
   }
 
-  JetEvalResult eval_jet(core::ConstMatrixView R,
-                         double*, double*, core::Arena& arena,
-                         const double*) const override {
+  JetEvalResult eval_jet(core::ConstMatrixView R, double*, double*, core::Arena& arena, const double*) const override {
     JetEvalResult res;
     res.psi = eval_log_psi(R, arena);
     return res;
@@ -223,7 +219,8 @@ class FiveBlockSyntheticWavefunction final : public Wavefunction {
     for (std::size_t e = 0; e < 2; ++e) {
       for (std::size_t o = 0; o < 4; ++o) {
         double s = b1[o];
-        for (std::size_t k = 0; k < 3; ++k) s += X[3 * e + k] * W1[4 * k + o];
+        for (std::size_t k = 0; k < 3; ++k)
+          s += X[3 * e + k] * W1[4 * k + o];
         H1[4 * e + o] = std::tanh(s);
       }
     }
@@ -240,7 +237,8 @@ class FiveBlockSyntheticWavefunction final : public Wavefunction {
     double Y[4];
     for (std::size_t o = 0; o < 4; ++o) {
       double s = b2[o];
-      for (std::size_t k = 0; k < 8; ++k) s += H2[k] * W2[4 * k + o];
+      for (std::size_t k = 0; k < 8; ++k)
+        s += H2[k] * W2[4 * k + o];
       Y[o] = std::tanh(s);
     }
 
@@ -272,24 +270,24 @@ class FiveBlockSyntheticWavefunction final : public Wavefunction {
     double phase = 1.0;
     if (complex_) {
       phase = 0.0;
-      for (int o = 0; o < 4; ++o) phase += params_[98 + o] * Y[o];
+      for (int o = 0; o < 4; ++o)
+        phase += params_[98 + o] * Y[o];
     }
 
     if (dtheta_re == nullptr && dtheta_im == nullptr && kfac_acc == nullptr) {
       return PsiVal{phase, log_abs, complex_};
     }
 
-    auto backprop_channel = [&](const double d_y_out[4], double d_env,
-                                double d_c0, double d_c1, const double* d_c_im,
-                                double* dtheta_out,
-                                double dZ2_save[4], double dZ1_save[8],
-                                double dU_save[2][2][6], double d_diag_save[6]) {
+    auto backprop_channel = [&](const double d_y_out[4], double d_env, double d_c0, double d_c1, const double* d_c_im,
+                                double* dtheta_out, double dZ2_save[4], double dZ1_save[8], double dU_save[2][2][6],
+                                double d_diag_save[6]) {
       if (dtheta_out != nullptr) {
         std::memset(dtheta_out, 0, params_.size() * sizeof(double));
         dtheta_out[96] = d_c0;
         dtheta_out[97] = d_c1;
         if (complex_ && d_c_im != nullptr) {
-          for (int o = 0; o < 4; ++o) dtheta_out[98 + o] = d_c_im[o];
+          for (int o = 0; o < 4; ++o)
+            dtheta_out[98 + o] = d_c_im[o];
         }
       }
       d_diag_save[0] = d_c0;
@@ -364,8 +362,7 @@ class FiveBlockSyntheticWavefunction final : public Wavefunction {
     double dZ2_re[4]{}, dZ1_re[8]{}, dU_re[2][2][6]{}, d_diag_re[6]{};
     std::vector<double> tmp_re(params_.size(), 0.0);
     double* target_re = (dtheta_re != nullptr) ? dtheta_re : tmp_re.data();
-    backprop_channel(dy_re, c1, sum_y, env_sum, nullptr, target_re,
-                     dZ2_re, dZ1_re, dU_re, d_diag_re);
+    backprop_channel(dy_re, c1, sum_y, env_sum, nullptr, target_re, dZ2_re, dZ1_re, dU_re, d_diag_re);
 
     double dZ2_im[4]{}, dZ1_im[8]{}, dU_im[2][2][6]{}, d_diag_im[6]{};
     std::vector<double> tmp_im;
@@ -376,39 +373,33 @@ class FiveBlockSyntheticWavefunction final : public Wavefunction {
         target_im = tmp_im.data();
       }
       const double dy_im[4] = {params_[98], params_[99], params_[100], params_[101]};
-      backprop_channel(dy_im, 0.0, 0.0, 0.0, Y, target_im,
-                       dZ2_im, dZ1_im, dU_im, d_diag_im);
+      backprop_channel(dy_im, 0.0, 0.0, 0.0, Y, target_im, dZ2_im, dZ1_im, dU_im, d_diag_im);
     }
 
     if (kfac_acc != nullptr) {
       // Block 0 (`RepeatedDenseKronecker`):
-      kfac_acc->accumulate_dense(
-          0, X_mat, true,
-          core::ConstMatrixView(dZ1_re, 2, 4),
-          complex_ ? core::ConstMatrixView(dZ1_im, 2, 4) : core::ConstMatrixView{});
+      kfac_acc->accumulate_dense(0, X_mat, true, core::ConstMatrixView(dZ1_re, 2, 4),
+                                 complex_ ? core::ConstMatrixView(dZ1_im, 2, 4) : core::ConstMatrixView{});
       // Block 1 (`ScaleShiftDiagonal`):
       kfac_acc->accumulate_diagonal(1, target_re + 16, complex_ ? (target_im + 16) : nullptr, 8);
       // Block 2 (`DenseKronecker`):
-      kfac_acc->accumulate_dense(
-          2, core::ConstMatrixView(H2, 1, 8), true,
-          core::ConstMatrixView(dZ2_re, 1, 4),
-          complex_ ? core::ConstMatrixView(dZ2_im, 1, 4) : core::ConstMatrixView{});
+      kfac_acc->accumulate_dense(2, core::ConstMatrixView(H2, 1, 8), true, core::ConstMatrixView(dZ2_re, 1, 4),
+                                 complex_ ? core::ConstMatrixView(dZ2_im, 1, 4) : core::ConstMatrixView{});
       // Block 3 (`QmcBlockedDense`, per atom `j = 0, 1`):
       for (std::size_t j = 0; j < 2; ++j) {
         double ae_j[6], du_j_re[12], du_j_im[12];
         for (std::size_t e = 0; e < 2; ++e) {
           std::memcpy(ae_j + 3 * e, ae[e][j], 3 * sizeof(double));
           std::memcpy(du_j_re + 6 * e, dU_re[e][j], 6 * sizeof(double));
-          if (complex_) std::memcpy(du_j_im + 6 * e, dU_im[e][j], 6 * sizeof(double));
+          if (complex_)
+            std::memcpy(du_j_im + 6 * e, dU_im[e][j], 6 * sizeof(double));
         }
         kfac_acc->accumulate_qmc_blocked_dense(
-            3, j, core::ConstMatrixView(ae_j, 2, 3),
-            core::ConstMatrixView(du_j_re, 2, 6),
+            3, j, core::ConstMatrixView(ae_j, 2, 3), core::ConstMatrixView(du_j_re, 2, 6),
             complex_ ? core::ConstMatrixView(du_j_im, 2, 6) : core::ConstMatrixView{});
       }
       // Block 4 (`Diagonal`):
-      kfac_acc->accumulate_diagonal(
-          4, d_diag_re, complex_ ? d_diag_im : nullptr, complex_ ? 6 : 2);
+      kfac_acc->accumulate_diagonal(4, d_diag_re, complex_ ? d_diag_im : nullptr, complex_ ? 6 : 2);
     }
 
     return PsiVal{phase, log_abs, complex_};
@@ -443,8 +434,8 @@ void test_golden_spring_step_update() {
   REQUIRE_TRUE(B == 8 && P == 2282, "Expected B=8, P=2282 in spring_step_update golden");
 
   // 1a. Verify `clip_and_center_local_energies`:
-  const LocalEnergyClipResult clip = clip_and_center_local_energies(
-      el0.data(), nullptr, B, false, 5.0, false, true, nullptr);
+  const LocalEnergyClipResult clip =
+      clip_and_center_local_energies(el0.data(), nullptr, B, false, 5.0, false, true, nullptr);
   const double eps_err = max_abs_diff(clip.eps_bar.data(), eps0_ref.data(), B);
   REQUIRE_TRUE(eps_err < 1.0e-14, "eps_bar mismatch vs JAX float64 golden");
 
@@ -477,18 +468,22 @@ void test_golden_spring_step_update() {
     const auto& p1_ref = gs.tensors.at("vanilla_f64/step1_params_flat");
 
     core::Tensor<double> gram_damped = ws.G_c;
-    for (std::size_t i = 0; i < B; ++i) gram_damped(i, i) += ws.damping;
+    for (std::size_t i = 0; i < B; ++i)
+      gram_damped(i, i) += ws.damping;
 
     double gram_max = 1.0;
-    for (std::size_t i = 0; i < B * B; ++i) gram_max = std::max(gram_max, std::abs(gram_ref[i]));
+    for (std::size_t i = 0; i < B * B; ++i)
+      gram_max = std::max(gram_max, std::abs(gram_ref[i]));
     double c_max = 1.0;
-    for (std::size_t i = 0; i < B; ++i) c_max = std::max(c_max, std::abs(c_ref[i]));
+    for (std::size_t i = 0; i < B; ++i)
+      c_max = std::max(c_max, std::abs(c_ref[i]));
 
     const double err_gram_rel = max_abs_diff(gram_damped.data(), gram_ref.data(), B * B) / gram_max;
     const double err_c_rel = max_abs_diff(ws.dual_c.data(), c_ref.data(), B) / c_max;
     // Project out the `1_B in ker(O_bar^T)` zero-mode (where `cond(G_c + lam I) ~ 9e8`):
     double mean_dc = 0.0;
-    for (std::size_t i = 0; i < B; ++i) mean_dc += (ws.dual_c[i] - c_ref[i]) / static_cast<double>(B);
+    for (std::size_t i = 0; i < B; ++i)
+      mean_dc += (ws.dual_c[i] - c_ref[i]) / static_cast<double>(B);
     double err_c_centered = 0.0;
     for (std::size_t i = 0; i < B; ++i) {
       err_c_centered = std::max(err_c_centered, std::abs((ws.dual_c[i] - c_ref[i]) - mean_dc) / c_max);
@@ -496,8 +491,9 @@ void test_golden_spring_step_update() {
     const double err_phi = max_abs_diff(ws.phi.data(), phi_ref.data(), P);
     const double err_params = max_abs_diff(params.data(), p1_ref.data(), P);
 
-    std::printf("  [Golden Vanilla SPRING] gram_rel=%.3e | c_centered_rel=%.3e (raw=%.3e) | phi_abs=%.3e | params_abs=%.3e\n",
-                err_gram_rel, err_c_centered, err_c_rel, err_phi, err_params);
+    std::printf(
+        "  [Golden Vanilla SPRING] gram_rel=%.3e | c_centered_rel=%.3e (raw=%.3e) | phi_abs=%.3e | params_abs=%.3e\n",
+        err_gram_rel, err_c_centered, err_c_rel, err_phi, err_params);
     REQUIRE_TRUE(err_gram_rel < 1.0e-14, "Vanilla SPRING Gram rel error >= 1e-14");
     REQUIRE_TRUE(err_c_centered < 1.0e-11 && err_c_rel < 1.0e-7, "Vanilla SPRING dual_c error");
     REQUIRE_TRUE(err_phi < 1.0e-10, "Vanilla SPRING phi abs error >= 1e-10");
@@ -524,8 +520,8 @@ void test_golden_spring_step_update() {
     SpringOptimizer jax_mirror_opt(pcfg);
     std::vector<double> params_jax_m(p0_flat.data(), p0_flat.data() + P);
     jax_mirror_opt.init(P, params_jax_m.data());
-    const OptimizerStepStats st_jm = jax_mirror_opt.step(
-        params_jax_m.data(), prov0, el0.data(), nullptr, nullptr, nullptr, nullptr, nullptr);
+    const OptimizerStepStats st_jm =
+        jax_mirror_opt.step(params_jax_m.data(), prov0, el0.data(), nullptr, nullptr, nullptr, nullptr, nullptr);
 
     const auto& jax_p1_ref = gs.tensors.at("spring_opt_jax/step1_params_flat");
     const auto& jax_mom_ref = gs.tensors.at("spring_opt_jax/step1_momentum");
@@ -537,10 +533,12 @@ void test_golden_spring_step_update() {
     REQUIRE_TRUE(err_vs_jax_opt < 1.0e-6, "SpringOptimizer vs JAX SpringOptimizer params");
 
     // (ii) Compare pure float64 P-SPRING against `pspring_f64/step1_*`
-    //      (`generate_goldens.py:1287` used `(diag_hat + 1e-4)^0.5 / mean`, equivalent to `eps = 1e-4 / mean(diag_hat)`):
+    //      (`generate_goldens.py:1287` used `(diag_hat + 1e-4)^0.5 / mean`, equivalent to `eps = 1e-4 /
+    //      mean(diag_hat)`):
     const auto& O_bar0 = gs.tensors.at("step0_inputs/O_bar");
     double f_sum = 0.0;
-    for (std::size_t i = 0; i < O_bar0.size(); ++i) f_sum += O_bar0[i] * O_bar0[i];
+    for (std::size_t i = 0; i < O_bar0.size(); ++i)
+      f_sum += O_bar0[i] * O_bar0[i];
     const double f_mean0 = f_sum / static_cast<double>(P);
 
     SpringConfig pf64_cfg = pcfg;
@@ -550,8 +548,7 @@ void test_golden_spring_step_update() {
     popt.init(P, params.data());
 
     GramWorkspace ws;
-    const OptimizerStepStats st = popt.step(
-        params.data(), prov0, el0.data(), nullptr, nullptr, nullptr, nullptr, &ws);
+    const OptimizerStepStats st = popt.step(params.data(), prov0, el0.data(), nullptr, nullptr, nullptr, nullptr, &ws);
 
     const auto& d_ref = gs.tensors.at("pspring_f64/step1_d_vec");
     const auto& phi_ref = gs.tensors.at("pspring_f64/step1_phi");
@@ -562,8 +559,8 @@ void test_golden_spring_step_update() {
     const double err_phi = max_abs_diff(ws.phi.data(), phi_ref.data(), P);
     const double err_params = max_abs_diff(params.data(), p1_ref.data(), P);
 
-    std::printf("  [Golden P-SPRING f64]   max_err: d_vec=%.3e | phi=%.3e | params=%.3e | ts_err=%.3e\n",
-                err_d, err_phi, err_params, std::abs(st.trust_scale - sc_ref[3]));
+    std::printf("  [Golden P-SPRING f64]   max_err: d_vec=%.3e | phi=%.3e | params=%.3e | ts_err=%.3e\n", err_d,
+                err_phi, err_params, std::abs(st.trust_scale - sc_ref[3]));
 
     REQUIRE_TRUE(err_d < 1.0e-12, "P-SPRING d_vec error >= 1e-12");
     REQUIRE_TRUE(err_phi < 1.0e-10, "P-SPRING phi error >= 1e-10");
@@ -593,7 +590,8 @@ void test_spring_gram_modes_and_wd() {
   std::vector<double> el_re(B), el_im(B), raw_w(B), p0(P);
   rng.fill_normal(el_re.data(), B, -7.5, 0.4);
   rng.fill_normal(el_im.data(), B, 0.0, 0.15);
-  for (std::size_t i = 0; i < B; ++i) raw_w[i] = 0.3 + rng.uniform_01();
+  for (std::size_t i = 0; i < B; ++i)
+    raw_w[i] = 0.3 + rng.uniform_01();
   rng.fill_normal(p0.data(), P, 0.0, 0.5);
 
   std::vector<ParamBlockMeta> blocks = {
@@ -670,7 +668,8 @@ void test_spring_gram_modes_and_wd() {
   {
     core::Tensor<double> G_bad({4, 4}, true);
     G_bad(0, 0) = 2.0;
-    G_bad(1, 1) = -9.9e-4;  // With `lam = 1e-3`, `G_bad(1,1) + lam = 1e-5 => L_11 = 3.16e-3 < 0.5*sqrt(1e-3) = 1.58e-2`!
+    G_bad(1, 1) =
+        -9.9e-4;  // With `lam = 1e-3`, `G_bad(1,1) + lam = 1e-5 => L_11 = 3.16e-3 < 0.5*sqrt(1e-3) = 1.58e-2`!
     G_bad(2, 2) = 1.0;
     G_bad(3, 3) = 0.5;
     const SpdFactor fac = factor_spd_system(G_bad.matrix_view(), 1.0e-3, SolverType::Cholesky);
@@ -728,7 +727,8 @@ void test_rnc_orders_and_backtracking() {
   }
 
   // Verify `WavefunctionCurveEvaluator` `d2` and `d3` on cubic polynomial `ln Psi(s)` check
-  // AND run full `SpringOptimizer::step_wavefunction` with `rnc.order = 2` and `rnc.order = 3` (`k3_tangent_rotation = true`)!
+  // AND run full `SpringOptimizer::step_wavefunction` with `rnc.order = 2` and `rnc.order = 3` (`k3_tangent_rotation =
+  // true`)!
   std::vector<double> el(B);
   rng.fill_normal(el.data(), B, -7.4, 0.3);
 
@@ -762,7 +762,8 @@ void test_rnc_orders_and_backtracking() {
 void test_adam_and_lamb() {
   const std::size_t P = 8;
   std::vector<double> p_adam(P, 1.0), g(P);
-  for (std::size_t j = 0; j < P; ++j) g[j] = 0.5 * static_cast<double>(j + 1);
+  for (std::size_t j = 0; j < P; ++j)
+    g[j] = 0.5 * static_cast<double>(j + 1);
 
   AdamConfig acfg;
   acfg.lr = {0.01, 1.0, 100.0};
@@ -825,17 +826,13 @@ void test_native_kfac_all_5_blocks() {
                "Native C++ KFAC 1-thread vs 4-thread determinism across all 5 block types");
 
   // Verify `factor_A` and `factor_G` are strictly SPD / non-zero across all Kronecker blocks:
-  REQUIRE_TRUE(opt_1t.estimator().factor_A(0)(0, 0) > 0.0 &&
-                   opt_1t.estimator().factor_G(0)(0, 0) > 0.0,
+  REQUIRE_TRUE(opt_1t.estimator().factor_A(0)(0, 0) > 0.0 && opt_1t.estimator().factor_G(0)(0, 0) > 0.0,
                "RepeatedDenseKronecker A, G populated");
-  REQUIRE_TRUE(opt_1t.estimator().factor_A(2)(0, 0) > 0.0 &&
-                   opt_1t.estimator().factor_G(2)(0, 0) > 0.0,
+  REQUIRE_TRUE(opt_1t.estimator().factor_A(2)(0, 0) > 0.0 && opt_1t.estimator().factor_G(2)(0, 0) > 0.0,
                "DenseKronecker A, G populated");
-  REQUIRE_TRUE(opt_1t.estimator().factor_A(3, 0)(0, 0) > 0.0 &&
-                   opt_1t.estimator().factor_A(3, 1)(0, 0) > 0.0,
+  REQUIRE_TRUE(opt_1t.estimator().factor_A(3, 0)(0, 0) > 0.0 && opt_1t.estimator().factor_A(3, 1)(0, 0) > 0.0,
                "QmcBlockedDense per-atom A_0, A_1 populated");
-  REQUIRE_TRUE(opt_1t.estimator().factor_diag(1)[0] > 0.0 &&
-                   opt_1t.estimator().factor_diag(4)[0] > 0.0,
+  REQUIRE_TRUE(opt_1t.estimator().factor_diag(1)[0] > 0.0 && opt_1t.estimator().factor_diag(4)[0] > 0.0,
                "ScaleShiftDiagonal & Diagonal factors populated");
 }
 
@@ -877,7 +874,8 @@ void test_kspring_woodbury_exactness() {
   // Reconstruct dense `P x P` matrix `F_eff = (1 - alpha) K_inv^{-1} + alpha O_bar_r^T O_bar_r + gamma M_r M_r^T`
   // by probing `ks_opt.estimator().apply_inverse(e_j)` and verify exact `< 1e-12` Woodbury parity!
   core::Tensor<double> K_inv({P, P}, true), Id({P, P}, true);
-  for (std::size_t j = 0; j < P; ++j) Id(j, j) = 1.0;
+  for (std::size_t j = 0; j < P; ++j)
+    Id(j, j) = 1.0;
   ks_opt.estimator().apply_inverse_batch(Id.matrix_view(), K_inv.matrix_view());
 
   // Invert `K_inv` via Cholesky (`K_mat = K_inv^{-1}`):
@@ -892,7 +890,8 @@ void test_kspring_woodbury_exactness() {
   sp.eval_chunk(0, B, O_all.matrix_view(), core::MatrixView<double>{});
 
   std::vector<double> mu_r(P, 0.0);
-  for (std::size_t i = 0; i < r; ++i) core::linalg::axpy(P, 1.0 / r, O_all.matrix_view().row_ptr(i), mu_r.data());
+  for (std::size_t i = 0; i < r; ++i)
+    core::linalg::axpy(P, 1.0 / r, O_all.matrix_view().row_ptr(i), mu_r.data());
   core::Tensor<double> O_bar_r({r, P}, false);
   for (std::size_t i = 0; i < r; ++i) {
     for (std::size_t j = 0; j < P; ++j) {
@@ -909,8 +908,8 @@ void test_kspring_woodbury_exactness() {
       F_eff(i, j) = (1.0 - alpha) * K_mat(i, j) + gamma * mu_r[i] * mu_r[j];
     }
   }
-  core::linalg::gemm(O_bar_r.matrix_view(), O_bar_r.matrix_view(), F_eff.matrix_view(),
-                     alpha, 1.0, core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans);
+  core::linalg::gemm(O_bar_r.matrix_view(), O_bar_r.matrix_view(), F_eff.matrix_view(), alpha, 1.0,
+                     core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans);
 
   // Explicit complement gradient on walkers `[r .. B-1]`:
   const LocalEnergyClipResult clip = clip_and_center_local_energies(el_re.data(), nullptr, B, false, 5.0, false, true);
@@ -924,7 +923,8 @@ void test_kspring_woodbury_exactness() {
   REQUIRE_TRUE(core::linalg::cholesky_solve_vec(F_eff.matrix_view(), g_comp.data(), d_dense.data(), 0.0) == 0,
                "Dense F_eff solve");
   std::vector<double> p_ref(P, 0.0);
-  for (std::size_t j = 0; j < P; ++j) p_ref[j] = p0[j] - 0.05 * d_dense[j];
+  for (std::size_t j = 0; j < P; ++j)
+    p_ref[j] = p0[j] - 0.05 * d_dense[j];
 
   const double ks_err = max_abs_diff(p_ks.data(), p_ref.data(), P);
   std::printf("  [K-SPRING Woodbury]     max_err vs dense P x P inverse + disjoint_grad: %.3e\n", ks_err);
@@ -976,8 +976,7 @@ void test_ekspring_traps_and_sign_invariance() {
   wf_a.get_params(pa.data());
   wf_b.get_params(pb.data());
   const double sign_flip_param_err = max_abs_diff(pa.data(), pb.data(), P);
-  const double sign_flip_vel_err = max_abs_diff(opt_a.state().velocity.data(),
-                                                opt_b.state().velocity.data(), P);
+  const double sign_flip_vel_err = max_abs_diff(opt_a.state().velocity.data(), opt_b.state().velocity.data(), P);
   std::printf("  [EK-SPRING Trap B]      +/-1 eigenvector sign-flip max_err: params=%.3e | vel=%.3e\n",
               sign_flip_param_err, sign_flip_vel_err);
   REQUIRE_TRUE(sign_flip_param_err < 1.0e-13 && sign_flip_vel_err < 1.0e-13,
@@ -1002,14 +1001,15 @@ void test_ekspring_traps_and_sign_invariance() {
     EkSpringOptimizer gopt(gcfg, wf_a.param_blocks(), P);
     std::vector<double> th(P, 0.0), g_const(P, 0.25);
     core::Tensor<double> O_zero({4, P}, true);
-    // Step 0 (`t == 0 => mu_0 == 0`): exact `((1 - alpha) M + alpha O^T O)^{-1} g = (1 / ((1 - 0.8) * 0.01)) * 0.25 = 125.0`:
-    gopt.step_from_subsample(th.data(), g_const.data(), O_zero.matrix_view(),
-                             core::ConstMatrixView{}, 16, true, 0.0, 0.0);
+    // Step 0 (`t == 0 => mu_0 == 0`): exact `((1 - alpha) M + alpha O^T O)^{-1} g = (1 / ((1 - 0.8) * 0.01)) * 0.25 =
+    // 125.0`:
+    gopt.step_from_subsample(th.data(), g_const.data(), O_zero.matrix_view(), core::ConstMatrixView{}, 16, true, 0.0,
+                             0.0);
     REQUIRE_NEAR(gopt.state().velocity[0], 125.0, 1.0e-11, "EK-SPRING step 0 exact K-SPRING equivalence");
 
     for (int it = 1; it < 250; ++it) {
-      gopt.step_from_subsample(th.data(), g_const.data(), O_zero.matrix_view(),
-                               core::ConstMatrixView{}, 16, false, 0.0, 0.0);
+      gopt.step_from_subsample(th.data(), g_const.data(), O_zero.matrix_view(), core::ConstMatrixView{}, 16, false, 0.0,
+                               0.0);
     }
     // Asymptotic stationary velocity on `sigma = 0` (`rho = 0.25, 1 - mu = 0.1`): `41.0 * (0.25 / 0.01) = 1025.0`!
     for (std::size_t j = 0; j < P; ++j) {
@@ -1031,7 +1031,8 @@ void test_ekspring_traps_and_sign_invariance() {
     bool saw_pi_gt_id = false;
     for (std::size_t j = 0; j < P; ++j) {
       REQUIRE_TRUE(m_cross[j] >= 1.0e-3 - 1.0e-15, "pi-damping cross term >= id_w");
-      if (m_cross[j] > 1.0e-3 + 1.0e-9) saw_pi_gt_id = true;
+      if (m_cross[j] > 1.0e-3 + 1.0e-9)
+        saw_pi_gt_id = true;
     }
     REQUIRE_TRUE(saw_pi_gt_id, "pi-damping cross term must exceed id_w on Kronecker blocks");
     for (const auto& blk : wf_a.param_blocks()) {
@@ -1070,16 +1071,14 @@ void test_ekspring_traps_and_sign_invariance() {
                  "EK-SPRING cov warmup updates every step for t < 50");
     REQUIRE_TRUE(!wcfg.should_update_cov(51) && wcfg.should_update_cov(55),
                  "EK-SPRING cov cadence returns to cov_update_every after warmup");
-    REQUIRE_TRUE(wcfg.should_update_eig(0) && !wcfg.should_update_eig(1) &&
-                 wcfg.should_update_eig(2) && wcfg.should_update_eig(4) &&
-                 wcfg.should_update_eig(8) && wcfg.should_update_eig(16) &&
-                 !wcfg.should_update_eig(17) && wcfg.should_update_eig(25),
+    REQUIRE_TRUE(wcfg.should_update_eig(0) && !wcfg.should_update_eig(1) && wcfg.should_update_eig(2) &&
+                     wcfg.should_update_eig(4) && wcfg.should_update_eig(8) && wcfg.should_update_eig(16) &&
+                     !wcfg.should_update_eig(17) && wcfg.should_update_eig(25),
                  "EK-SPRING eig warmup refreshes at 0,2,4,8,16,25 without touching t=1");
 
     REQUIRE_NEAR(wcfg.norm_anneal.nc_init, 1.0e-3, 1.0e-12,
                  "EK-SPRING default norm_anneal.nc_init must be universal 1e-3");
-    REQUIRE_NEAR(wcfg.norm_anneal.nc_min, 1.0e-3, 1.0e-12,
-                 "EK-SPRING default norm_anneal.nc_min must be 1e-3");
+    REQUIRE_NEAR(wcfg.norm_anneal.nc_min, 1.0e-3, 1.0e-12, "EK-SPRING default norm_anneal.nc_min must be 1e-3");
 
     AdaptiveVarState avs;
     DampingConfig dcfg{1.0e-3, DampingMode::Adaptive, 5.0e-4, 100.0, 0.0, 10000.0, 1.0e-3, 0.95};
@@ -1088,8 +1087,7 @@ void test_ekspring_traps_and_sign_invariance() {
     for (int s = 1; s <= 15; ++s) {
       d_after_shock = compute_damping(dcfg, s, 0.0, 40.0, &avs);
     }
-    REQUIRE_NEAR(d_after_shock, 1.0e-3, 1.0e-12,
-                 "Adaptive damping must not collapse during cold-start variance drop");
+    REQUIRE_NEAR(d_after_shock, 1.0e-3, 1.0e-12, "Adaptive damping must not collapse during cold-start variance drop");
     double d_low_var = 0.0;
     for (int s = 16; s <= 220; ++s) {
       d_low_var = compute_damping(dcfg, s, 0.0, 1.5, &avs);
@@ -1106,9 +1104,11 @@ void test_ekspring_traps_and_sign_invariance() {
     // Scale invariance: 150x smaller system variance (0.01 -> 0.04) must produce identical braking!
     AdaptiveVarState avs_small;
     (void)compute_damping(dcfg, 0, 0.0, 1.0, &avs_small);
-    for (int s = 1; s <= 220; ++s) (void)compute_damping(dcfg, s, 0.0, 0.01, &avs_small);
+    for (int s = 1; s <= 220; ++s)
+      (void)compute_damping(dcfg, s, 0.0, 0.01, &avs_small);
     double d_small_rebound = 0.0;
-    for (int s = 221; s <= 320; ++s) d_small_rebound = compute_damping(dcfg, s, 0.0, 0.04, &avs_small);
+    for (int s = 221; s <= 320; ++s)
+      d_small_rebound = compute_damping(dcfg, s, 0.0, 0.04, &avs_small);
     REQUIRE_NEAR(d_small_rebound, d_rebound, 2.0e-5,
                  "Adaptive lower-envelope braking must be scale-invariant across system sizes");
 
@@ -1128,8 +1128,8 @@ void test_ekspring_traps_and_sign_invariance() {
       std::vector<double> th(P, 0.0), g_const(P, 0.25);
       core::Tensor<double> O_zero({4, P}, true);
       for (int it = 0; it < 200; ++it) {
-        uopt.step_from_subsample(th.data(), g_const.data(), O_zero.matrix_view(),
-                                 core::ConstMatrixView{}, 16, it == 0, 0.0, 0.0);
+        uopt.step_from_subsample(th.data(), g_const.data(), O_zero.matrix_view(), core::ConstMatrixView{}, 16, it == 0,
+                                 0.0, 0.0);
       }
       // Stationary velocity on ker(A_r) (`O_sub == 0`): exact `M^{-1} g = 0.25 / 0.01 = 25.0`!
       REQUIRE_NEAR(uopt.state().velocity[0], 25.0, 1.0e-7, "EK-SPRING UnitEma exact unit gain G(0)=1");
@@ -1165,8 +1165,7 @@ void test_ekspring_traps_and_sign_invariance() {
   {
     KfacConfig def_kc;
     EkSpringConfig def_ek;
-    REQUIRE_TRUE(!def_kc.center_diag && !def_ek.center_diag &&
-                     def_ek.ekfac_mode == EkfacMode::TraceMatched &&
+    REQUIRE_TRUE(!def_kc.center_diag && !def_ek.center_diag && def_ek.ekfac_mode == EkfacMode::TraceMatched &&
                      std::abs(def_ek.centered_shrink_tau - 0.15) < 1e-12,
                  "Optimizer O1/O2 defaults preserve strict legacy behavior");
 
@@ -1203,8 +1202,10 @@ void test_ekspring_traps_and_sign_invariance() {
         e->accumulate_dense(0, X0.matrix_view().row_slice(2 * b, 2), true, dY0.matrix_view().row_slice(2 * b, 2));
         e->accumulate_diagonal(1, d_ss.matrix_view().row_ptr(b), nullptr, 16);
         e->accumulate_dense(2, X2.matrix_view().row_slice(b, 1), false, dY2.matrix_view().row_slice(b, 1));
-        e->accumulate_qmc_blocked_dense(3, 0, ae0.matrix_view().row_slice(2 * b, 2), du0.matrix_view().row_slice(2 * b, 2));
-        e->accumulate_qmc_blocked_dense(3, 1, ae1.matrix_view().row_slice(2 * b, 2), du1.matrix_view().row_slice(2 * b, 2));
+        e->accumulate_qmc_blocked_dense(3, 0, ae0.matrix_view().row_slice(2 * b, 2),
+                                        du0.matrix_view().row_slice(2 * b, 2));
+        e->accumulate_qmc_blocked_dense(3, 1, ae1.matrix_view().row_slice(2 * b, 2),
+                                        du1.matrix_view().row_slice(2 * b, 2));
         e->accumulate_diagonal(4, d_jd.matrix_view().row_ptr(b), nullptr, 10);
       }
     }
@@ -1215,14 +1216,16 @@ void test_ekspring_traps_and_sign_invariance() {
     // Check exact `unc - cen == 2 * mean^2` on Diagonal & ScaleShift blocks:
     for (std::size_t i = 0; i < 16; ++i) {
       double mu = 0.0;
-      for (std::size_t b = 0; b < B5; ++b) mu += d_ss(b, i);
+      for (std::size_t b = 0; b < B5; ++b)
+        mu += d_ss(b, i);
       mu /= static_cast<double>(B5);
       const double diff = est_unc.factor_diag(1).data()[i] - est_cen.factor_diag(1).data()[i];
       REQUIRE_NEAR(diff, 2.0 * mu * mu, 1e-12, "ScaleShift center_diag subtracts exact 2*E[O]^2");
     }
     for (std::size_t i = 0; i < 10; ++i) {
       double mu = 0.0;
-      for (std::size_t b = 0; b < B5; ++b) mu += d_jd(b, i);
+      for (std::size_t b = 0; b < B5; ++b)
+        mu += d_jd(b, i);
       mu /= static_cast<double>(B5);
       const double diff = est_unc.factor_diag(4).data()[i] - est_cen.factor_diag(4).data()[i];
       REQUIRE_NEAR(diff, 2.0 * mu * mu, 1e-12, "Diagonal center_diag subtracts exact 2*E[O]^2");
@@ -1245,9 +1248,9 @@ void test_ekspring_traps_and_sign_invariance() {
     // Kronecker blocks preserve `tr(cal) == tr(ek_hat)`; diagonal blocks keep `ek_hat` (uncentered)
     // or blend `0.5*ek_hat + 0.5*(0.5*kf)` (centered); uncovered tail keeps `ek_hat`:
     for (const auto& m : blks) {
-      const bool is_kron = (m.kfac_type == ParamBlockType::DenseKronecker ||
-                            m.kfac_type == ParamBlockType::RepeatedDenseKronecker ||
-                            m.kfac_type == ParamBlockType::QmcBlockedDense);
+      const bool is_kron =
+          (m.kfac_type == ParamBlockType::DenseKronecker || m.kfac_type == ParamBlockType::RepeatedDenseKronecker ||
+           m.kfac_type == ParamBlockType::QmcBlockedDense);
       if (is_kron) {
         double tr_e = 0.0, tr_cu = 0.0, tr_cc = 0.0;
         for (std::size_t k = 0; k < m.size; ++k) {
@@ -1277,9 +1280,9 @@ void test_ekspring_traps_and_sign_invariance() {
     est_cen.compute_pi_damping_cross(kd_cen.data(), id_w, mc_raw.data(), false);
     est_cen.compute_pi_damping_cross(kd_cen.data(), id_w, mc_cen.data(), true);
     for (const auto& m : blks) {
-      const bool is_kron = (m.kfac_type == ParamBlockType::DenseKronecker ||
-                            m.kfac_type == ParamBlockType::RepeatedDenseKronecker ||
-                            m.kfac_type == ParamBlockType::QmcBlockedDense);
+      const bool is_kron =
+          (m.kfac_type == ParamBlockType::DenseKronecker || m.kfac_type == ParamBlockType::RepeatedDenseKronecker ||
+           m.kfac_type == ParamBlockType::QmcBlockedDense);
       double tr_k = 0.0, tr_e = 0.0;
       for (std::size_t k = 0; k < m.size; ++k) {
         tr_k += kd_cen[m.offset + k];
@@ -1303,11 +1306,25 @@ void test_ekspring_traps_and_sign_invariance() {
 void test_config_checkpoint_and_stats() {
   // 8a. Verify all 19 named presets build & validate cleanly:
   const std::vector<std::string> names = {
-      "atom", "diatomic", "ch4", "nh3", "c2h4", "hcl", "h4", "hn",
-      "organic", "heg", "li_excited", "li_wqmc",
-      "excited/presets", "excited/atoms", "excited/carbon_dimer",
-      "excited/twisted_ethylene", "excited/double_excitation",
-      "excited/benzene", "excited/oscillator",
+      "atom",
+      "diatomic",
+      "ch4",
+      "nh3",
+      "c2h4",
+      "hcl",
+      "h4",
+      "hn",
+      "organic",
+      "heg",
+      "li_excited",
+      "li_wqmc",
+      "excited/presets",
+      "excited/atoms",
+      "excited/carbon_dimer",
+      "excited/twisted_ethylene",
+      "excited/double_excitation",
+      "excited/benzene",
+      "excited/oscillator",
   };
   for (const auto& nm : names) {
     FermiNetConfig c = presets::make_by_name(nm);
@@ -1316,21 +1333,15 @@ void test_config_checkpoint_and_stats() {
 
   // 8b. JSON round-trip + CLI dotted-key overrides:
   FermiNetConfig cfg = presets::make_ch4();
-  REQUIRE_TRUE(cfg.network.nodusformer.heads_dim == 64 &&
-                   cfg.network.nodusformer.qk_dim == 64 &&
-                   cfg.network.nodusformer.lowrank_rank == 32 &&
-                   cfg.network.nodusformer.attn_mode == "dense_v" &&
+  REQUIRE_TRUE(cfg.network.nodusformer.heads_dim == 64 && cfg.network.nodusformer.qk_dim == 64 &&
+                   cfg.network.nodusformer.lowrank_rank == 32 && cfg.network.nodusformer.attn_mode == "dense_v" &&
                    !cfg.network.nodusformer.dense_steps.has_value() &&
-                   cfg.network.nodusformer.pair_rbf_profile == "legacy" &&
-                   !cfg.network.nodusformer.use_l0_residual &&
-                   !cfg.network.nodusformer.use_mb_jastrow &&
-                   cfg.network.nodusformer.mb_jastrow_hidden_dim == 48 &&
-                   !cfg.optim.kfac.center_diag &&
-                   !cfg.optim.ekspring.center_diag &&
+                   cfg.network.nodusformer.pair_rbf_profile == "legacy" && !cfg.network.nodusformer.use_l0_residual &&
+                   !cfg.network.nodusformer.use_mb_jastrow && cfg.network.nodusformer.mb_jastrow_hidden_dim == 48 &&
+                   !cfg.optim.kfac.center_diag && !cfg.optim.ekspring.center_diag &&
                    cfg.optim.ekspring.ekfac_mode == EkfacMode::TraceMatched &&
                    std::abs(cfg.optim.ekspring.centered_shrink_tau - 0.15) < 1e-12 &&
-                   cfg.pretrain.optimizer == "adam" &&
-                   std::abs(cfg.pretrain.lr - 3.0e-4) < 1e-12,
+                   cfg.pretrain.optimizer == "adam" && std::abs(cfg.pretrain.lr - 3.0e-4) < 1e-12,
                "NodusFormer v2 & optimizer/pretrain defaults preserve strict legacy behavior");
   REQUIRE_TRUE(std::abs(cfg.optim.lr.delay - 100000.0) < 1e-12 &&
                    std::abs(cfg.optim.kfac.lr.delay - 100000.0) < 1e-12 &&
@@ -1356,14 +1367,10 @@ void test_config_checkpoint_and_stats() {
   cfg.apply_cli_override("--config.batch_size=512");
   const std::string js = cfg.to_json();
   const FermiNetConfig cfg2 = FermiNetConfig::from_json(js);
-  REQUIRE_TRUE(cfg2.batch_size == 512 &&
-                   cfg2.optim.optimizer == "spring" &&
-                   cfg2.optim.spring.rnc.order == 3 &&
+  REQUIRE_TRUE(cfg2.batch_size == 512 && cfg2.optim.optimizer == "spring" && cfg2.optim.spring.rnc.order == 3 &&
                    cfg2.optim.ekspring.ekfac_mode == EkfacMode::FloorKfac &&
-                   std::abs(cfg2.optim.ekspring.oos_fs_scale - 1.8) < 1e-12 &&
-                   cfg2.mcmc.kernel == "unr_ghmc" &&
-                   std::abs(cfg2.mcmc.momentum_persistence - 0.72) < 1e-12 &&
-                   cfg2.mcmc.metric_drift &&
+                   std::abs(cfg2.optim.ekspring.oos_fs_scale - 1.8) < 1e-12 && cfg2.mcmc.kernel == "unr_ghmc" &&
+                   std::abs(cfg2.mcmc.momentum_persistence - 0.72) < 1e-12 && cfg2.mcmc.metric_drift &&
                    cfg2.system.molecule.size() == 5,
                "FermiNetConfig JSON round-trip");
 
@@ -1399,17 +1406,13 @@ void test_config_checkpoint_and_stats() {
     v2.validate(1);
     const FermiNetConfig v2_rt = FermiNetConfig::from_json(v2.to_json());
     v2_rt.validate(1);
-    REQUIRE_TRUE(v2_rt.network.nodusformer.pair_rbf_profile == "core_resolved" &&
-                     v2_rt.network.nodusformer.use_l0_residual &&
-                     v2_rt.network.nodusformer.use_mb_jastrow &&
-                     v2_rt.network.nodusformer.mb_jastrow_hidden_dim == 64 &&
-                     v2_rt.optim.kfac.center_diag &&
-                     v2_rt.optim.ekspring.ekfac_mode == EkfacMode::CenteredShrink &&
-                     std::abs(v2_rt.optim.ekspring.centered_shrink_tau - 0.25) < 1e-12 &&
-                     v2_rt.optim.ekspring.center_diag &&
-                     v2_rt.pretrain.optimizer == "lamb" &&
-                     std::abs(v2_rt.pretrain.lr - 2e-3) < 1e-12,
-                 "NodusFormer v2 + O1/O2 + pretrain JSON round-trip");
+    REQUIRE_TRUE(
+        v2_rt.network.nodusformer.pair_rbf_profile == "core_resolved" && v2_rt.network.nodusformer.use_l0_residual &&
+            v2_rt.network.nodusformer.use_mb_jastrow && v2_rt.network.nodusformer.mb_jastrow_hidden_dim == 64 &&
+            v2_rt.optim.kfac.center_diag && v2_rt.optim.ekspring.ekfac_mode == EkfacMode::CenteredShrink &&
+            std::abs(v2_rt.optim.ekspring.centered_shrink_tau - 0.25) < 1e-12 && v2_rt.optim.ekspring.center_diag &&
+            v2_rt.pretrain.optimizer == "lamb" && std::abs(v2_rt.pretrain.lr - 2e-3) < 1e-12,
+        "NodusFormer v2 + O1/O2 + pretrain JSON round-trip");
 
     auto expect_bad = [&](FermiNetConfig bad, const char* msg) {
       bool threw = false;
@@ -1420,12 +1423,36 @@ void test_config_checkpoint_and_stats() {
       }
       REQUIRE_TRUE(threw, msg);
     };
-    { auto b = v2_rt; b.network.nodusformer.pair_rbf_profile = "bad"; expect_bad(b, "invalid pair_rbf_profile"); }
-    { auto b = v2_rt; b.network.nodusformer.mb_jastrow_hidden_dim = 0; expect_bad(b, "mb_jastrow_hidden_dim < 1"); }
-    { auto b = v2_rt; b.optim.ekspring.centered_shrink_tau = -0.1; expect_bad(b, "centered_shrink_tau < 0"); }
-    { auto b = v2_rt; b.optim.ekspring.centered_shrink_tau = 1.2; expect_bad(b, "centered_shrink_tau > 1"); }
-    { auto b = v2_rt; b.pretrain.optimizer = "sgd"; expect_bad(b, "invalid pretrain.optimizer"); }
-    { auto b = v2_rt; b.pretrain.lr = 0.0; expect_bad(b, "pretrain.lr <= 0"); }
+    {
+      auto b = v2_rt;
+      b.network.nodusformer.pair_rbf_profile = "bad";
+      expect_bad(b, "invalid pair_rbf_profile");
+    }
+    {
+      auto b = v2_rt;
+      b.network.nodusformer.mb_jastrow_hidden_dim = 0;
+      expect_bad(b, "mb_jastrow_hidden_dim < 1");
+    }
+    {
+      auto b = v2_rt;
+      b.optim.ekspring.centered_shrink_tau = -0.1;
+      expect_bad(b, "centered_shrink_tau < 0");
+    }
+    {
+      auto b = v2_rt;
+      b.optim.ekspring.centered_shrink_tau = 1.2;
+      expect_bad(b, "centered_shrink_tau > 1");
+    }
+    {
+      auto b = v2_rt;
+      b.pretrain.optimizer = "sgd";
+      expect_bad(b, "invalid pretrain.optimizer");
+    }
+    {
+      auto b = v2_rt;
+      b.pretrain.lr = 0.0;
+      expect_bad(b, "pretrain.lr <= 0");
+    }
   }
 
   // 8b-2. Compact NodusFormer profile keeps the legacy preset unchanged while
@@ -1434,11 +1461,10 @@ void test_config_checkpoint_and_stats() {
     FermiNetConfig compact = presets::make_ch4();
     presets::apply_nodusformer_compact_preset(compact);
     const auto& nf = compact.network.nodusformer;
-    REQUIRE_TRUE(compact.network.network_type == "nodusformer" && nf.heads_dim == 16 &&
-                     nf.qk_dim == 8 && nf.lowrank_rank == 16 && nf.attn_mode == "dense_q" &&
-                     nf.dense_steps.has_value() && *nf.dense_steps == std::vector<int>({1, 3}) &&
-                     nf.use_l0_residual && nf.use_mb_jastrow && nf.normalize_envelope_pi &&
-                     nf.normalize_lowrank_heads && nf.zora_envelope_init &&
+    REQUIRE_TRUE(compact.network.network_type == "nodusformer" && nf.heads_dim == 16 && nf.qk_dim == 8 &&
+                     nf.lowrank_rank == 16 && nf.attn_mode == "dense_q" && nf.dense_steps.has_value() &&
+                     *nf.dense_steps == std::vector<int>({1, 3}) && nf.use_l0_residual && nf.use_mb_jastrow &&
+                     nf.normalize_envelope_pi && nf.normalize_lowrank_heads && nf.zora_envelope_init &&
                      compact.pretrain.optimizer == "lamb",
                  "apply_nodusformer_compact_preset defaults");
     compact.validate(1);
@@ -1452,10 +1478,26 @@ void test_config_checkpoint_and_stats() {
       }
       REQUIRE_TRUE(threw, msg);
     };
-    { auto b = compact; b.network.nodusformer.embed_dim = 0; expect_bad_nodus(b, "NodusFormer embed_dim < 1"); }
-    { auto b = compact; b.network.nodusformer.mlp_hidden_dims = {0}; expect_bad_nodus(b, "NodusFormer MLP width < 1"); }
-    { auto b = compact; b.network.nodusformer.pair_jastrow_r0 = std::numeric_limits<double>::quiet_NaN(); expect_bad_nodus(b, "NodusFormer non-finite pair_jastrow_r0"); }
-    { auto b = compact; b.network.nodusformer.pair_jastrow_scale = std::numeric_limits<double>::infinity(); expect_bad_nodus(b, "NodusFormer non-finite pair_jastrow_scale"); }
+    {
+      auto b = compact;
+      b.network.nodusformer.embed_dim = 0;
+      expect_bad_nodus(b, "NodusFormer embed_dim < 1");
+    }
+    {
+      auto b = compact;
+      b.network.nodusformer.mlp_hidden_dims = {0};
+      expect_bad_nodus(b, "NodusFormer MLP width < 1");
+    }
+    {
+      auto b = compact;
+      b.network.nodusformer.pair_jastrow_r0 = std::numeric_limits<double>::quiet_NaN();
+      expect_bad_nodus(b, "NodusFormer non-finite pair_jastrow_r0");
+    }
+    {
+      auto b = compact;
+      b.network.nodusformer.pair_jastrow_scale = std::numeric_limits<double>::infinity();
+      expect_bad_nodus(b, "NodusFormer non-finite pair_jastrow_scale");
+    }
   }
 
   // 8b-2b. Thin-1e / fat-many-body NodusFormer v2 S1 & S2 architecture presets:
@@ -1467,25 +1509,17 @@ void test_config_checkpoint_and_stats() {
     presets::apply_nodusformer_s1_preset(s1);
     s1.validate(1);
     const auto& nf1 = s1.network.nodusformer;
-    REQUIRE_TRUE(s1.network.network_type == "nodusformer" &&
-                     s1.network.determinants == 16 && s1.network.full_det &&
-                     s1.network.bias_orbitals && s1.network.rescale_inputs &&
-                     s1.network.envelope == "isotropic" && s1.network.jastrow == "simple_ee" &&
-                     nf1.num_layers == 4 && nf1.embed_dim == 48 &&
-                     nf1.mlp_hidden_dims == std::vector<int>({48}) &&
-                     nf1.num_heads == 4 && nf1.heads_dim == 16 && nf1.qk_dim == 16 &&
-                     nf1.lowrank_rank == 32 && nf1.dense_steps.has_value() &&
-                     *nf1.dense_steps == std::vector<int>({1, 2, 3}) &&
-                     nf1.attn_mode == "dense_v" && nf1.use_attn_out_proj &&
-                     !nf1.use_det_weights &&
-                     std::abs(nf1.envelope_sigma_min - 0.05) < 1e-12 &&
+    REQUIRE_TRUE(s1.network.network_type == "nodusformer" && s1.network.determinants == 16 && s1.network.full_det &&
+                     s1.network.bias_orbitals && s1.network.rescale_inputs && s1.network.envelope == "isotropic" &&
+                     s1.network.jastrow == "simple_ee" && nf1.num_layers == 4 && nf1.embed_dim == 48 &&
+                     nf1.mlp_hidden_dims == std::vector<int>({48}) && nf1.num_heads == 4 && nf1.heads_dim == 16 &&
+                     nf1.qk_dim == 16 && nf1.lowrank_rank == 32 && nf1.dense_steps.has_value() &&
+                     *nf1.dense_steps == std::vector<int>({1, 2, 3}) && nf1.attn_mode == "dense_v" &&
+                     nf1.use_attn_out_proj && !nf1.use_det_weights && std::abs(nf1.envelope_sigma_min - 0.05) < 1e-12 &&
                      nf1.use_neural_pair_jastrow && nf1.pair_jastrow_ctx_dim == 16 &&
-                     nf1.pair_jastrow_hidden_dim == 48 &&
-                     std::abs(nf1.pair_jastrow_scale - 0.5) < 1e-12 &&
-                     nf1.pair_rbf_profile == "core_resolved" &&
-                     nf1.use_l0_residual && nf1.use_mb_jastrow &&
-                     nf1.mb_jastrow_hidden_dim == 48 &&
-                     s1.optim.optimizer == "lifecycle_ekspring" &&
+                     nf1.pair_jastrow_hidden_dim == 48 && std::abs(nf1.pair_jastrow_scale - 0.5) < 1e-12 &&
+                     nf1.pair_rbf_profile == "core_resolved" && nf1.use_l0_residual && nf1.use_mb_jastrow &&
+                     nf1.mb_jastrow_hidden_dim == 48 && s1.optim.optimizer == "lifecycle_ekspring" &&
                      s1.mcmc.kernel == "unr_ghmc" && s1.batch_size == 4096,
                  "apply_nodusformer_s1_preset fields and non-network preservation");
     const FermiNetConfig s1_rt = FermiNetConfig::from_json(s1.to_json());
@@ -1499,13 +1533,10 @@ void test_config_checkpoint_and_stats() {
     s2.validate(1);
     const auto& nf2 = s2.network.nodusformer;
     REQUIRE_TRUE(s2.network.determinants == 24 && nf2.embed_dim == 64 &&
-                     nf2.mlp_hidden_dims == std::vector<int>({64}) &&
-                     nf2.num_heads == 4 && nf2.heads_dim == 24 && nf2.qk_dim == 16 &&
-                     nf2.lowrank_rank == 32 && nf2.attn_mode == "dense_v" &&
-                     nf2.use_attn_out_proj && nf2.pair_jastrow_hidden_dim == 48 &&
-                     nf2.mb_jastrow_hidden_dim == 48 &&
-                     !nf2.normalize_envelope_pi && !nf2.normalize_lowrank_heads &&
-                     !nf2.zora_envelope_init,
+                     nf2.mlp_hidden_dims == std::vector<int>({64}) && nf2.num_heads == 4 && nf2.heads_dim == 24 &&
+                     nf2.qk_dim == 16 && nf2.lowrank_rank == 32 && nf2.attn_mode == "dense_v" &&
+                     nf2.use_attn_out_proj && nf2.pair_jastrow_hidden_dim == 48 && nf2.mb_jastrow_hidden_dim == 48 &&
+                     !nf2.normalize_envelope_pi && !nf2.normalize_lowrank_heads && !nf2.zora_envelope_init,
                  "apply_nodusformer_s2_preset fields and clean reset");
 
     // Tier dispatcher, aliases, hyphen/case normalization, and wide/hybrid variants.
@@ -1519,16 +1550,14 @@ void test_config_checkpoint_and_stats() {
     FermiNetConfig s1_hyb = presets::make_ch4();
     presets::apply_nodusformer_tier_preset(s1_hyb, "s1-hybrid");
     s1_hyb.validate(1);
-    REQUIRE_TRUE(s1_hyb.network.nodusformer.attn_mode == "hybrid" &&
-                     s1_hyb.network.nodusformer.embed_dim == 48 &&
+    REQUIRE_TRUE(s1_hyb.network.nodusformer.attn_mode == "hybrid" && s1_hyb.network.nodusformer.embed_dim == 48 &&
                      s1_hyb.network.nodusformer.heads_dim == 16,
                  "s1_hybrid tier preset");
 
     FermiNetConfig s2_hyb = presets::make_ch4();
     presets::apply_nodusformer_tier_preset(s2_hyb, "s2_hyb96");
     s2_hyb.validate(1);
-    REQUIRE_TRUE(s2_hyb.network.nodusformer.attn_mode == "hybrid" &&
-                     s2_hyb.network.determinants == 24 &&
+    REQUIRE_TRUE(s2_hyb.network.nodusformer.attn_mode == "hybrid" && s2_hyb.network.determinants == 24 &&
                      s2_hyb.network.nodusformer.heads_dim == 24,
                  "s2_hybrid tier preset");
 
@@ -1536,8 +1565,7 @@ void test_config_checkpoint_and_stats() {
     presets::apply_nodusformer_tier_preset(s2_w, "s2-wide");
     s2_w.validate(1);
     REQUIRE_TRUE(s2_w.network.determinants == 24 && s2_w.network.nodusformer.embed_dim == 64 &&
-                     s2_w.network.nodusformer.heads_dim == 32 &&
-                     s2_w.network.nodusformer.attn_mode == "dense_v" &&
+                     s2_w.network.nodusformer.heads_dim == 32 && s2_w.network.nodusformer.attn_mode == "dense_v" &&
                      s2_w.network.nodusformer.pair_jastrow_hidden_dim == 64 &&
                      s2_w.network.nodusformer.mb_jastrow_hidden_dim == 64,
                  "s2_wide tier preset");
@@ -1545,8 +1573,7 @@ void test_config_checkpoint_and_stats() {
     FermiNetConfig s2_wh = presets::make_ch4();
     presets::apply_nodusformer_tier_preset(s2_wh, "S2_HYB128");
     s2_wh.validate(1);
-    REQUIRE_TRUE(s2_wh.network.nodusformer.attn_mode == "hybrid" &&
-                     s2_wh.network.nodusformer.heads_dim == 32 &&
+    REQUIRE_TRUE(s2_wh.network.nodusformer.attn_mode == "hybrid" && s2_wh.network.nodusformer.heads_dim == 32 &&
                      s2_wh.network.nodusformer.mb_jastrow_hidden_dim == 64,
                  "s2_wide_hybrid tier preset");
 
@@ -1563,8 +1590,8 @@ void test_config_checkpoint_and_stats() {
   {
     FermiNetConfig fir = presets::make_ch4();
     presets::apply_fir_nodusformer_preset(fir);
-    REQUIRE_TRUE(fir.network.network_type == "fir_nodusformer" && fir.network.full_det &&
-                     fir.network.rescale_inputs && fir.network.jastrow == "simple_ee",
+    REQUIRE_TRUE(fir.network.network_type == "fir_nodusformer" && fir.network.full_det && fir.network.rescale_inputs &&
+                     fir.network.jastrow == "simple_ee",
                  "apply_fir_nodusformer_preset defaults");
     fir.validate(1);
 
@@ -1731,14 +1758,16 @@ void test_config_checkpoint_and_stats() {
     pay.step = 42;
     pay.mcmc_width = 0.035;
     pay.positions = core::Tensor<double>({8, 12}, false);
-    for (std::size_t i = 0; i < pay.positions.size(); ++i) pay.positions[i] = static_cast<double>(i);
+    for (std::size_t i = 0; i < pay.positions.size(); ++i)
+      pay.positions[i] = static_cast<double>(i);
     pay.spins = core::Tensor<double>({8, 4}, false);
     pay.spins.fill(1.0);
     pay.params = {1.5, -2.5, 3.5, 4.5};
     pay.optimizer_type = "kfac";
     pay.sampler_kernel = "rwmh";
     core::Tensor<double> vel({4}, false);
-    for (int i = 0; i < 4; ++i) vel[i] = 0.1 * (i + 1);
+    for (int i = 0; i < 4; ++i)
+      vel[i] = 0.1 * (i + 1);
     pay.opt_tensors["velocity"] = vel;
 
     const std::string ckpt_file = format_checkpoint_filename(tmp_dir, 42);
@@ -1749,17 +1778,16 @@ void test_config_checkpoint_and_stats() {
 
     // Same optimizer + same sampler + batch_size=8 -> compatible == true, `t_init == 43`:
     const RestoreOutcome r_same = load_checkpoint_npz(found, 8, "kfac", 4, "rwmh");
-    REQUIRE_TRUE(r_same.restored && r_same.t_init == 43 && r_same.opt_state_compatible &&
-                     r_same.sampler_compatible && r_same.payload.sampler_kernel == "rwmh",
+    REQUIRE_TRUE(r_same.restored && r_same.t_init == 43 && r_same.opt_state_compatible && r_same.sampler_compatible &&
+                     r_same.payload.sampler_kernel == "rwmh",
                  "Checkpoint same-optimizer same-sampler restore");
     REQUIRE_NEAR(r_same.payload.mcmc_width, 0.035, 1.0e-15, "Restored mcmc_width");
-    REQUIRE_TRUE(max_abs_diff(r_same.payload.params.data(), pay.params.data(), 4) == 0.0,
-                 "Restored params exact");
+    REQUIRE_TRUE(max_abs_diff(r_same.payload.params.data(), pay.params.data(), 4) == 0.0, "Restored params exact");
 
     // Cross-optimizer (`kfac -> spring`) + cross-sampler (`rwmh -> unr_ghmc`) + walker tiling (`8 -> 12`):
     const RestoreOutcome r_cross = load_checkpoint_npz(found, 12, "spring", 4, "unr_ghmc");
-    REQUIRE_TRUE(r_cross.restored && !r_cross.opt_state_compatible &&
-                     !r_cross.sampler_compatible && r_cross.payload.positions.dim(0) == 12,
+    REQUIRE_TRUE(r_cross.restored && !r_cross.opt_state_compatible && !r_cross.sampler_compatible &&
+                     r_cross.payload.positions.dim(0) == 12,
                  "Checkpoint cross-optimizer + cross-sampler warmstart + batch tiling");
 
     // Config keys for restore burn-in & curvature warmup round-trip via JSON:
@@ -1779,8 +1807,7 @@ void test_config_checkpoint_and_stats() {
     rcfg.apply_cli_override("optim.ekspring.norm_constraint_anneal_steps=4567");
     const auto rcfg3 = FermiNetConfig::from_json(rcfg.to_json());
     REQUIRE_TRUE(rcfg3.optim.ekspring.momentum_gain_mode == MomentumGainMode::Calibrated &&
-                     rcfg3.optim.ekspring.anti_windup_factor == 0.75 &&
-                     rcfg3.optim.ekspring.cov_warmup_steps == 17 &&
+                     rcfg3.optim.ekspring.anti_windup_factor == 0.75 && rcfg3.optim.ekspring.cov_warmup_steps == 17 &&
                      rcfg3.optim.ekspring.momentum.mu_init == 0.35 &&
                      rcfg3.optim.ekspring.momentum.warmup_steps == 123 &&
                      rcfg3.optim.ekspring.norm_anneal.anneal_steps == 4567,
@@ -1800,8 +1827,7 @@ void test_config_checkpoint_and_stats() {
     std::vector<std::uint8_t> nbytes(nsz);
     nfs.read(reinterpret_cast<char*>(nbytes.data()), static_cast<std::streamsize>(nsz));
     const core::Tensor<double> loaded_mat = decode_npy_to_f64(nbytes.data(), nsz);
-    REQUIRE_TRUE(loaded_mat.rank() == 3 && loaded_mat.dim(0) == 2 &&
-                     loaded_mat.dim(1) == 2 && loaded_mat.dim(2) == 2,
+    REQUIRE_TRUE(loaded_mat.rank() == 3 && loaded_mat.dim(0) == 2 && loaded_mat.dim(1) == 2 && loaded_mat.dim(2) == 2,
                  "NpyStreamAppender shape (2, 2, 2)");
     REQUIRE_NEAR(loaded_mat(1, 1, 1), 2.1, 1.0e-15, "NpyStreamAppender value");
 
@@ -1823,7 +1849,8 @@ void test_config_checkpoint_and_stats() {
   {
     EwStats ew(0.1);
     const double xs[5] = {-7.0, -7.5, -7.4, -7.48, -7.47};
-    for (double x : xs) ew.update(x);
+    for (double x : xs)
+      ew.update(x);
     // Explicit step-by-step reference:
     double m = xs[0], s = 0.0;
     for (int i = 1; i < 5; ++i) {
@@ -1871,10 +1898,8 @@ void bench_optimizers() {
   for (int i = 0; i < iters_small; ++i) {
     sopt.step(th.data(), prov_small, el0.data());
   }
-  const double us_small = std::chrono::duration<double, std::micro>(
-                              std::chrono::steady_clock::now() - t0)
-                              .count() /
-                          iters_small;
+  const double us_small =
+      std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters_small;
 
   // 2. Medium Production Scale (`B=256, P=32768`) P-SPRING linear algebra solve latency:
   const std::size_t B_med = 256;
@@ -1883,7 +1908,8 @@ void bench_optimizers() {
   core::Tensor<double> O_med({B_med, P_med}, false);
   rng.fill_normal(O_med.data(), O_med.size(), 0.0, 0.1);
   std::vector<double> el_med(B_med, -75.0), th_med(P_med, 0.01);
-  for (std::size_t i = 0; i < B_med; ++i) el_med[i] += 0.1 * rng.normal();
+  for (std::size_t i = 0; i < B_med; ++i)
+    el_med[i] += 0.1 * rng.normal();
 
   MatrixScoreProvider prov_med(O_med.matrix_view());
   SpringOptimizer sopt_med(scfg);
@@ -1895,10 +1921,8 @@ void bench_optimizers() {
   for (int i = 0; i < iters_med; ++i) {
     sopt_med.step(th_med.data(), prov_med, el_med.data());
   }
-  const double ms_med = std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - t1)
-                            .count() /
-                        iters_med;
+  const double ms_med =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count() / iters_med;
 
   // 3. Full Production Scale (`B=1024, P=31552`) P-SPRING linear algebra solve latency:
   const std::size_t B_lg = 1024;
@@ -1906,7 +1930,8 @@ void bench_optimizers() {
   core::Tensor<double> O_lg({B_lg, P_lg}, false);
   rng.fill_normal(O_lg.data(), O_lg.size(), 0.0, 0.1);
   std::vector<double> el_lg(B_lg, -2.9), th_lg(P_lg, 0.01);
-  for (std::size_t i = 0; i < B_lg; ++i) el_lg[i] += 0.1 * rng.normal();
+  for (std::size_t i = 0; i < B_lg; ++i)
+    el_lg[i] += 0.1 * rng.normal();
 
   MatrixScoreProvider prov_lg(O_lg.matrix_view());
   SpringOptimizer sopt_lg(scfg);
@@ -1918,21 +1943,25 @@ void bench_optimizers() {
   for (int i = 0; i < iters_lg; ++i) {
     sopt_lg.step(th_lg.data(), prov_lg, el_lg.data());
   }
-  const double ms_lg = std::chrono::duration<double, std::milli>(
-                           std::chrono::steady_clock::now() - t2)
-                           .count() /
-                       iters_lg;
+  const double ms_lg =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count() / iters_lg;
 
-  std::printf("  [Speed Benchmark]       P-SPRING solve: %.2f us (B=8, P=2282) | %.2f ms (B=256, P=32768) | %.2f ms (B=1024, P=31552)\n",
-              us_small, ms_med, ms_lg);
+  std::printf(
+      "  [Speed Benchmark]       P-SPRING solve: %.2f us (B=8, P=2282) | %.2f ms (B=256, P=32768) | %.2f ms (B=1024, "
+      "P=31552)\n",
+      us_small, ms_med, ms_lg);
 }
 
 void test_npy_and_npz_hardening() {
   // 1. Fortran-order 2x3 matrix decoding (`[[1, 2, 3], [4, 5, 6]]` stored col-major `[1,4,2,5,3,6]`):
   const std::string f_dict = "{'descr': '<f8', 'fortran_order': True, 'shape': (2, 3), }";
   std::vector<std::uint8_t> f_npy(128, static_cast<std::uint8_t>(' '));
-  f_npy[0] = 0x93; std::memcpy(f_npy.data() + 1, "NUMPY", 5);
-  f_npy[6] = 1; f_npy[7] = 0; f_npy[8] = 118; f_npy[9] = 0;
+  f_npy[0] = 0x93;
+  std::memcpy(f_npy.data() + 1, "NUMPY", 5);
+  f_npy[6] = 1;
+  f_npy[7] = 0;
+  f_npy[8] = 118;
+  f_npy[9] = 0;
   std::memcpy(f_npy.data() + 10, f_dict.data(), f_dict.size());
   f_npy[127] = '\n';
   const double col_major[6] = {1.0, 4.0, 2.0, 5.0, 3.0, 6.0};
@@ -1943,41 +1972,56 @@ void test_npy_and_npz_hardening() {
   unaligned_buf.insert(unaligned_buf.end(), f_npy.begin(), f_npy.end());
   const auto t_f = opt::decode_npy_to_f64(unaligned_buf.data() + 1, f_npy.size());
   REQUIRE_TRUE(t_f.rank() == 2 && t_f.dim(0) == 2 && t_f.dim(1) == 3, "Fortran .npy shape");
-  REQUIRE_TRUE(t_f(0, 0) == 1.0 && t_f(0, 1) == 2.0 && t_f(0, 2) == 3.0 &&
-               t_f(1, 0) == 4.0 && t_f(1, 1) == 5.0 && t_f(1, 2) == 6.0,
+  REQUIRE_TRUE(t_f(0, 0) == 1.0 && t_f(0, 1) == 2.0 && t_f(0, 2) == 3.0 && t_f(1, 0) == 4.0 && t_f(1, 1) == 5.0 &&
+                   t_f(1, 2) == 6.0,
                "Fortran .npy col-major -> row-major transpose");
 
   // 2. Unaligned `<i8` decoding:
   const std::string i8_dict = "{'descr': '<i8', 'fortran_order': False, 'shape': (3,), }";
   std::vector<std::uint8_t> i8_npy(129, static_cast<std::uint8_t>(' '));
   i8_npy[0] = 0xAB;
-  i8_npy[1] = 0x93; std::memcpy(i8_npy.data() + 2, "NUMPY", 5);
-  i8_npy[7] = 1; i8_npy[8] = 0; i8_npy[9] = 118; i8_npy[10] = 0;
+  i8_npy[1] = 0x93;
+  std::memcpy(i8_npy.data() + 2, "NUMPY", 5);
+  i8_npy[7] = 1;
+  i8_npy[8] = 0;
+  i8_npy[9] = 118;
+  i8_npy[10] = 0;
   std::memcpy(i8_npy.data() + 11, i8_dict.data(), i8_dict.size());
   i8_npy[128] = '\n';
   const std::int64_t ivals[3] = {-7, 0, 42};
   const auto* ibytes = reinterpret_cast<const std::uint8_t*>(ivals);
   i8_npy.insert(i8_npy.end(), ibytes, ibytes + sizeof(ivals));
   const auto t_i8 = opt::decode_npy_to_f64(i8_npy.data() + 1, i8_npy.size() - 1);
-  REQUIRE_TRUE(t_i8.size() == 3 && t_i8[0] == -7.0 && t_i8[1] == 0.0 && t_i8[2] == 42.0,
-               "Unaligned <i8 .npy decode");
+  REQUIRE_TRUE(t_i8.size() == 3 && t_i8[0] == -7.0 && t_i8[1] == 0.0 && t_i8[2] == 42.0, "Unaligned <i8 .npy decode");
 
   // 3. Big-endian `>f8` and rank > 6 must throw cleanly:
   std::vector<std::uint8_t> be_npy = f_npy;
   const std::string be_dict = "{'descr': '>f8', 'fortran_order': False, 'shape': (2, 3), }";
   std::memcpy(be_npy.data() + 10, be_dict.data(), be_dict.size());
   bool threw_be = false;
-  try { (void)opt::decode_npy_to_f64(be_npy.data(), be_npy.size()); } catch (...) { threw_be = true; }
+  try {
+    (void)opt::decode_npy_to_f64(be_npy.data(), be_npy.size());
+  } catch (...) {
+    threw_be = true;
+  }
   REQUIRE_TRUE(threw_be, "Big-endian .npy rejected");
 
   std::vector<std::uint8_t> r7_npy(128, static_cast<std::uint8_t>(' '));
-  r7_npy[0] = 0x93; std::memcpy(r7_npy.data() + 1, "NUMPY", 5);
-  r7_npy[6] = 1; r7_npy[7] = 0; r7_npy[8] = 118; r7_npy[9] = 0;
+  r7_npy[0] = 0x93;
+  std::memcpy(r7_npy.data() + 1, "NUMPY", 5);
+  r7_npy[6] = 1;
+  r7_npy[7] = 0;
+  r7_npy[8] = 118;
+  r7_npy[9] = 0;
   const std::string r7_dict = "{'descr': '<f8', 'fortran_order': False, 'shape': (1,1,1,1,1,1,1), }";
   std::memcpy(r7_npy.data() + 10, r7_dict.data(), r7_dict.size());
   r7_npy[127] = '\n';
   bool threw_r7 = false;
-  try { (void)opt::decode_npy_to_f64(r7_npy.data(), r7_npy.size()); } catch (...) { threw_r7 = true; }
+  try {
+    (void)opt::decode_npy_to_f64(r7_npy.data(), r7_npy.size());
+  } catch (...) {
+    threw_r7 = true;
+  }
   REQUIRE_TRUE(threw_r7, "Rank > 6 .npy rejected");
 
   // 4. Corrupt `.npz` with oversized central-directory `fn_len` must throw without OOB read:
@@ -1992,10 +2036,8 @@ void test_npy_and_npz_hardening() {
     ifs.seekg(0);
     ifs.read(raw.data(), static_cast<std::streamsize>(raw.size()));
     for (std::size_t i = 0; i + 46 <= raw.size(); ++i) {
-      if (static_cast<unsigned char>(raw[i]) == 0x50 &&
-          static_cast<unsigned char>(raw[i + 1]) == 0x4B &&
-          static_cast<unsigned char>(raw[i + 2]) == 0x01 &&
-          static_cast<unsigned char>(raw[i + 3]) == 0x02) {
+      if (static_cast<unsigned char>(raw[i]) == 0x50 && static_cast<unsigned char>(raw[i + 1]) == 0x4B &&
+          static_cast<unsigned char>(raw[i + 2]) == 0x01 && static_cast<unsigned char>(raw[i + 3]) == 0x02) {
         raw[i + 28] = static_cast<char>(0xFF);
         raw[i + 29] = static_cast<char>(0xFF);
         break;
@@ -2018,10 +2060,12 @@ void test_npy_and_npz_hardening() {
   core::Tensor<double> m1({1, 1}), inv1({1, 1});
   m1(0, 0) = qnan;
   const auto r1 = core::linalg::slogdet_and_inv(m1.matrix_view(), inv1.matrix_view());
-  REQUIRE_TRUE(r1.info < 0 && std::isnan(r1.sign) && std::isnan(r1.logabsdet),
-               "slogdet_and_inv N=1 NaN detected");
+  REQUIRE_TRUE(r1.info < 0 && std::isnan(r1.sign) && std::isnan(r1.logabsdet), "slogdet_and_inv N=1 NaN detected");
   core::Tensor<double> m2({2, 2}), inv2({2, 2});
-  m2(0, 0) = 1.0; m2(0, 1) = qnan; m2(1, 0) = 0.0; m2(1, 1) = 1.0;
+  m2(0, 0) = 1.0;
+  m2(0, 1) = qnan;
+  m2(1, 0) = 0.0;
+  m2(1, 1) = 1.0;
   const auto r2a = core::linalg::slogdet(m2.matrix_view());
   const auto r2b = core::linalg::slogdet_and_inv(m2.matrix_view(), inv2.matrix_view());
   REQUIRE_TRUE(r2a.info < 0 && std::isnan(r2a.sign) && r2b.info < 0 && std::isnan(r2b.sign),
@@ -2034,14 +2078,17 @@ void test_npy_and_npz_hardening() {
       core::parallel_for_walkers(32, 1234ULL + id, static_cast<std::uint64_t>(it),
                                  [&](std::size_t w, core::Arena& a, core::PCG64& rng) {
                                    double* buf = a.alloc<double>(256);
-                                   for (int k = 0; k < 256; ++k) buf[k] = rng.uniform_01();
+                                   for (int k = 0; k < 256; ++k)
+                                     buf[k] = rng.uniform_01();
                                    out[w] = buf[0] + buf[255];
                                  });
       REQUIRE_TRUE(std::isfinite(out[0]) && std::isfinite(out[31]), "Concurrent arena output finite");
     }
   };
   std::thread t1(worker, 1), t2(worker, 2), t3(worker, 3);
-  t1.join(); t2.join(); t3.join();
+  t1.join();
+  t2.join();
+  t3.join();
 
   // 7. JSON parser hardening: trailing garbage rejected, \uXXXX + surrogate pairs & control escapes:
   bool threw_trailing = false;
@@ -2052,20 +2099,18 @@ void test_npy_and_npz_hardening() {
   }
   REQUIRE_TRUE(threw_trailing, "JSON trailing garbage rejected");
 
-  const auto cfg_u = opt::FermiNetConfig::from_json(
-      "{\"log\": {\"save_path\": \"/tmp/\\u4e2d\\u6587\\t\\r\\n\\uD83D\\uDE80\"}}");
+  const auto cfg_u =
+      opt::FermiNetConfig::from_json("{\"log\": {\"save_path\": \"/tmp/\\u4e2d\\u6587\\t\\r\\n\\uD83D\\uDE80\"}}");
   REQUIRE_TRUE(cfg_u.log.save_path == "/tmp/\xE4\xB8\xAD\xE6\x96\x87\t\r\n\xF0\x9F\x9A\x80",
                "JSON \\uXXXX & UTF-16 surrogate pair decoded");
   const auto cfg_rt = opt::FermiNetConfig::from_json(cfg_u.to_json());
-  REQUIRE_TRUE(cfg_rt.log.save_path == cfg_u.log.save_path,
-               "JSON escape round-trip preserves control chars & UTF-8");
+  REQUIRE_TRUE(cfg_rt.log.save_path == cfg_u.log.save_path, "JSON escape round-trip preserves control chars & UTF-8");
 }
 
 void test_ekspring_det_weights_controls() {
   // 1. Config JSON round-trip & validation guards for det_weights_*, lowrank_v_damping_mult & normalize_lowrank_heads:
   FermiNetConfig cfg = presets::make_ch4();
-  REQUIRE_TRUE(!cfg.network.nodusformer.normalize_lowrank_heads,
-               "normalize_lowrank_heads must default to false");
+  REQUIRE_TRUE(!cfg.network.nodusformer.normalize_lowrank_heads, "normalize_lowrank_heads must default to false");
   cfg.optim.optimizer = "ekspring";
   cfg.optim.ekspring.det_weights_damping_mult = 50.0;
   cfg.optim.ekspring.lowrank_v_damping_mult = 10.0;
@@ -2076,33 +2121,35 @@ void test_ekspring_det_weights_controls() {
   cfg.apply_cli_override("optim.det_homeostat_rate=0.05");
   cfg.apply_cli_override("optim.det_homeostat_max_step=0.02");
   cfg.apply_cli_override("optim.det_homeostat_stop_step=45000");
-  REQUIRE_TRUE(cfg.network.nodusformer.normalize_lowrank_heads,
-               "normalize_lowrank_heads CLI override must set true");
+  REQUIRE_TRUE(cfg.network.nodusformer.normalize_lowrank_heads, "normalize_lowrank_heads CLI override must set true");
   cfg.validate();
   const auto cfg_rt = FermiNetConfig::from_json(cfg.to_json());
-  REQUIRE_TRUE(cfg_rt.network.nodusformer.normalize_lowrank_heads,
-               "normalize_lowrank_heads JSON round-trip");
-  REQUIRE_NEAR(cfg_rt.optim.det_homeostat_floor, -2.0, 1.0e-15,
-               "det_homeostat_floor JSON round-trip");
-  REQUIRE_NEAR(cfg_rt.optim.det_homeostat_rate, 0.05, 1.0e-15,
-               "det_homeostat_rate JSON round-trip");
-  REQUIRE_NEAR(cfg_rt.optim.det_homeostat_max_step, 0.02, 1.0e-15,
-               "det_homeostat_max_step JSON round-trip");
-  REQUIRE_TRUE(cfg_rt.optim.det_homeostat_stop_step == 45000,
-               "det_homeostat_stop_step JSON round-trip");
+  REQUIRE_TRUE(cfg_rt.network.nodusformer.normalize_lowrank_heads, "normalize_lowrank_heads JSON round-trip");
+  REQUIRE_NEAR(cfg_rt.optim.det_homeostat_floor, -2.0, 1.0e-15, "det_homeostat_floor JSON round-trip");
+  REQUIRE_NEAR(cfg_rt.optim.det_homeostat_rate, 0.05, 1.0e-15, "det_homeostat_rate JSON round-trip");
+  REQUIRE_NEAR(cfg_rt.optim.det_homeostat_max_step, 0.02, 1.0e-15, "det_homeostat_max_step JSON round-trip");
+  REQUIRE_TRUE(cfg_rt.optim.det_homeostat_stop_step == 45000, "det_homeostat_stop_step JSON round-trip");
   {
     auto expect_bad = [](const FermiNetConfig& bad, const char* msg) {
       bool threw = false;
-      try { bad.validate(); } catch (const std::invalid_argument&) { threw = true; }
+      try {
+        bad.validate();
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
       REQUIRE_TRUE(threw, msg);
     };
-    FermiNetConfig b1 = cfg; b1.optim.det_homeostat_floor = 0.1;
+    FermiNetConfig b1 = cfg;
+    b1.optim.det_homeostat_floor = 0.1;
     expect_bad(b1, "Positive det_homeostat_floor must throw");
-    FermiNetConfig b2 = cfg; b2.optim.det_homeostat_rate = 0.0;
+    FermiNetConfig b2 = cfg;
+    b2.optim.det_homeostat_rate = 0.0;
     expect_bad(b2, "Non-positive det_homeostat_rate must throw");
-    FermiNetConfig b3 = cfg; b3.optim.det_homeostat_max_step = -0.01;
+    FermiNetConfig b3 = cfg;
+    b3.optim.det_homeostat_max_step = -0.01;
     expect_bad(b3, "Non-positive det_homeostat_max_step must throw");
-    FermiNetConfig b4 = cfg; b4.optim.det_homeostat_stop_step = -1;
+    FermiNetConfig b4 = cfg;
+    b4.optim.det_homeostat_stop_step = -1;
     expect_bad(b4, "Negative det_homeostat_stop_step must throw");
     FermiNetConfig b5 = cfg;
     b5.network.network_type = "nodusformer";
@@ -2111,10 +2158,8 @@ void test_ekspring_det_weights_controls() {
   }
   REQUIRE_NEAR(cfg_rt.optim.ekspring.det_weights_damping_mult, 50.0, 1.0e-15,
                "det_weights_damping_mult JSON round-trip");
-  REQUIRE_NEAR(cfg_rt.optim.ekspring.lowrank_v_damping_mult, 10.0, 1.0e-15,
-               "lowrank_v_damping_mult JSON round-trip");
-  REQUIRE_NEAR(cfg_rt.optim.ekspring.det_weights_wd, 0.005, 1.0e-15,
-               "det_weights_wd JSON round-trip");
+  REQUIRE_NEAR(cfg_rt.optim.ekspring.lowrank_v_damping_mult, 10.0, 1.0e-15, "lowrank_v_damping_mult JSON round-trip");
+  REQUIRE_NEAR(cfg_rt.optim.ekspring.det_weights_wd, 0.005, 1.0e-15, "det_weights_wd JSON round-trip");
 
   // 1b. RES MR-v2 forwarding + det_mitosis config round-trip & validation:
   {
@@ -2148,7 +2193,11 @@ void test_ekspring_det_weights_controls() {
     bool threw = false;
     FermiNetConfig bad_m = rcfg;
     bad_m.network.nodusformer.use_det_weights = false;
-    try { bad_m.validate(); } catch (const std::invalid_argument&) { threw = true; }
+    try {
+      bad_m.validate();
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
     REQUIRE_TRUE(threw, "det_mitosis_every > 0 without use_det_weights must throw");
 
     // Verify CPU `EkSpringOptimizer::estimator().invalidate_eigenbases()` forces fresh eigenbases:
@@ -2170,15 +2219,11 @@ void test_ekspring_det_weights_controls() {
       }
     }
     std::vector<double> g_all(6, 0.01);
-    (void)ek_cpu.step_from_subsample(init_p.data(), g_all.data(), O_sub.matrix_view(), {}, 4, false,
-                                     -1.0, 0.1);
-    REQUIRE_TRUE(ek_cpu.estimator().eigenbases_ready(),
-                 "CPU EkSpringOptimizer eigenbases ready after step 1");
+    (void)ek_cpu.step_from_subsample(init_p.data(), g_all.data(), O_sub.matrix_view(), {}, 4, false, -1.0, 0.1);
+    REQUIRE_TRUE(ek_cpu.estimator().eigenbases_ready(), "CPU EkSpringOptimizer eigenbases ready after step 1");
     ek_cpu.estimator().invalidate_eigenbases();
-    REQUIRE_TRUE(!ek_cpu.estimator().eigenbases_ready(),
-                 "CPU invalidate_eigenbases() marks eigenbases dirty");
-    (void)ek_cpu.step_from_subsample(init_p.data(), g_all.data(), O_sub.matrix_view(), {}, 4, false,
-                                     -1.0, 0.1);
+    REQUIRE_TRUE(!ek_cpu.estimator().eigenbases_ready(), "CPU invalidate_eigenbases() marks eigenbases dirty");
+    (void)ek_cpu.step_from_subsample(init_p.data(), g_all.data(), O_sub.matrix_view(), {}, 4, false, -1.0, 0.1);
     REQUIRE_TRUE(ek_cpu.estimator().eigenbases_ready(),
                  "CPU EkSpringOptimizer refreshes eigenbases on step immediately following invalidation");
   }
@@ -2187,20 +2232,32 @@ void test_ekspring_det_weights_controls() {
     FermiNetConfig bad = cfg;
     bad.optim.ekspring.det_weights_damping_mult = bad_m;
     bool threw = false;
-    try { bad.validate(); } catch (const std::invalid_argument&) { threw = true; }
+    try {
+      bad.validate();
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
     REQUIRE_TRUE(threw, "Invalid det_weights_damping_mult must throw");
 
     FermiNetConfig bad_lv = cfg;
     bad_lv.optim.ekspring.lowrank_v_damping_mult = bad_m;
     bool threw_lv = false;
-    try { bad_lv.validate(); } catch (const std::invalid_argument&) { threw_lv = true; }
+    try {
+      bad_lv.validate();
+    } catch (const std::invalid_argument&) {
+      threw_lv = true;
+    }
     REQUIRE_TRUE(threw_lv, "Invalid lowrank_v_damping_mult must throw");
   }
   for (double bad_w : {-1.0e-4, std::numeric_limits<double>::quiet_NaN()}) {
     FermiNetConfig bad = cfg;
     bad.optim.ekspring.det_weights_wd = bad_w;
     bool threw = false;
-    try { bad.validate(); } catch (const std::invalid_argument&) { threw = true; }
+    try {
+      bad.validate();
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
     REQUIRE_TRUE(threw, "Invalid det_weights_wd must throw");
   }
 
@@ -2218,20 +2275,24 @@ void test_ekspring_det_weights_controls() {
   build_ekspring_diag_masks(blocks, P, 10.0, 5.0, dmask, dmult, 50.0, &dw_spans, 12.0);
   REQUIRE_TRUE(dw_spans.size() == 1 && dw_spans[0].first == 24 && dw_spans[0].second == 6,
                "det_weight_spans matches det_log_weights block only");
-  for (std::size_t j = 0; j < 16; ++j) REQUIRE_NEAR(dmult[j], 1.0, 1.0e-15, "dense mult=1");
-  for (std::size_t j = 16; j < 24; ++j) REQUIRE_NEAR(dmult[j], 10.0, 1.0e-15, "env_pi mult=10");
-  for (std::size_t j = 24; j < 30; ++j) REQUIRE_NEAR(dmult[j], 50.0, 1.0e-15, "det_w mult=50");
-  for (std::size_t j = 30; j < 38; ++j) REQUIRE_NEAR(dmult[j], 12.0, 1.0e-15, "lowrank_v mult=12");
+  for (std::size_t j = 0; j < 16; ++j)
+    REQUIRE_NEAR(dmult[j], 1.0, 1.0e-15, "dense mult=1");
+  for (std::size_t j = 16; j < 24; ++j)
+    REQUIRE_NEAR(dmult[j], 10.0, 1.0e-15, "env_pi mult=10");
+  for (std::size_t j = 24; j < 30; ++j)
+    REQUIRE_NEAR(dmult[j], 50.0, 1.0e-15, "det_w mult=50");
+  for (std::size_t j = 30; j < 38; ++j)
+    REQUIRE_NEAR(dmult[j], 12.0, 1.0e-15, "lowrank_v mult=12");
 
   core::PCG64 rng(4242);
   const std::size_t B = 12, r = 6;
   std::vector<double> p0(P, 0.2);
-  for (std::size_t k = 0; k < 6; ++k) p0[24 + k] = -2.0 * static_cast<double>(k);
+  for (std::size_t k = 0; k < 6; ++k)
+    p0[24 + k] = -2.0 * static_cast<double>(k);
   std::vector<double> grad(P);
   rng.fill_normal(grad.data(), P, 0.0, 0.05);
   core::Tensor<double> X0({B, 4}, false), dY0({B, 4}, false);
-  core::Tensor<double> d_env({B, 8}, false), d_dw({B, 6}, false), d_lv({B, 8}, false),
-      O_sub({r, P}, false);
+  core::Tensor<double> d_env({B, 8}, false), d_dw({B, 6}, false), d_lv({B, 8}, false), O_sub({r, P}, false);
   rng.fill_normal(X0.data(), X0.size(), 0.0, 0.5);
   rng.fill_normal(dY0.data(), dY0.size(), 0.0, 0.3);
   rng.fill_normal(d_env.data(), d_env.size(), 0.0, 0.2);
@@ -2264,8 +2325,7 @@ void test_ekspring_det_weights_controls() {
     EkSpringOptimizer opt(ek, blocks, P, p.data());
     opt.estimator().begin_batch();
     for (std::size_t b = 0; b < B; ++b) {
-      opt.estimator().accumulate_dense(0, X0.matrix_view().row_slice(b, 1), false,
-                                       dY0.matrix_view().row_slice(b, 1));
+      opt.estimator().accumulate_dense(0, X0.matrix_view().row_slice(b, 1), false, dY0.matrix_view().row_slice(b, 1));
       opt.estimator().accumulate_diagonal(1, d_env.matrix_view().row_ptr(b), nullptr, 8);
       opt.estimator().accumulate_diagonal(2, d_dw.matrix_view().row_ptr(b), nullptr, 6);
       opt.estimator().accumulate_diagonal(3, d_lv.matrix_view().row_ptr(b), nullptr, 8);
@@ -2319,13 +2379,11 @@ void test_ekspring_p1_centered_ring() {
   REQUIRE_NEAR(cfg.optim.lr.decay, 1.0, 1.0e-15, "P-I lr.decay");
   REQUIRE_NEAR(cfg.optim.lr.delay, 10000.0, 1.0e-15, "P-I lr.delay");
   REQUIRE_TRUE(cfg.mcmc.steps == 5, "P-I mcmc.steps == 5");
-  REQUIRE_TRUE(cfg.optim.round2.history_len == 0 && !cfg.optim.robust.ps_clip &&
-                   !cfg.optim.lifecycle.enabled,
+  REQUIRE_TRUE(cfg.optim.round2.history_len == 0 && !cfg.optim.robust.ps_clip && !cfg.optim.lifecycle.enabled,
                "P-I alias clears round2/robust/lifecycle overrides");
 
   const EkSpringConfig ec = cfg.optim.resolved_ekspring_config();
-  REQUIRE_TRUE(ec.centered_marginal_kfac && ec.ekfac_mode == EkfacMode::CenteredShrink &&
-                   ec.use_pi_damping,
+  REQUIRE_TRUE(ec.centered_marginal_kfac && ec.ekfac_mode == EkfacMode::CenteredShrink && ec.use_pi_damping,
                "P-I CK-EKFAC + CenteredShrink flags");
   REQUIRE_NEAR(ec.centered_shrink_tau, 0.15, 1.0e-15, "P-I centered_shrink_tau");
   REQUIRE_TRUE(ec.cov_update_every == 5 && ec.eig_update_every == 500 && ec.cov_warmup_steps == 0,
@@ -2342,9 +2400,9 @@ void test_ekspring_p1_centered_ring() {
   REQUIRE_NEAR(ec.damping.damping_delay, 5000.0, 1.0e-15, "P-I damping_delay");
   REQUIRE_NEAR(ec.norm_anneal.nc_init, 2.0e-3, 1.0e-15, "P-I nc_init");
   REQUIRE_NEAR(ec.norm_anneal.nc_min, 5.0e-4, 1.0e-15, "P-I nc_min");
-  REQUIRE_TRUE(ec.damping.mode == DampingMode::Adaptive && ec.use_oos_trust_region &&
-                   ec.use_geodesic && ec.geodesic_full_batch_vjp && ec.geodesic_self_curvature &&
-                   ec.geodesic_compare_tangent && ec.geodesic_oos_guard,
+  REQUIRE_TRUE(ec.damping.mode == DampingMode::Adaptive && ec.use_oos_trust_region && ec.use_geodesic &&
+                   ec.geodesic_full_batch_vjp && ec.geodesic_self_curvature && ec.geodesic_compare_tangent &&
+                   ec.geodesic_oos_guard,
                "P-I damping mode / OOS / VJP-Wiener geodesic");
   REQUIRE_NEAR(ec.geodesic_damping, 0.1, 1.0e-15, "P-I geodesic_damping");
   REQUIRE_TRUE(ec.geodesic_warmup_steps == 25, "P-I geodesic_warmup_steps == 25");
@@ -2352,10 +2410,9 @@ void test_ekspring_p1_centered_ring() {
   const FermiNetConfig rt = FermiNetConfig::from_json(cfg.to_json());
   rt.validate();
   const EkSpringConfig rt_ec = rt.optim.resolved_ekspring_config();
-  REQUIRE_TRUE(rt.optim.optimizer == "res" && rt.optim.ema_start_step == 0 &&
-                   rt_ec.centered_marginal_kfac && rt_ec.ekfac_mode == EkfacMode::CenteredShrink &&
-                   rt_ec.ring_slots == 16 && rt_ec.eig_update_every == 500 &&
-                   rt_ec.subsample_mode == SubsampleMode::Contiguous &&
+  REQUIRE_TRUE(rt.optim.optimizer == "res" && rt.optim.ema_start_step == 0 && rt_ec.centered_marginal_kfac &&
+                   rt_ec.ekfac_mode == EkfacMode::CenteredShrink && rt_ec.ring_slots == 16 &&
+                   rt_ec.eig_update_every == 500 && rt_ec.subsample_mode == SubsampleMode::Contiguous &&
                    rt_ec.damping.mode == DampingMode::Adaptive,
                "P-I JSON round-trip flags");
   REQUIRE_NEAR(rt_ec.centered_shrink_tau, 0.15, 1.0e-15, "P-I JSON round-trip centered_shrink_tau");
@@ -2393,8 +2450,7 @@ void test_ekspring_p1_centered_ring() {
 
   EkSpringConfig leg_ec{};
   leg_ec.eig_update_every = 500;
-  REQUIRE_TRUE(!leg_ec.should_update_eig(32) && !leg_ec.should_update_eig(64) &&
-                   !leg_ec.should_update_eig(128),
+  REQUIRE_TRUE(!leg_ec.should_update_eig(32) && !leg_ec.should_update_eig(64) && !leg_ec.should_update_eig(128),
                "Legacy should_update_eig unchanged at {32,64,128}");
   REQUIRE_TRUE(ec.should_update_eig(32) && ec.should_update_eig(64) && ec.should_update_eig(128),
                "CK-EKFAC should_update_eig fires at {32,64,128}");
@@ -2403,11 +2459,13 @@ void test_ekspring_p1_centered_ring() {
   std::vector<double> fs_sq = {0.01, 0.04, 0.09, 0.02};
   compute_ring_slot_weights(4, 2, 4, 0.95, 0.10, fs_sq, sw);
   double sw_sum_sq = 0.0;
-  for (double w : sw) sw_sum_sq += w * w;
+  for (double w : sw)
+    sw_sum_sq += w * w;
   REQUIRE_NEAR(sw_sum_sq, 1.0, 1.0e-14, "Ring slot weights sum(w_s^2) == 1.0");
   REQUIRE_TRUE(sw[2] > sw[1] && sw[1] > sw[0], "Ring slot weights monotonically favor newer slots");
 
-  // 3. Exact `CK-EKFAC` trace identity (`tr(K_c) / tr(ekfac_hat) == 1.0`) + shift invariance + sign-flip + NaN rollback:
+  // 3. Exact `CK-EKFAC` trace identity (`tr(K_c) / tr(ekfac_hat) == 1.0`) + shift invariance + sign-flip + NaN
+  // rollback:
   std::vector<ParamBlockMeta> blocks;
   std::size_t off = 0;
   {
@@ -2463,7 +2521,8 @@ void test_ekspring_p1_centered_ring() {
   core::Tensor<double> O_raw({r, P}, false);
   rng.fill_normal(O_raw.data(), O_raw.size(), 0.0, 0.4);
   std::vector<double> col_shift(P, 0.0);
-  for (std::size_t j = 0; j < P; ++j) col_shift[j] = 10.0 * rng.normal();
+  for (std::size_t j = 0; j < P; ++j)
+    col_shift[j] = 10.0 * rng.normal();
   core::Tensor<double> O_shifted({r, P}, false);
   for (std::size_t i = 0; i < r; ++i) {
     for (std::size_t j = 0; j < P; ++j) {
@@ -2478,9 +2537,11 @@ void test_ekspring_p1_centered_ring() {
     const double inv_sqrt_rm1 = 1.0 / std::sqrt(static_cast<double>(r - 1));
     for (std::size_t j = 0; j < P; ++j) {
       double mu = 0.0;
-      for (std::size_t i = 0; i < r; ++i) mu += O_raw(i, j);
+      for (std::size_t i = 0; i < r; ++i)
+        mu += O_raw(i, j);
       mu *= inv_r;
-      for (std::size_t i = 0; i < r; ++i) O_bar(i, j) = (O_raw(i, j) - mu) * inv_sqrt_rm1;
+      for (std::size_t i = 0; i < r; ++i)
+        O_bar(i, j) = (O_raw(i, j) - mu) * inv_sqrt_rm1;
     }
     KfacCurvatureEstimator est(blocks, P);
     est.set_centered_marginal_mode(true);
@@ -2493,13 +2554,13 @@ void test_ekspring_p1_centered_ring() {
     std::vector<double> ekfac_hat(P, 0.0);
     for (std::size_t j = 0; j < P; ++j) {
       double s2 = 0.0;
-      for (std::size_t i = 0; i < r; ++i) s2 += U_eig(i, j) * U_eig(i, j);
+      for (std::size_t i = 0; i < r; ++i)
+        s2 += U_eig(i, j) * U_eig(i, j);
       ekfac_hat[j] = s2;
     }
     for (const auto& b : blocks) {
       double tr_k = 0.0, tr_e = 0.0;
-      if (b.kfac_type == ParamBlockType::DenseKronecker ||
-          b.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+      if (b.kfac_type == ParamBlockType::DenseKronecker || b.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
         const std::size_t w_sz = b.in_dim * b.out_dim;
         for (std::size_t k = 0; k < w_sz; ++k) {
           tr_k += kfac_diag[b.offset + k];
@@ -2552,7 +2613,8 @@ void test_ekspring_p1_centered_ring() {
     core::Tensor<double> O_s({r, P}, false), O_sh({r, P}, false);
     rng.fill_normal(O_s.data(), O_s.size(), 0.0, 0.3);
     for (std::size_t i = 0; i < r; ++i) {
-      for (std::size_t j = 0; j < P; ++j) O_sh(i, j) = O_s(i, j) + col_shift[j];
+      for (std::size_t j = 0; j < P; ++j)
+        O_sh(i, j) = O_s(i, j) + col_shift[j];
     }
     std::vector<double> g(P, 0.0);
     rng.fill_normal(g.data(), P, 0.0, 0.1);
@@ -2578,14 +2640,13 @@ void test_ekspring_p1_centered_ring() {
   std::vector<double> p_before_nan = p_a;
   std::vector<double> g_nan(P, 0.0);
   g_nan[0] = std::numeric_limits<double>::quiet_NaN();
-  const auto st_nan = opt_a.step_from_subsample(
-      p_a.data(), g_nan.data(), O_raw.matrix_view(), {}, B, false, -5.0, 0.5);
+  const auto st_nan = opt_a.step_from_subsample(p_a.data(), g_nan.data(), O_raw.matrix_view(), {}, B, false, -5.0, 0.5);
   REQUIRE_TRUE(st_nan.nan_rolled_back && max_abs_diff(p_a.data(), p_before_nan.data(), P) == 0.0,
                "CK-EKFAC + Ring NaN rollback preserves params");
   // Next valid step after rollback must succeed cleanly:
   std::vector<double> g_ok(P, 0.05);
-  const auto st_after = opt_a.step_from_subsample(
-      p_a.data(), g_ok.data(), O_raw.matrix_view(), {}, B, false, -5.0, 0.5);
+  const auto st_after =
+      opt_a.step_from_subsample(p_a.data(), g_ok.data(), O_raw.matrix_view(), {}, B, false, -5.0, 0.5);
   REQUIRE_TRUE(!st_after.nan_rolled_back && std::isfinite(st_after.step_norm),
                "CK-EKFAC + Ring recovers cleanly after NaN rollback");
 }
@@ -2601,10 +2662,8 @@ void test_res_optimizer() {
   REQUIRE_TRUE(cfg.optim.res.subsample_size == 128, "RES default r == 128");
   REQUIRE_TRUE(cfg.optim.res.ring_slots == 16, "RES default H == 16");
   REQUIRE_TRUE(cfg.optim.res.ck_ekfac, "RES default CK-EKFAC == true");
-  REQUIRE_TRUE(cfg.optim.res.ekfac_mode == EkfacMode::CenteredShrink,
-               "RES default ekfac_mode == CenteredShrink");
-  REQUIRE_NEAR(cfg.optim.res.centered_shrink_tau, 0.15, 1.0e-15,
-               "RES default centered_shrink_tau == 0.15");
+  REQUIRE_TRUE(cfg.optim.res.ekfac_mode == EkfacMode::CenteredShrink, "RES default ekfac_mode == CenteredShrink");
+  REQUIRE_NEAR(cfg.optim.res.centered_shrink_tau, 0.15, 1.0e-15, "RES default centered_shrink_tau == 0.15");
   REQUIRE_TRUE(cfg.optim.res.eig_update_every == 0, "RES default eig_update_every == 0 (auto)");
   REQUIRE_TRUE(cfg.optim.res.resolved_eig_update_every() == 500, "RES auto eig_update_every(H=16) == 500");
   REQUIRE_TRUE(cfg.optim.res.cov_warmup_steps == 0, "RES default cov_warmup_steps == 0");
@@ -2626,8 +2685,7 @@ void test_res_optimizer() {
   REQUIRE_TRUE(ec_def.use_geodesic && ec_def.geodesic_guard.order == 2 && ec_def.subsample_size == 128 &&
                    ec_def.ring_slots == 16 && ec_def.centered_marginal_kfac &&
                    ec_def.ekfac_mode == EkfacMode::CenteredShrink && ec_def.use_pi_damping &&
-                   ec_def.subsample_mode == SubsampleMode::Contiguous &&
-                   ec_def.eig_update_every == 500,
+                   ec_def.subsample_mode == SubsampleMode::Contiguous && ec_def.eig_update_every == 500,
                "RES default resolved EkSpringConfig (H=16)");
   REQUIRE_NEAR(ec_def.centered_shrink_tau, 0.15, 1.0e-15, "RES resolved centered_shrink_tau");
   REQUIRE_NEAR(ec_def.ring_decay, 0.95, 1.0e-15, "RES armed ring_decay");
@@ -2638,8 +2696,7 @@ void test_res_optimizer() {
   cfg.apply_cli_override("optim.res.r=256");
   cfg.apply_cli_override("optim.res.K=1");
   cfg.validate();
-  REQUIRE_TRUE(cfg.optim.res.ring_slots == 1 && cfg.optim.res.subsample_size == 256 &&
-                   cfg.optim.res.rnc_order == 1,
+  REQUIRE_TRUE(cfg.optim.res.ring_slots == 1 && cfg.optim.res.subsample_size == 256 && cfg.optim.res.rnc_order == 1,
                "RES concise aliases H/r/K parsed");
   REQUIRE_TRUE(cfg.optim.res.resolved_eig_update_every() == 25, "RES auto eig_update_every(H=1) == 25");
   const EkSpringConfig ec_k1 = cfg.optim.resolved_ekspring_config();
@@ -2655,12 +2712,11 @@ void test_res_optimizer() {
   cfg.apply_cli_override("optim.res.centered_shrink_tau=0.25");
   const FermiNetConfig rt = FermiNetConfig::from_json(cfg.to_json());
   rt.validate();
-  REQUIRE_TRUE(rt.optim.optimizer == "res" && rt.optim.res.rnc_order == 2 &&
-                   rt.optim.res.subsample_size == 256 && rt.optim.res.ring_slots == 16 &&
-                   !rt.optim.res.ck_ekfac && rt.optim.res.resolved_eig_update_every() == 100,
+  REQUIRE_TRUE(rt.optim.optimizer == "res" && rt.optim.res.rnc_order == 2 && rt.optim.res.subsample_size == 256 &&
+                   rt.optim.res.ring_slots == 16 && !rt.optim.res.ck_ekfac &&
+                   rt.optim.res.resolved_eig_update_every() == 100,
                "RES JSON round-trip preserves all fields");
-  REQUIRE_NEAR(rt.optim.res.centered_shrink_tau, 0.25, 1.0e-15,
-               "RES JSON round-trip preserves centered_shrink_tau");
+  REQUIRE_NEAR(rt.optim.res.centered_shrink_tau, 0.25, 1.0e-15, "RES JSON round-trip preserves centered_shrink_tau");
 
   // 2. `apply_res_preset` (default H=16 universal vs explicit H=1 single-factor ablation):
   FermiNetConfig p_def = presets::make_ch4();
@@ -2787,25 +2843,21 @@ void test_res_optimizer() {
       std::size_t num_walkers() const noexcept override { return r_w; }
       std::size_t num_params() const noexcept override { return P_w; }
       bool is_complex() const noexcept override { return false; }
-      void eval_log_psi(const double*, double* re_out, double*) const override {
-        std::fill(re_out, re_out + r_w, 0.0);
-      }
-      void eval_d2_log_psi(const double*, const double* v1, const double* v2,
-                           double* f2_re, double*) const override {
+      void eval_log_psi(const double*, double* re_out, double*) const override { std::fill(re_out, re_out + r_w, 0.0); }
+      void eval_d2_log_psi(const double*, const double* v1, const double* v2, double* f2_re, double*) const override {
         double dot = 0.0;
-        for (std::size_t j = 0; j < P_w; ++j) dot += v1[j] * v2[j];
+        for (std::size_t j = 0; j < P_w; ++j)
+          dot += v1[j] * v2[j];
         last_f2.assign(r_w, 0.0);
         for (std::size_t i = 0; i < r_w; ++i) {
           f2_re[i] = (0.3 + 0.17 * static_cast<double>(i + 1)) * (dot + 0.05 * static_cast<double>(i));
           last_f2[i] = f2_re[i];
         }
       }
-      void eval_d3_curve_log_psi(const double*, const double*, const double*, double* f3_re,
-                                 double*) const override {
+      void eval_d3_curve_log_psi(const double*, const double*, const double*, double* f3_re, double*) const override {
         std::fill(f3_re, f3_re + r_w, 0.0);
       }
-      void eval_weighted_hvp(const double*, const double*, const double*, const double*,
-                             double* out) const override {
+      void eval_weighted_hvp(const double*, const double*, const double*, const double*, double* out) const override {
         std::fill(out, out + P_w, 0.0);
       }
     };
@@ -2840,22 +2892,22 @@ void test_res_optimizer() {
     };
 
     for (int s = 0; s < 7; ++s) {
-      opt_k1.step_from_subsample(p_k1.data(), gs[s].data(), Os[s].matrix_view(), {}, B, false,
-                                 -5.0, 0.5, nullptr, nullptr, &curve);
-      opt_k2.step_from_subsample(p_k2.data(), gs[s].data(), Os[s].matrix_view(), {}, B, false,
-                                 -5.0, 0.5, nullptr, nullptr, &curve);
-      if (s >= 4) m_diag_hist[static_cast<std::size_t>(s - 4)] = capture_m_diag();
+      opt_k1.step_from_subsample(p_k1.data(), gs[s].data(), Os[s].matrix_view(), {}, B, false, -5.0, 0.5, nullptr,
+                                 nullptr, &curve);
+      opt_k2.step_from_subsample(p_k2.data(), gs[s].data(), Os[s].matrix_view(), {}, B, false, -5.0, 0.5, nullptr,
+                                 nullptr, &curve);
+      if (s >= 4)
+        m_diag_hist[static_cast<std::size_t>(s - 4)] = capture_m_diag();
     }
     REQUIRE_TRUE(max_abs_diff(p_k1.data(), p_k2.data(), P) == 0.0,
                  "RES K=1 and K=2 identical prior to geodesic step t=7");
 
-    const auto st_k1 = opt_k1.step_from_subsample(p_k1.data(), gs[7].data(), Os[7].matrix_view(), {},
-                                                  B, false, -5.0, 0.5, nullptr, nullptr, &curve);
-    const auto st_k2 = opt_k2.step_from_subsample(p_k2.data(), gs[7].data(), Os[7].matrix_view(), {},
-                                                  B, false, -5.0, 0.5, nullptr, nullptr, &curve);
+    const auto st_k1 = opt_k1.step_from_subsample(p_k1.data(), gs[7].data(), Os[7].matrix_view(), {}, B, false, -5.0,
+                                                  0.5, nullptr, nullptr, &curve);
+    const auto st_k2 = opt_k2.step_from_subsample(p_k2.data(), gs[7].data(), Os[7].matrix_view(), {}, B, false, -5.0,
+                                                  0.5, nullptr, nullptr, &curve);
     m_diag_hist[3] = capture_m_diag();
-    REQUIRE_TRUE(st_k1.rnc.accel_scale == 0.0 && st_k1.rnc.d2_norm_sq == 0.0,
-                 "RES K=1 has zero geodesic acceleration");
+    REQUIRE_TRUE(st_k1.rnc.accel_scale == 0.0 && st_k1.rnc.d2_norm_sq == 0.0, "RES K=1 has zero geodesic acceleration");
     REQUIRE_NEAR(st_k2.rnc.accel_scale, 1.0, 1.0e-15, "RES K=2 unclamped geo_scale == 1.0");
 
     std::vector<double> delta2_meas(P, 0.0);
@@ -2874,7 +2926,8 @@ void test_res_optimizer() {
     const double rho_t = (1.0 - rc.alpha.alpha) / rc.alpha.alpha;
     const double inv_sqrt_rm1 = 1.0 / std::sqrt(static_cast<double>(r - 1));
     core::Tensor<double> M_w({P, P}, true);
-    for (std::size_t j = 0; j < P; ++j) M_w(j, j) = rho_t;
+    for (std::size_t j = 0; j < P; ++j)
+      M_w(j, j) = rho_t;
 
     std::vector<core::Tensor<double>> A_ring(H);
     for (std::size_t slot = 0; slot < H; ++slot) {
@@ -2882,11 +2935,13 @@ void test_res_optimizer() {
       A_ring[slot].resize({r, P}, false);
       std::vector<double> mu(P, 0.0);
       for (std::size_t i = 0; i < r; ++i) {
-        for (std::size_t j = 0; j < P; ++j) mu[j] += O_s(i, j) / static_cast<double>(r);
+        for (std::size_t j = 0; j < P; ++j)
+          mu[j] += O_s(i, j) / static_cast<double>(r);
       }
       for (std::size_t i = 0; i < r; ++i) {
         std::vector<double> row_bar(P, 0.0), row_eig(P, 0.0);
-        for (std::size_t j = 0; j < P; ++j) row_bar[j] = (O_s(i, j) - mu[j]) * inv_sqrt_rm1;
+        for (std::size_t j = 0; j < P; ++j)
+          row_bar[j] = (O_s(i, j) - mu[j]) * inv_sqrt_rm1;
         opt_k1.estimator().project_to_eigenbasis(row_bar.data(), row_eig.data());
         for (std::size_t j = 0; j < P; ++j) {
           A_ring[slot](i, j) = row_eig[j] / std::sqrt(m_diag_hist[slot][j]);
@@ -2896,37 +2951,40 @@ void test_res_optimizer() {
       for (std::size_t i = 0; i < P; ++i) {
         for (std::size_t j = 0; j < P; ++j) {
           double acc = 0.0;
-          for (std::size_t k = 0; k < r; ++k) acc += A_ring[slot](k, i) * A_ring[slot](k, j);
+          for (std::size_t k = 0; k < r; ++k)
+            acc += A_ring[slot](k, i) * A_ring[slot](k, j);
           M_w(i, j) += w_s * acc;
         }
       }
     }
 
     double f2_mean = 0.0;
-    for (double v : curve.last_f2) f2_mean += v;
+    for (double v : curve.last_f2)
+      f2_mean += v;
     f2_mean /= static_cast<double>(r);
     std::vector<double> F2_bar_cur(r, 0.0);
-    for (std::size_t i = 0; i < r; ++i) F2_bar_cur[i] = (curve.last_f2[i] - f2_mean) * inv_sqrt_rm1;
+    for (std::size_t i = 0; i < r; ++i)
+      F2_bar_cur[i] = (curve.last_f2[i] - f2_mean) * inv_sqrt_rm1;
     std::vector<double> rhs2_w(P, 0.0);
     for (std::size_t j = 0; j < P; ++j) {
       double acc = 0.0;
-      for (std::size_t i = 0; i < r; ++i) acc += A_ring[3](i, j) * F2_bar_cur[i];
+      for (std::size_t i = 0; i < r; ++i)
+        acc += A_ring[3](i, j) * F2_bar_cur[i];
       rhs2_w[j] = -acc;
     }
 
     std::vector<double> u2_exact(P, 0.0);
-    const int chol_info =
-        core::linalg::cholesky_solve_vec(M_w.matrix_view(), rhs2_w.data(), u2_exact.data(), 0.0);
+    const int chol_info = core::linalg::cholesky_solve_vec(M_w.matrix_view(), rhs2_w.data(), u2_exact.data(), 0.0);
     REQUIRE_TRUE(chol_info == 0, "Dense P x P M_w Cholesky must succeed");
     std::vector<double> u2_unw(P, 0.0), delta2_exact(P, 0.0);
-    for (std::size_t j = 0; j < P; ++j) u2_unw[j] = u2_exact[j] / std::sqrt(m_diag_hist[3][j]);
+    for (std::size_t j = 0; j < P; ++j)
+      u2_unw[j] = u2_exact[j] / std::sqrt(m_diag_hist[3][j]);
     opt_k1.estimator().lift_from_eigenbasis(u2_unw.data(), delta2_exact.data());
 
     const double err_d2 = max_abs_diff(delta2_meas.data(), delta2_exact.data(), P);
-    std::printf("  [RES H=4 Ring RNC Dense Check] sw_cur=%.4f | max_err=%.3e | ||d2||=%.3e\n",
-                sw[3], err_d2, std::sqrt(d2_norm));
-    REQUIRE_TRUE(err_d2 < 1.0e-11,
-                 "RES H=4 Ring RNC geodesic delta2 must match exact dense P x P solve (< 1e-11)");
+    std::printf("  [RES H=4 Ring RNC Dense Check] sw_cur=%.4f | max_err=%.3e | ||d2||=%.3e\n", sw[3], err_d2,
+                std::sqrt(d2_norm));
+    REQUIRE_TRUE(err_d2 < 1.0e-11, "RES H=4 Ring RNC geodesic delta2 must match exact dense P x P solve (< 1e-11)");
   }
 
   // 5. Checkpoint cross-family compatibility (`res` <-> `ekspring`):
@@ -2938,7 +2996,8 @@ void test_res_optimizer() {
     pl.sampler_kernel = "unr_ghmc";
     pl.params = {1.0, 2.0, 3.0, 4.0};
     pl.positions = core::Tensor<double>({1, 6}, false);
-    for (std::size_t i = 0; i < 6; ++i) pl.positions[i] = 0.1 * static_cast<double>(i + 1);
+    for (std::size_t i = 0; i < 6; ++i)
+      pl.positions[i] = 0.1 * static_cast<double>(i + 1);
     core::Tensor<double> vel({4}, true);
     core::Tensor<double> ck({1}, false);
     ck[0] = 1.0;
@@ -2984,8 +3043,7 @@ class CurvedGaussianWavefunction final : public Wavefunction {
     sys_.ndim = 3;
     sys_.nspins = {1, 0};
     sys_.atoms = {Atom("H", 1, {0.0, 0.0, 0.0})};
-    blocks_.push_back(ParamBlockMeta{
-        "gaussian/params", 0, 2, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {2}});
+    blocks_.push_back(ParamBlockMeta{"gaussian/params", 0, 2, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {2}});
   }
 
   const SystemSpec& system() const noexcept override { return sys_; }
@@ -3015,9 +3073,7 @@ class CurvedGaussianWavefunction final : public Wavefunction {
     return PsiVal{1.0, lp, false};
   }
 
-  JetEvalResult eval_jet(core::ConstMatrixView R,
-                         double*, double*, core::Arena& arena,
-                         const double*) const override {
+  JetEvalResult eval_jet(core::ConstMatrixView R, double*, double*, core::Arena& arena, const double*) const override {
     JetEvalResult res;
     res.psi = eval_log_psi(R, arena);
     return res;
@@ -3067,8 +3123,8 @@ std::vector<double> make_exact_gaussian_quadrature_16() {
     s1 += u2;
     s2 += u2 * u2;
   }
-  const double rem1 = 8.0 - s1;       // 5.70
-  const double rem2 = 24.0 - s2;      // 22.67
+  const double rem1 = 8.0 - s1;   // 5.70
+  const double rem2 = 24.0 - s2;  // 22.67
   const double prod = 0.5 * (rem1 * rem1 - rem2);
   const double disc = std::sqrt(rem1 * rem1 - 4.0 * prod);
   const double u7_sq = 0.5 * (rem1 - disc);
@@ -3196,10 +3252,9 @@ void test_analytical_fubini_study_and_christoffel_geodesic() {
       for (int i = 0; i < 2; ++i) {
         for (int j = 0; j < 2; ++j) {
           const double d00 = (i == 0 && j == 0) ? 1.0 : 0.0;
-          gamma_lower[k][i][j] =
-              0.125 * a[k] * a[i] * a[j] +
-              0.5 * alpha_star * m[k] * (a[i] * m[j] + a[j] * m[i] + d00) +
-              (kappa / (4.0 * alpha_star)) * m[k] * d00;
+          gamma_lower[k][i][j] = 0.125 * a[k] * a[i] * a[j] +
+                                 0.5 * alpha_star * m[k] * (a[i] * m[j] + a[j] * m[i] + d00) +
+                                 (kappa / (4.0 * alpha_star)) * m[k] * d00;
         }
       }
     }
@@ -3207,8 +3262,7 @@ void test_analytical_fubini_study_and_christoffel_geodesic() {
     for (int k = 0; k < 2; ++k) {
       for (int i = 0; i < 2; ++i) {
         for (int j = 0; j < 2; ++j) {
-          const double gamma_k_ij =
-              g_inv[k][0] * gamma_lower[0][i][j] + g_inv[k][1] * gamma_lower[1][i][j];
+          const double gamma_k_ij = g_inv[k][0] * gamma_lower[0][i][j] + g_inv[k][1] * gamma_lower[1][i][j];
           delta2_exact[k] -= gamma_k_ij * delta1_exact[i] * delta1_exact[j];
         }
       }
@@ -3247,8 +3301,7 @@ void test_analytical_fubini_study_and_christoffel_geodesic() {
     const double delta1_meas[2] = {p_k1[0] - th0_star, p_k1[1] - th1_star};
     const double d1_rel_err =
         std::hypot(delta1_meas[0] - delta1_exact[0], delta1_meas[1] - delta1_exact[1]) / d1_ref_norm;
-    REQUIRE_TRUE(d1_rel_err < 1.0e-5,
-                 "CPU EkSpring natural gradient must match exact -eta * g^{-1} grad within 1e-5");
+    REQUIRE_TRUE(d1_rel_err < 1.0e-5, "CPU EkSpring natural gradient must match exact -eta * g^{-1} grad within 1e-5");
 
     // 2. 2nd-order RNC geodesic acceleration (K=2), testing BOTH full-batch VJP and subsample paths:
     WavefunctionCurveEvaluator wf_curve(wf, pos.matrix_view(), 2);
@@ -3258,17 +3311,15 @@ void test_analytical_fubini_study_and_christoffel_geodesic() {
       cfg_k2.geodesic_full_batch_vjp = use_vjp;
       std::vector<double> p_k2 = {th0_star, th1_star};
       EkSpringOptimizer opt_k2(cfg_k2, wf.param_blocks(), P, p_k2.data());
-      const auto st_k2 = opt_k2.step_from_subsample(
-          p_k2.data(), grad_exact, O_mat.matrix_view(), {}, B, false, e_mean, 0.1,
-          nullptr, nullptr, &wf_curve);
+      const auto st_k2 = opt_k2.step_from_subsample(p_k2.data(), grad_exact, O_mat.matrix_view(), {}, B, false, e_mean,
+                                                    0.1, nullptr, nullptr, &wf_curve);
       REQUIRE_NEAR(st_k2.rnc.accel_scale, 1.0, 1.0e-14, "Unclamped analytical geodesic accel_scale == 1");
       const double delta2_meas[2] = {2.0 * (p_k2[0] - p_k1[0]), 2.0 * (p_k2[1] - p_k1[1])};
       const double d2_rel_err =
           std::hypot(delta2_meas[0] - delta2_exact[0], delta2_meas[1] - delta2_exact[1]) / d2_ref_norm;
-      std::printf("  [Analytical FS+Christoffel CPU kappa=%.1f %s] d1_rel=%.2e | d2_rel=%.2e\n",
-                  kappa, use_vjp ? "VJP" : "Sub", d1_rel_err, d2_rel_err);
-      REQUIRE_TRUE(d2_rel_err < 5.0e-5,
-                   "CPU EkSpring geodesic Delta_2 must match exact -Gamma^k_{ij} d1^i d1^j");
+      std::printf("  [Analytical FS+Christoffel CPU kappa=%.1f %s] d1_rel=%.2e | d2_rel=%.2e\n", kappa,
+                  use_vjp ? "VJP" : "Sub", d1_rel_err, d2_rel_err);
+      REQUIRE_TRUE(d2_rel_err < 5.0e-5, "CPU EkSpring geodesic Delta_2 must match exact -Gamma^k_{ij} d1^i d1^j");
 
       // For purely tangential curvature (kappa=0), verify geodesic step cuts manifold defect > 20x:
       if (kappa == 0.0 && use_vjp) {
@@ -3297,8 +3348,8 @@ void test_analytical_fubini_study_and_christoffel_geodesic() {
         };
         const double def1 = centered_defect(lp1);
         const double def2 = centered_defect(lp2);
-        std::printf("  [Analytical Manifold Defect kappa=0] tangent=%.3e -> geodesic=%.3e (%.1fx lower)\n",
-                    def1, def2, def1 / std::max(def2, 1.0e-30));
+        std::printf("  [Analytical Manifold Defect kappa=0] tangent=%.3e -> geodesic=%.3e (%.1fx lower)\n", def1, def2,
+                    def1 / std::max(def2, 1.0e-30));
         REQUIRE_TRUE(def2 < 0.05 * def1, "Analytical geodesic step must reduce manifold defect by >20x");
       }
     }
@@ -3348,15 +3399,18 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
       std::vector<double> f2(B, 0.0);
       eval.eval_d2_log_psi(theta.data(), d1_ptr, v2.data(), f2.data(), nullptr);
       double f2_bar = 0.0;
-      for (double v : f2) f2_bar += v / static_cast<double>(B);
+      for (double v : f2)
+        f2_bar += v / static_cast<double>(B);
       std::vector<double> g_ref(P, 0.0);
       for (std::size_t b = 0; b < B; ++b) {
         const double wb = (f2[b] - f2_bar) / static_cast<double>(B);
         const double* Ob = O_all.matrix_view().row_ptr(b);
-        for (std::size_t j = 0; j < P; ++j) g_ref[j] += wb * Ob[j];
+        for (std::size_t j = 0; j < P; ++j)
+          g_ref[j] += wb * Ob[j];
       }
       double ref_inf = 0.0;
-      for (double v : g_ref) ref_inf = std::max(ref_inf, std::abs(v));
+      for (double v : g_ref)
+        ref_inf = std::max(ref_inf, std::abs(v));
       const double rel_err = max_abs_diff(g_vjp.data(), g_ref.data(), P) / std::max(ref_inf, 1.0e-12);
       std::printf("  [CPU eval_full_batch_d2_vjp %s] rel_err=%.2e | ||g_ref||_inf=%.3e\n",
                   self_curv ? "Self2pt" : "Polar4pt", rel_err, ref_inf);
@@ -3367,7 +3421,8 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
       std::vector<double> g_clip(P, 0.0);
       REQUIRE_TRUE(eval.eval_full_batch_d2_vjp(theta.data(), d1_ptr, v2.data(), 5.0, g_clip.data()),
                    "CPU eval_full_batch_d2_vjp with clip_mad=5.0 must return true");
-      for (double v : g_clip) REQUIRE_TRUE(std::isfinite(v), "MAD-clipped VJP output must be finite");
+      for (double v : g_clip)
+        REQUIRE_TRUE(std::isfinite(v), "MAD-clipped VJP output must be finite");
       std::vector<double> theta_after(P, 0.0);
       wf.get_params(theta_after.data());
       REQUIRE_TRUE(max_abs_diff(theta_after.data(), theta.data(), P) == 0.0,
@@ -3397,9 +3452,8 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
     std::vector<double> pv(P), ps(P);
     wf_vjp.get_params(pv.data());
     wf_sub.get_params(ps.data());
-    REQUIRE_TRUE(st_vjp.rnc.accel_scale > 0.0 && st_vjp.rnc.d2_norm_sq > 0.0 &&
-                     st_sub.rnc.accel_scale > 0.0 && st_sub.rnc.d2_norm_sq > 0.0 &&
-                     max_abs_diff(pv.data(), ps.data(), P) > 1.0e-7,
+    REQUIRE_TRUE(st_vjp.rnc.accel_scale > 0.0 && st_vjp.rnc.d2_norm_sq > 0.0 && st_sub.rnc.accel_scale > 0.0 &&
+                     st_sub.rnc.d2_norm_sq > 0.0 && max_abs_diff(pv.data(), ps.data(), P) > 1.0e-7,
                  "CPU EkSpringOptimizer::step_wavefunction must execute true full-batch VJP (distinct from subsample)");
   }
 
@@ -3410,8 +3464,8 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
     const std::size_t P = 12;
     const std::size_t r = 8;
     const std::size_t r_oos = 8;
-    std::vector<ParamBlockMeta> blocks = {ParamBlockMeta{
-        "diag_oos", 0, P, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {P}}};
+    std::vector<ParamBlockMeta> blocks = {
+        ParamBlockMeta{"diag_oos", 0, P, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {P}}};
 
     core::PCG64 rng(202603ULL);
     core::Tensor<double> O_sub({r, P}, false), O_oos({r_oos, P}, false);
@@ -3484,27 +3538,23 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
         for (std::size_t i = 0; i < n; ++i) {
           double lin = 0.0;
           const double* row = O.row_ptr(i);
-          for (std::size_t j = 0; j < p; ++j) lin += row[j] * d[j];
+          for (std::size_t j = 0; j < p; ++j)
+            lin += row[j] * d[j];
           const double sgn = (i % 2 == 0) ? +1.0 : -1.0;
-          const double quad =
-              bad_geo_amp * (d_perp * d_perp) +
-              bad_tan_amp * (tan_err_term * tan_err_term) +
-              both_bad_amp * (d_par * d_par);
+          const double quad = bad_geo_amp * (d_perp * d_perp) + bad_tan_amp * (tan_err_term * tan_err_term) +
+                              both_bad_amp * (d_par * d_par);
           re_out[i] = lin + sgn * quad;
         }
       }
-      void eval_d2_log_psi(const double*, const double*, const double*, double* f2_re,
-                           double*) const override {
+      void eval_d2_log_psi(const double*, const double*, const double*, double* f2_re, double*) const override {
         for (std::size_t i = 0; i < O.rows(); ++i) {
           f2_re[i] = (i < f2_vals.size()) ? f2_vals[i] : 0.0;
         }
       }
-      void eval_d3_curve_log_psi(const double*, const double*, const double*, double* f3_re,
-                                 double*) const override {
+      void eval_d3_curve_log_psi(const double*, const double*, const double*, double* f3_re, double*) const override {
         std::fill(f3_re, f3_re + O.rows(), 0.0);
       }
-      void eval_weighted_hvp(const double*, const double*, const double*, const double*,
-                             double* out) const override {
+      void eval_weighted_hvp(const double*, const double*, const double*, const double*, double* out) const override {
         std::fill(out, out + O.cols(), 0.0);
       }
     };
@@ -3516,8 +3566,8 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
       c1.use_geodesic = false;
       c1.adaptive_fs_tr = false;
       EkSpringOptimizer o1(c1, blocks, P, p_k1.data());
-      o1.step_from_subsample(p_k1.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
-                             nullptr, nullptr, nullptr, false, O_oos.matrix_view(), {});
+      o1.step_from_subsample(p_k1.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5, nullptr, nullptr,
+                             nullptr, false, O_oos.matrix_view(), {});
     }
     ControlledQuadraticCurve probe_curve;
     probe_curve.O = O_sub.matrix_view();
@@ -3532,8 +3582,8 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
       c2.geodesic_guard.min_ess = 0.0;
       c2.geodesic_guard.max_defect = 0.0;
       EkSpringOptimizer o2(c2, blocks, P, p_k2_raw.data());
-      o2.step_from_subsample(p_k2_raw.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
-                             nullptr, nullptr, &probe_curve, false, O_oos.matrix_view(), {});
+      o2.step_from_subsample(p_k2_raw.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5, nullptr,
+                             nullptr, &probe_curve, false, O_oos.matrix_view(), {});
     }
 
     std::vector<double> d1(P), d2(P), u1(P), u_perp(P);
@@ -3544,9 +3594,11 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
       a1 += d1[j] * d1[j];
     }
     a1 = std::sqrt(a1);
-    for (std::size_t j = 0; j < P; ++j) u1[j] = d1[j] / a1;
+    for (std::size_t j = 0; j < P; ++j)
+      u1[j] = d1[j] / a1;
     double d2_par = 0.0;
-    for (std::size_t j = 0; j < P; ++j) d2_par += d2[j] * u1[j];
+    for (std::size_t j = 0; j < P; ++j)
+      d2_par += d2[j] * u1[j];
     double d2_perp_norm = 0.0;
     for (std::size_t j = 0; j < P; ++j) {
       u_perp[j] = d2[j] - d2_par * u1[j];
@@ -3554,7 +3606,8 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
     }
     d2_perp_norm = std::sqrt(d2_perp_norm);
     REQUIRE_TRUE(a1 > 1.0e-5 && d2_perp_norm > 1.0e-5, "OOS guard test needs non-collinear delta1 & delta2");
-    for (std::size_t j = 0; j < P; ++j) u_perp[j] /= d2_perp_norm;
+    for (std::size_t j = 0; j < P; ++j)
+      u_perp[j] /= d2_perp_norm;
     const double b2 = 0.5 * d2_par;
     const double c2 = 0.5 * d2_perp_norm;
 
@@ -3587,17 +3640,17 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
       c_sub_guard.geodesic_oos_guard = false;
       std::vector<double> p_sub = p0;
       EkSpringOptimizer opt_sub(c_sub_guard, blocks, P, p_sub.data());
-      const auto st_sub = opt_sub.step_from_subsample(
-          p_sub.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
-          nullptr, nullptr, &sub_c, false, O_oos.matrix_view(), {}, &oos_c);
+      const auto st_sub =
+          opt_sub.step_from_subsample(p_sub.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+                                      nullptr, nullptr, &sub_c, false, O_oos.matrix_view(), {}, &oos_c);
 
       EkSpringConfig c_oos_guard = cfg;
       c_oos_guard.geodesic_oos_guard = true;
       std::vector<double> p_oos = p0;
       EkSpringOptimizer opt_oos(c_oos_guard, blocks, P, p_oos.data());
-      const auto st_oos = opt_oos.step_from_subsample(
-          p_oos.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
-          nullptr, nullptr, &sub_c, false, O_oos.matrix_view(), {}, &oos_c);
+      const auto st_oos =
+          opt_oos.step_from_subsample(p_oos.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+                                      nullptr, nullptr, &sub_c, false, O_oos.matrix_view(), {}, &oos_c);
 
       REQUIRE_TRUE(st_sub.rnc.backtracks == 0 && st_sub.rnc.accel_scale > 0.0,
                    "CPU geodesic_oos_guard=false should accept when subsample looks good");
@@ -3615,17 +3668,17 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
       c_sub_guard.geodesic_oos_guard = false;
       std::vector<double> p_sub = p0;
       EkSpringOptimizer opt_sub(c_sub_guard, blocks, P, p_sub.data());
-      const auto st_sub = opt_sub.step_from_subsample(
-          p_sub.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
-          nullptr, nullptr, &sub_c, false, O_oos.matrix_view(), {}, &oos_c);
+      const auto st_sub =
+          opt_sub.step_from_subsample(p_sub.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+                                      nullptr, nullptr, &sub_c, false, O_oos.matrix_view(), {}, &oos_c);
 
       EkSpringConfig c_oos_guard = cfg;
       c_oos_guard.geodesic_oos_guard = true;
       std::vector<double> p_oos = p0;
       EkSpringOptimizer opt_oos(c_oos_guard, blocks, P, p_oos.data());
-      const auto st_oos = opt_oos.step_from_subsample(
-          p_oos.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
-          nullptr, nullptr, &sub_c, false, O_oos.matrix_view(), {}, &oos_c);
+      const auto st_oos =
+          opt_oos.step_from_subsample(p_oos.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+                                      nullptr, nullptr, &sub_c, false, O_oos.matrix_view(), {}, &oos_c);
 
       REQUIRE_TRUE(st_sub.rnc.backtracks == 1 && st_sub.rnc.accel_scale == 0.0,
                    "CPU geodesic_oos_guard=false should reject when subsample has bad defect");
@@ -3648,10 +3701,10 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
       std::vector<double> p_ts = p0, p_to = p0;
       EkSpringOptimizer opt_ts(c_tr_sub, blocks, P, p_ts.data());
       EkSpringOptimizer opt_to(c_tr_oos, blocks, P, p_to.data());
-      opt_ts.step_from_subsample(p_ts.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
-                                 nullptr, nullptr, &sub_clean, false, O_oos.matrix_view(), {}, &oos_bad);
-      opt_to.step_from_subsample(p_to.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
-                                 nullptr, nullptr, &sub_clean, false, O_oos.matrix_view(), {}, &oos_bad);
+      opt_ts.step_from_subsample(p_ts.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5, nullptr,
+                                 nullptr, &sub_clean, false, O_oos.matrix_view(), {}, &oos_bad);
+      opt_to.step_from_subsample(p_to.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5, nullptr,
+                                 nullptr, &sub_clean, false, O_oos.matrix_view(), {}, &oos_bad);
       REQUIRE_TRUE(opt_ts.state().adaptive_nc > cfg.norm_anneal.nc_init,
                    "Adaptive FS-TR with subsample guard grows nc on clean subsample");
       REQUIRE_TRUE(opt_to.state().adaptive_nc < cfg.norm_anneal.nc_init,
@@ -3667,8 +3720,8 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
     const std::size_t P = 10;
     const std::size_t r = 8;
     const std::size_t r_oos = 24;
-    std::vector<ParamBlockMeta> blocks = {ParamBlockMeta{
-        "diag_nf", 0, P, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {P}}};
+    std::vector<ParamBlockMeta> blocks = {
+        ParamBlockMeta{"diag_nf", 0, P, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {P}}};
     core::PCG64 rng(202604ULL);
     core::Tensor<double> O_sub({r, P}, false), O_oos({r_oos, P}, false);
     rng.fill_normal(O_sub.data(), O_sub.size(), 0.0, 0.3);
@@ -3694,15 +3747,14 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
     c.adaptive_fs_nc_max = 1.0e-2;
     c.norm_anneal = {2.0e-3, 2.0e-3, 100};
 
-    for (double bad_val : {std::numeric_limits<double>::quiet_NaN(),
-                           std::numeric_limits<double>::infinity()}) {
+    for (double bad_val : {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
       std::vector<double> p = p0;
       EkSpringOptimizer opt(c, blocks, P, p.data());
       // Run 2 clean steps so ring_count == 2 and adaptive_nc is initialized:
-      opt.step_from_subsample(p.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
-                              nullptr, nullptr, nullptr, false, O_oos.matrix_view(), {});
-      opt.step_from_subsample(p.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
-                              nullptr, nullptr, nullptr, true, O_oos.matrix_view(), {});
+      opt.step_from_subsample(p.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5, nullptr, nullptr,
+                              nullptr, false, O_oos.matrix_view(), {});
+      opt.step_from_subsample(p.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5, nullptr, nullptr,
+                              nullptr, true, O_oos.matrix_view(), {});
       REQUIRE_TRUE(opt.ring_count() == 2, "Ring populated before non-finite OOS step");
       const std::vector<double> p_before = p;
       const std::vector<double> ema_before = opt.state().ekfac_diag_ema;
@@ -3710,26 +3762,22 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
 
       core::Tensor<double> O_bad = O_oos;
       O_bad(3, 0) = bad_val;
-      const auto st_bad = opt.step_from_subsample(
-          p.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
-          nullptr, nullptr, nullptr, true, O_bad.matrix_view(), {});
+      const auto st_bad = opt.step_from_subsample(p.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+                                                  nullptr, nullptr, nullptr, true, O_bad.matrix_view(), {});
       REQUIRE_TRUE(st_bad.nan_rolled_back, "Non-finite OOS must set nan_rolled_back=true");
-      REQUIRE_TRUE(st_bad.trust_scale == 0.0 && st_bad.buffer_scale == 0.0 &&
-                       st_bad.oos_fs_norm == 0.0 && st_bad.step_norm == 0.0 &&
-                       st_bad.rnc.accel_scale == 0.0,
+      REQUIRE_TRUE(st_bad.trust_scale == 0.0 && st_bad.buffer_scale == 0.0 && st_bad.oos_fs_norm == 0.0 &&
+                       st_bad.step_norm == 0.0 && st_bad.rnc.accel_scale == 0.0,
                    "Non-finite OOS must zero step/trust/buffer scales and skip geodesic");
       REQUIRE_TRUE(max_abs_diff(p.data(), p_before.data(), P) == 0.0,
                    "Non-finite OOS must leave parameters completely untouched");
       REQUIRE_TRUE(max_abs_diff(opt.state().ekfac_diag_ema.data(), ema_before.data(), P) == 0.0,
                    "Non-finite OOS must roll back ekfac_diag_ema");
       REQUIRE_TRUE(opt.ring_count() == 0, "Non-finite OOS must flush ring");
-      REQUIRE_TRUE(opt.state().adaptive_nc < nc_before,
-                   "Non-finite OOS must shrink adaptive_nc safely");
+      REQUIRE_TRUE(opt.state().adaptive_nc < nc_before, "Non-finite OOS must shrink adaptive_nc safely");
 
       // Next clean step must recover:
-      const auto st_rec = opt.step_from_subsample(
-          p.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
-          nullptr, nullptr, nullptr, true, O_oos.matrix_view(), {});
+      const auto st_rec = opt.step_from_subsample(p.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+                                                  nullptr, nullptr, nullptr, true, O_oos.matrix_view(), {});
       REQUIRE_TRUE(!st_rec.nan_rolled_back && std::isfinite(st_rec.step_norm) &&
                        max_abs_diff(p.data(), p_before.data(), P) > 1.0e-8,
                    "CPU EkSpring must recover cleanly after non-finite OOS rollback");
@@ -3741,13 +3789,14 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
       EkSpringOptimizer opt_clean(c, blocks, P, p_clean.data());
       EkSpringOptimizer opt_out(c, blocks, P, p_out.data());
       core::Tensor<double> O_outlier = O_oos;
-      for (std::size_t j = 0; j < P; ++j) O_outlier(0, j) *= 1.0e6;
-      const auto st_cl = opt_clean.step_from_subsample(
-          p_clean.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
-          nullptr, nullptr, nullptr, false, O_oos.matrix_view(), {});
-      const auto st_ou = opt_out.step_from_subsample(
-          p_out.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
-          nullptr, nullptr, nullptr, false, O_outlier.matrix_view(), {});
+      for (std::size_t j = 0; j < P; ++j)
+        O_outlier(0, j) *= 1.0e6;
+      const auto st_cl =
+          opt_clean.step_from_subsample(p_clean.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+                                        nullptr, nullptr, nullptr, false, O_oos.matrix_view(), {});
+      const auto st_ou =
+          opt_out.step_from_subsample(p_out.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+                                      nullptr, nullptr, nullptr, false, O_outlier.matrix_view(), {});
       REQUIRE_TRUE(!st_ou.nan_rolled_back && std::isfinite(st_ou.oos_fs_norm) &&
                        st_ou.oos_fs_norm < 10.0 * std::max(st_cl.oos_fs_norm, 1.0e-6),
                    "CPU 10-MAD winsorized OOS-TR must bound finite extreme outlier");
@@ -3761,8 +3810,8 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
   {
     const std::size_t P = 16;
     const std::size_t r = 8;
-    std::vector<ParamBlockMeta> blocks = {ParamBlockMeta{
-        "diag_drift", 0, P, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {P}}};
+    std::vector<ParamBlockMeta> blocks = {
+        ParamBlockMeta{"diag_drift", 0, P, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {P}}};
     core::PCG64 rng(202605ULL);
     std::vector<double> p(P, 0.0), g(P, 0.0);
     rng.fill_normal(p.data(), P, 0.0, 0.2);
@@ -3798,27 +3847,25 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
     REQUIRE_TRUE(opt.effective_ring_slots() == 4, "CPU effective_ring_slots == 4");
     for (int s = 0; s < 3; ++s) {
       const auto O_s = make_O(1.0);
-      opt.step_from_subsample(p.data(), g.data(), O_s.matrix_view(), {}, 32, false, -5.0, 0.5,
-                              nullptr, nullptr, nullptr, /*skip_eigen_refresh=*/(s > 0));
+      opt.step_from_subsample(p.data(), g.data(), O_s.matrix_view(), {}, 32, false, -5.0, 0.5, nullptr, nullptr,
+                              nullptr, /*skip_eigen_refresh=*/(s > 0));
     }
     REQUIRE_TRUE(opt.ring_count() == 3, "CPU ring accumulates 3 slots before m_diag drift");
 
     // Induce large m_diag shift (5x score scale -> ~20x m_diag jump -> rms_log_drift ~ 3.0 >> 0.35)
     // with eigenbasis refresh skipped and Fixed damping (id_w unchanged):
     const auto O_big = make_O(5.0);
-    opt.step_from_subsample(p.data(), g.data(), O_big.matrix_view(), {}, 32, false, -5.0, 0.5,
-                            nullptr, nullptr, nullptr, /*skip_eigen_refresh=*/true);
-    REQUIRE_TRUE(opt.ring_count() == 1,
-                 "CPU Ring must auto-flush on m_diag rms_log_drift > 0.35 (ring_count -> 1)");
+    opt.step_from_subsample(p.data(), g.data(), O_big.matrix_view(), {}, 32, false, -5.0, 0.5, nullptr, nullptr,
+                            nullptr, /*skip_eigen_refresh=*/true);
+    REQUIRE_TRUE(opt.ring_count() == 1, "CPU Ring must auto-flush on m_diag rms_log_drift > 0.35 (ring_count -> 1)");
 
     // Subsequent steps at the new scale stay within rms_log_drift ~ 0.20 < 0.35 of refreshed baseline:
     for (int s = 0; s < 2; ++s) {
       const auto O_big2 = make_O(5.0);
-      opt.step_from_subsample(p.data(), g.data(), O_big2.matrix_view(), {}, 32, false, -5.0, 0.5,
-                              nullptr, nullptr, nullptr, /*skip_eigen_refresh=*/true);
+      opt.step_from_subsample(p.data(), g.data(), O_big2.matrix_view(), {}, 32, false, -5.0, 0.5, nullptr, nullptr,
+                              nullptr, /*skip_eigen_refresh=*/true);
     }
-    REQUIRE_TRUE(opt.ring_count() == 3,
-                 "CPU Ring resumes accumulating slots after m_diag drift auto-flush");
+    REQUIRE_TRUE(opt.ring_count() == 3, "CPU Ring resumes accumulating slots after m_diag drift auto-flush");
     std::printf("  [CPU Ring m_diag Drift Auto-Flush] 3 -> flush(1) -> 3 OK\n");
   }
 
@@ -3859,7 +3906,7 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
     rc.ck_ekfac = true;
     rc.cov_ema_decay = 1.0e-30;  // strictly in (0, 1] with 1 + 1e-30 == 1 in FP64 -> exact single-step marginal
     rc.cov_update_every = 1;
-    rc.eig_update_every = 8;     // refreshes at t=0,2,4 -> checkpoint at N1=4 aligns with t=4 refresh!
+    rc.eig_update_every = 8;  // refreshes at t=0,2,4 -> checkpoint at N1=4 aligns with t=4 refresh!
     rc.cov_warmup_steps = 0;
     rc.damping = {1.0e-3, DampingMode::Fixed, 1.0e-3, 100.0, 0.0, 10000.0, 1.0e-3, 0.95};
     rc.geodesic_warmup_steps = 1;
@@ -3888,8 +3935,7 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
     EkSpringOptimizer opt_b1(ec, wf_b1.param_blocks(), P, p0.data());
     for (int s = 0; s < 4; ++s) {
       const auto el = compute_el(wf_b1, s);
-      opt_b1.step_wavefunction(wf_b1, pos.matrix_view(), el.data(), nullptr,
-                               500ULL + static_cast<std::uint64_t>(s), 1);
+      opt_b1.step_wavefunction(wf_b1, pos.matrix_view(), el.data(), nullptr, 500ULL + static_cast<std::uint64_t>(s), 1);
     }
 
     CheckpointPayload pay;
@@ -3964,8 +4010,7 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
     }
     REQUIRE_TRUE(param_err < 1.0e-11 && vel_err < 1.0e-11,
                  "CPU RES uninterrupted vs checkpoint-resumed params & velocity parity (< 1e-11)");
-    std::printf("  [CPU RES H=4 Checkpoint Equivalence] param_err=%.2e | vel_err=%.2e OK\n",
-                param_err, vel_err);
+    std::printf("  [CPU RES H=4 Checkpoint Equivalence] param_err=%.2e | vel_err=%.2e OK\n", param_err, vel_err);
     std::remove(ckpt_path.c_str());
   }
 
@@ -3993,7 +4038,8 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
 
     core::PCG64 rng(9091);
     std::vector<double> p(P, 0.25);
-    for (std::size_t k = 0; k < 6; ++k) p[16 + k] = -1.2 * static_cast<double>(k + 1);
+    for (std::size_t k = 0; k < 6; ++k)
+      p[16 + k] = -1.2 * static_cast<double>(k + 1);
     EkSpringOptimizer opt(cfg, blocks, P, p.data());
 
     core::Tensor<double> O_sub({r, P}, false), O_oos({r, P}, false);
@@ -4002,22 +4048,21 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
     std::vector<double> g(P, 0.0);
     rng.fill_normal(g.data(), P, 0.0, 0.1);
 
-    const auto st0 = opt.step_from_subsample(p.data(), g.data(), O_sub.matrix_view(), {}, B,
-                                             false, -5.0, 0.2, nullptr, nullptr, nullptr, false,
-                                             O_oos.matrix_view());
+    const auto st0 = opt.step_from_subsample(p.data(), g.data(), O_sub.matrix_view(), {}, B, false, -5.0, 0.2, nullptr,
+                                             nullptr, nullptr, false, O_oos.matrix_view());
     REQUIRE_TRUE(!st0.nan_rolled_back, "CPU valid OOS step with det_weights_wd must succeed");
 
     // Step 1: corrupt O_oos with NaN -> oos_invalid must roll back and skip det_weights_wd completely:
     const std::vector<double> p_before = p;
     O_oos(0, 0) = std::numeric_limits<double>::quiet_NaN();
-    const auto st1 = opt.step_from_subsample(p.data(), g.data(), O_sub.matrix_view(), {}, B,
-                                             false, -5.0, 0.2, nullptr, nullptr, nullptr, false,
-                                             O_oos.matrix_view());
+    const auto st1 = opt.step_from_subsample(p.data(), g.data(), O_sub.matrix_view(), {}, B, false, -5.0, 0.2, nullptr,
+                                             nullptr, nullptr, false, O_oos.matrix_view());
     REQUIRE_TRUE(st1.nan_rolled_back, "CPU NaN OOS must trigger nan_rolled_back");
     REQUIRE_NEAR(st1.trust_scale, 0.0, 1.0e-15, "CPU NaN OOS must zero trust_scale");
     REQUIRE_NEAR(st1.buffer_scale, 0.0, 1.0e-15, "CPU NaN OOS must zero buffer_scale");
     double max_drift = 0.0;
-    for (std::size_t j = 0; j < P; ++j) max_drift = std::max(max_drift, std::abs(p[j] - p_before[j]));
+    for (std::size_t j = 0; j < P; ++j)
+      max_drift = std::max(max_drift, std::abs(p[j] - p_before[j]));
     REQUIRE_TRUE(max_drift == 0.0,
                  "CPU invalid OOS rollback must leave all params (including det_log_weights) bit-exact");
     std::printf("  [CPU !oos_invalid det_weights_wd Gating] max_drift=%.2e OK\n", max_drift);
@@ -4052,8 +4097,7 @@ void test_audit_remediation_regressions() {
     kopt.set_step_count(3);
     kopt.estimator().begin_batch();
     double act[2] = {1.0, -0.5}, dy[2] = {0.3, 0.7};
-    kopt.estimator().accumulate_dense(0, core::ConstMatrixView(act, 1, 2), false,
-                                      core::ConstMatrixView(dy, 1, 2));
+    kopt.estimator().accumulate_dense(0, core::ConstMatrixView(act, 1, 2), false, core::ConstMatrixView(dy, 1, 2));
     double params[4] = {0.1, 0.2, 0.3, 0.4};
     auto kst = kopt.step_from_grad(params, g, 1, -1.0, 0.1);
     REQUIRE_TRUE(kopt.estimator().inverses_ready() && std::isfinite(kst.step_norm) && kst.step_norm > 0.0,
@@ -4067,8 +4111,14 @@ void test_audit_remediation_regressions() {
     KSpringOptimizer ksopt(kscfg, blocks, 4, params);
     ksopt.state().step = 3;
     core::Tensor<double> O_sub({2, 4}, false);
-    O_sub(0, 0) = 0.5; O_sub(0, 1) = -0.3; O_sub(0, 2) = 0.2; O_sub(0, 3) = 0.1;
-    O_sub(1, 0) = -0.2; O_sub(1, 1) = 0.6; O_sub(1, 2) = -0.4; O_sub(1, 3) = 0.3;
+    O_sub(0, 0) = 0.5;
+    O_sub(0, 1) = -0.3;
+    O_sub(0, 2) = 0.2;
+    O_sub(0, 3) = 0.1;
+    O_sub(1, 0) = -0.2;
+    O_sub(1, 1) = 0.6;
+    O_sub(1, 2) = -0.4;
+    O_sub(1, 3) = 0.3;
     auto ksst = ksopt.step_from_subsample(params, g, O_sub.matrix_view(), {}, 4, false, -1.0, 0.1);
     REQUIRE_TRUE(ksopt.estimator().inverses_ready() && std::isfinite(ksst.step_norm) && ksst.step_norm > 0.0,
                  "P0.3: KSpringOptimizer refreshes inverses when !inverses_ready() at non-multiple step");
@@ -4140,7 +4190,8 @@ void test_audit_remediation_regressions() {
     // Non-param scalar key (size 1) must still load fine:
     pay.opt_tensors.clear();
     core::Tensor<double> good_vel({4}, false);
-    for (int i = 0; i < 4; ++i) good_vel[static_cast<std::size_t>(i)] = 0.1 * i;
+    for (int i = 0; i < 4; ++i)
+      good_vel[static_cast<std::size_t>(i)] = 0.1 * i;
     core::Tensor<double> scalar_step({1}, false);
     scalar_step[0] = 2.0;
     pay.opt_tensors["ekspring.velocity"] = good_vel;
@@ -4182,8 +4233,7 @@ void test_audit_remediation_regressions() {
     REQUIRE_TRUE(loaded.rank() == 2 && loaded.dim(0) == 5 && loaded.dim(1) == 3,
                  "P1.1b: loaded resumed .npy has exact shape (5, 3)");
     for (std::size_t i = 0; i < 15; ++i) {
-      REQUIRE_NEAR(loaded.data()[i], static_cast<double>(i + 1), 1.0e-15,
-                   "P1.1b: resumed .npy element exact parity");
+      REQUIRE_NEAR(loaded.data()[i], static_cast<double>(i + 1), 1.0e-15, "P1.1b: resumed .npy element exact parity");
     }
     // Mismatched column shape must throw:
     bool threw_shape = false;
@@ -4211,8 +4261,14 @@ void test_audit_remediation_regressions() {
     sopt.init(4, p_s);
 
     core::Tensor<double> O({2, 4}, false);
-    O(0, 0) = 1.0; O(0, 1) = 0.0; O(0, 2) = 0.0; O(0, 3) = 0.0;
-    O(1, 0) = 0.0; O(1, 1) = 1.0; O(1, 2) = 0.0; O(1, 3) = 0.0;
+    O(0, 0) = 1.0;
+    O(0, 1) = 0.0;
+    O(0, 2) = 0.0;
+    O(0, 3) = 0.0;
+    O(1, 0) = 0.0;
+    O(1, 1) = 1.0;
+    O(1, 2) = 0.0;
+    O(1, 3) = 0.0;
     MatrixScoreProvider prov(O.matrix_view(), {});
     const double el_lo[2] = {-1.0, 1.0};    // var = 1.0
     const double el_hi[2] = {-10.0, 10.0};  // var = 100.0 -> brake > 1!
@@ -4235,8 +4291,14 @@ void test_audit_remediation_regressions() {
     KSpringOptimizer ks_nowd(kscfg, blocks, 4, p_k0);
     kscfg.weight_decay = 0.5;
     KSpringOptimizer ks_wd(kscfg, blocks, 4, p_k1);
-    O(0, 0) = 1.0; O(0, 1) = 0.5; O(0, 2) = 0.0; O(0, 3) = 0.0;
-    O(1, 0) = 0.0; O(1, 1) = 1.0; O(1, 2) = 0.5; O(1, 3) = 0.0;
+    O(0, 0) = 1.0;
+    O(0, 1) = 0.5;
+    O(0, 2) = 0.0;
+    O(0, 3) = 0.0;
+    O(1, 0) = 0.0;
+    O(1, 1) = 1.0;
+    O(1, 2) = 0.5;
+    O(1, 3) = 0.0;
     // Center O along rows so O_bar = O - mean(O) is known:
     // Actually nullspace projection is orthogonal to O_bar_r (centered rows O_sub - mean_row(O_sub))!
     ks_nowd.step_from_subsample(p_k0, g0, O.matrix_view(), {}, 4, false, -1.0, 0.1);
@@ -4270,8 +4332,7 @@ void test_audit_remediation_regressions() {
       double p_kadp[4] = {1.0, -1.0, 0.5, 0.2};
       KSpringOptimizer ks_adp(kadp, blocks, 4, p_kadp);
       const auto kst0 = ks_adp.step_from_subsample(p_kadp, g0, O.matrix_view(), {}, 2, false, -1.0, 1.0);
-      REQUIRE_TRUE(ks_adp.state().adaptive_var.initialized,
-                   "P1.1c: KSpring Adaptive initializes adaptive_var");
+      REQUIRE_TRUE(ks_adp.state().adaptive_var.initialized, "P1.1c: KSpring Adaptive initializes adaptive_var");
       const auto kst1 = ks_adp.step_from_subsample(p_kadp, g0, O.matrix_view(), {}, 2, false, -1.0, 100.0);
       REQUIRE_TRUE(kst1.damping > kst0.damping * 1.5,
                    "P1.1c: KSpring DampingMode::Adaptive increases damping on variance spike");
@@ -4331,7 +4392,8 @@ void test_audit_remediation_regressions() {
       KfacOptimizer ko(kc, wf_w.param_blocks(), P);
       const auto st_w = ko.step_wavefunction(wf_w, pos.matrix_view(), el_re, nullptr, 5.0, false, true, 1, w_skew);
       REQUIRE_NEAR(st_w.step_norm, 0.0, 1.0e-12,
-                   "P1.1e: KfacOptimizer::step_wavefunction honors smc_weights (zero residual when 1 walker carries all weight)");
+                   "P1.1e: KfacOptimizer::step_wavefunction honors smc_weights (zero residual when 1 walker carries "
+                   "all weight)");
       KfacOptimizer ku(kc, wf_u.param_blocks(), P);
       const auto st_u = ku.step_wavefunction(wf_u, pos.matrix_view(), el_re, nullptr, 5.0, false, true, 1, w_unif);
       REQUIRE_TRUE(st_u.step_norm > 1.0e-6, "P1.1e: uniform weights produce non-zero Kfac update");
@@ -4343,8 +4405,7 @@ void test_audit_remediation_regressions() {
       wf_w.get_params(p0.data());
       KSpringOptimizer kso(ksc, wf_w.param_blocks(), P, p0.data());
       const auto st_w = kso.step_wavefunction(wf_w, pos.matrix_view(), el_re, nullptr, 1, w_skew);
-      REQUIRE_NEAR(st_w.step_norm, 0.0, 1.0e-12,
-                   "P1.1e: KSpringOptimizer::step_wavefunction honors smc_weights");
+      REQUIRE_NEAR(st_w.step_norm, 0.0, 1.0e-12, "P1.1e: KSpringOptimizer::step_wavefunction honors smc_weights");
     }
     {
       EkSpringConfig ec;
@@ -4355,12 +4416,12 @@ void test_audit_remediation_regressions() {
       wf_w.get_params(p0.data());
       EkSpringOptimizer eso(ec, wf_w.param_blocks(), P, p0.data());
       const auto st_w = eso.step_wavefunction(wf_w, pos.matrix_view(), el_re, nullptr, 42ULL, 1, w_skew);
-      REQUIRE_NEAR(st_w.step_norm, 0.0, 1.0e-12,
-                   "P1.1e: EkSpringOptimizer::step_wavefunction honors smc_weights");
+      REQUIRE_NEAR(st_w.step_norm, 0.0, 1.0e-12, "P1.1e: EkSpringOptimizer::step_wavefunction honors smc_weights");
     }
   }
 
-  // 7. P1.1f & Stage 3.2a/3.2b: FieldDesc round-trip, strict as_bool, metric_drift null, NaN to_json, damping_delay=0, make_optimizer, ResConfig inheritance:
+  // 7. P1.1f & Stage 3.2a/3.2b: FieldDesc round-trip, strict as_bool, metric_drift null, NaN to_json, damping_delay=0,
+  // make_optimizer, ResConfig inheritance:
   {
     auto cfg = presets::make_atom("He");
     cfg.network.lapnet.rescale_inputs = false;
@@ -4385,7 +4446,8 @@ void test_audit_remediation_regressions() {
     REQUIRE_NEAR(rt.optim.adam.eps_root, 1.0e-6, 1.0e-15, "P1.1f/3.2b: round-trip adam.eps_root");
     REQUIRE_NEAR(rt.optim.lamb.global_grad_clip, 2.5, 1.0e-15, "P1.1f/3.2b: round-trip lamb.global_grad_clip");
     REQUIRE_NEAR(rt.optim.wqmc.huber_delta, 1.5, 1.0e-15, "P1.1f/3.2b: round-trip wqmc.huber_delta");
-    REQUIRE_NEAR(rt.optim.basis_anchor.guiding_weight, 0.4, 1.0e-15, "P1.1f/3.2b: round-trip basis_anchor.guiding_weight");
+    REQUIRE_NEAR(rt.optim.basis_anchor.guiding_weight, 0.4, 1.0e-15,
+                 "P1.1f/3.2b: round-trip basis_anchor.guiding_weight");
     REQUIRE_NEAR(rt.optim.maxmin_anchor.stiefel_lr, 0.08, 1.0e-15, "P1.1f/3.2b: round-trip maxmin_anchor.stiefel_lr");
     REQUIRE_NEAR(rt.optim.ekspring.cov_ema_decay, 0.91, 1.0e-15, "P1.1f/3.2b: round-trip ekspring.cov_ema_decay");
     REQUIRE_NEAR(rt.optim.res.step_scale, 0.7, 1.0e-15, "P1.1f/3.2b: round-trip res.step_scale");
@@ -4408,16 +4470,14 @@ void test_audit_remediation_regressions() {
       const std::string j_ov = cfg_ov.to_json();
       const auto rt_ov = FermiNetConfig::from_json(j_ov);
       REQUIRE_TRUE(rt_ov.network.rescale_inputs, "P1.1f: round-trip network.rescale_inputs=true");
-      REQUIRE_TRUE(!rt_ov.network.lapnet.rescale_inputs,
-                   "P1.1f: round-trip preserves network.lapnet.rescale_inputs=false despite network.rescale_inputs=true");
+      REQUIRE_TRUE(
+          !rt_ov.network.lapnet.rescale_inputs,
+          "P1.1f: round-trip preserves network.lapnet.rescale_inputs=false despite network.rescale_inputs=true");
       REQUIRE_NEAR(rt_ov.optim.lr.rate, 0.05, 1.0e-15, "P1.1f: round-trip optim.lr.rate");
       REQUIRE_NEAR(rt_ov.optim.lr.delay, 10000.0, 1.0e-15, "P1.1f: round-trip optim.lr.delay");
-      REQUIRE_NEAR(rt_ov.optim.res.lr.rate, 0.0125, 1.0e-15,
-                   "P1.1f: round-trip preserves optim.res.lr.rate override");
-      REQUIRE_NEAR(rt_ov.optim.res.lr.delay, 250.0, 1.0e-15,
-                   "P1.1f: round-trip preserves optim.res.lr.delay override");
-      REQUIRE_TRUE(rt_ov.optim.res.clip_from_median,
-                   "P1.1f: round-trip preserves optim.res.clip_from_median override");
+      REQUIRE_NEAR(rt_ov.optim.res.lr.rate, 0.0125, 1.0e-15, "P1.1f: round-trip preserves optim.res.lr.rate override");
+      REQUIRE_NEAR(rt_ov.optim.res.lr.delay, 250.0, 1.0e-15, "P1.1f: round-trip preserves optim.res.lr.delay override");
+      REQUIRE_TRUE(rt_ov.optim.res.clip_from_median, "P1.1f: round-trip preserves optim.res.clip_from_median override");
       REQUIRE_NEAR(rt_ov.optim.res.clip_local_energy, 7.5, 1.0e-15,
                    "P1.1f: round-trip preserves optim.res.clip_local_energy override");
       REQUIRE_NEAR(rt_ov.optim.spring.lr.delay, 777.0, 1.0e-15,
@@ -4461,7 +4521,8 @@ void test_audit_remediation_regressions() {
     rc.center_diag = true;
     EkSpringConfig ec_conv = rc.to_ekspring_config();
     REQUIRE_NEAR(ec_conv.lr_damping_coscale, 0.25, 1.0e-15, "Stage 3.2a: ResConfig inherits lr_damping_coscale");
-    REQUIRE_NEAR(ec_conv.damping_noise_floor_scale, 0.5, 1.0e-15, "Stage 3.2a: ResConfig inherits damping_noise_floor_scale");
+    REQUIRE_NEAR(ec_conv.damping_noise_floor_scale, 0.5, 1.0e-15,
+                 "Stage 3.2a: ResConfig inherits damping_noise_floor_scale");
     REQUIRE_TRUE(ec_conv.center_diag, "Stage 3.2a: ResConfig inherits center_diag");
 
     std::vector<ParamBlockMeta> blocks = {
@@ -4469,7 +4530,8 @@ void test_audit_remediation_regressions() {
     };
     const double p0[4] = {0.1, 0.2, 0.3, 0.4};
     cfg.optim.optimizer = "none";
-    REQUIRE_TRUE(make_optimizer(cfg.optim, blocks, 4, p0) == nullptr, "Stage 3.2a: make_optimizer('none') returns nullptr");
+    REQUIRE_TRUE(make_optimizer(cfg.optim, blocks, 4, p0) == nullptr,
+                 "Stage 3.2a: make_optimizer('none') returns nullptr");
     for (const char* name : {"adam", "lamb", "kfac", "spring", "kspring", "ekspring", "res", "proximal_ekspring"}) {
       cfg.optim.optimizer = name;
       auto opt = make_optimizer(cfg.optim, blocks, 4, p0);
@@ -4485,8 +4547,8 @@ void test_audit_remediation_regressions() {
       const double el_im[5] = {-inf, -0.5, 0.0, nan, 0.5};
       for (bool med : {true, false}) {
         for (bool ctr_clip : {true, false}) {
-          const auto cr = clip_and_center_local_energies(el_re, el_im, 5, /*is_complex=*/true,
-                                                         5.0, med, ctr_clip, nullptr);
+          const auto cr =
+              clip_and_center_local_energies(el_re, el_im, 5, /*is_complex=*/true, 5.0, med, ctr_clip, nullptr);
           REQUIRE_TRUE(std::isfinite(cr.clipped_mean_re) && std::isfinite(cr.clipped_mean_im) &&
                            std::isfinite(cr.clipped_variance),
                        "clip_and_center_local_energies clipped stats finite under NaN/Inf");
@@ -4503,10 +4565,26 @@ void test_audit_remediation_regressions() {
       KfacCurvatureEstimator est(blocks, 4);
       double buf[4]{};
       int threw_cnt = 0;
-      try { est.extract_kfac_diag(buf); } catch (const std::logic_error&) { ++threw_cnt; }
-      try { est.compute_pi_damping_cross(buf, 1e-3, buf); } catch (const std::logic_error&) { ++threw_cnt; }
-      try { est.project_to_eigenbasis(p0, buf); } catch (const std::logic_error&) { ++threw_cnt; }
-      try { est.lift_from_eigenbasis(p0, buf); } catch (const std::logic_error&) { ++threw_cnt; }
+      try {
+        est.extract_kfac_diag(buf);
+      } catch (const std::logic_error&) {
+        ++threw_cnt;
+      }
+      try {
+        est.compute_pi_damping_cross(buf, 1e-3, buf);
+      } catch (const std::logic_error&) {
+        ++threw_cnt;
+      }
+      try {
+        est.project_to_eigenbasis(p0, buf);
+      } catch (const std::logic_error&) {
+        ++threw_cnt;
+      }
+      try {
+        est.lift_from_eigenbasis(p0, buf);
+      } catch (const std::logic_error&) {
+        ++threw_cnt;
+      }
       REQUIRE_TRUE(threw_cnt == 4, "KfacCurvatureEstimator throws std::logic_error before update_eigenbases()");
 
       KfacConfig kc;
@@ -4558,18 +4636,15 @@ void test_audit_remediation_regressions() {
 
     // (d) NpyStreamAppender trailing-byte rejection & 64-byte external .npy header re-padding:
     {
-      const auto tag = static_cast<unsigned long long>(
-          std::chrono::steady_clock::now().time_since_epoch().count());
+      const auto tag = static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count());
       const std::string npy_path =
-          (std::filesystem::temp_directory_path() /
-           ("ferminet_test_npy_repad_" + std::to_string(tag) + ".npy"))
+          (std::filesystem::temp_directory_path() / ("ferminet_test_npy_repad_" + std::to_string(tag) + ".npy"))
               .string();
       const double init_rows[4] = {1.25, 2.5, 3.75, 5.0};
       const auto bytes64 = encode_npy_f64(init_rows, {2, 2});
       {
         std::ofstream ofs(npy_path, std::ios::binary | std::ios::trunc);
-        ofs.write(reinterpret_cast<const char*>(bytes64.data()),
-                  static_cast<std::streamsize>(bytes64.size()));
+        ofs.write(reinterpret_cast<const char*>(bytes64.data()), static_cast<std::streamsize>(bytes64.size()));
       }
       // Re-open 64-byte-header .npy without truncate -> must re-pad to >= 128 bytes and append cleanly:
       {
@@ -4586,8 +4661,7 @@ void test_audit_remediation_regressions() {
         std::vector<std::uint8_t> raw(fsz);
         ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(fsz));
         const auto dec = decode_npy_to_f64(raw.data(), raw.size());
-        REQUIRE_TRUE(dec.rank() == 2 && dec.dim(0) == 3 && dec.dim(1) == 2,
-                     "Re-padded .npy decodes with shape (3, 2)");
+        REQUIRE_TRUE(dec.rank() == 2 && dec.dim(0) == 3 && dec.dim(1) == 2, "Re-padded .npy decodes with shape (3, 2)");
         REQUIRE_NEAR(dec(0, 0), 1.25, 1e-15, "Re-padded .npy row 0 preserved");
         REQUIRE_NEAR(dec(2, 1), 7.5, 1e-15, "Re-padded .npy row 2 appended");
       }
@@ -4640,7 +4714,9 @@ int main() {
   test_config_checkpoint_and_stats();
   test_npy_and_npz_hardening();
   test_ekspring_det_weights_controls();
-  std::printf("[PASS] 8. FermiNetConfig (all 20 presets + JSON/CLI), init_electrons, .npz ckpt, stats & det_weights controls\n");
+  std::printf(
+      "[PASS] 8. FermiNetConfig (all 20 presets + JSON/CLI), init_electrons, .npz ckpt, stats & det_weights "
+      "controls\n");
 
   test_analytical_fubini_study_and_christoffel_geodesic();
   std::printf("[PASS] 9. Analytical Fubini-Study metric & Christoffel geodesic verification (kappa=0,1.5)\n");

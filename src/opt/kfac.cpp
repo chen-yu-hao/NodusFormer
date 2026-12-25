@@ -29,23 +29,28 @@ void compute_pi_adjusted_2d(core::ConstMatrixView A,
   const std::size_t d_g = G.rows();
   A_hat.resize({d_a, d_a}, true);
   G_hat.resize({d_g, d_g}, true);
-  if (d_a == 0 || d_g == 0) return;
+  if (d_a == 0 || d_g == 0)
+    return;
 
   const double d_safe = std::max(tilde_gamma, 1.0e-30);
 
   double tr_a = 0.0;
-  for (std::size_t i = 0; i < d_a; ++i) tr_a += A(i, i);
+  for (std::size_t i = 0; i < d_a; ++i)
+    tr_a += A(i, i);
   const double n_a = tr_a / static_cast<double>(d_a);
 
   double tr_g = 0.0;
-  for (std::size_t i = 0; i < d_g; ++i) tr_g += G(i, i);
+  for (std::size_t i = 0; i < d_g; ++i)
+    tr_g += G(i, i);
   const double n_g = tr_g / static_cast<double>(d_g);
 
   // Zero-norm guard (`get_special_case_zero_inv` in `kfac_jax`):
   if (n_a <= 0.0 || n_g <= 0.0) {
     const double c_k = std::sqrt(d_safe);
-    for (std::size_t i = 0; i < d_a; ++i) A_hat(i, i) = c_k;
-    for (std::size_t i = 0; i < d_g; ++i) G_hat(i, i) = c_k;
+    for (std::size_t i = 0; i < d_a; ++i)
+      A_hat(i, i) = c_k;
+    for (std::size_t i = 0; i < d_g; ++i)
+      G_hat(i, i) = c_k;
     return;
   }
 
@@ -105,7 +110,8 @@ void invert_psd_scaled(const core::Tensor<double>& M,
                        core::Arena* scratch) {
   const std::size_t n = M.dim(0);
   M_inv_out.resize({n, n}, false);
-  if (n == 0) return;
+  if (n == 0)
+    return;
   if (n == 1) {
     M_inv_out(0, 0) = scale_out / std::max(M(0, 0), 1.0e-30);
     return;
@@ -156,13 +162,11 @@ void invert_psd_scaled(const core::Tensor<double>& M,
       V_scaled(r, c) = V(r, c) * inv_e;
     }
   }
-  core::linalg::gemm(V_scaled.matrix_view(), V.matrix_view(), M_inv_out.matrix_view(),
-                     1.0, 0.0, core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kTrans);
+  core::linalg::gemm(V_scaled.matrix_view(), V.matrix_view(), M_inv_out.matrix_view(), 1.0, 0.0,
+                     core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kTrans);
 }
 
-void pack_dense_theta(const ParamBlockMeta& meta,
-                      const double* vec,
-                      core::MatrixView<double> Theta_out) {
+void pack_dense_theta(const ParamBlockMeta& meta, const double* vec, core::MatrixView<double> Theta_out) {
   const std::size_t d_in = meta.in_dim;
   const std::size_t d_out = meta.out_dim;
   for (std::size_t r = 0; r < d_in; ++r) {
@@ -173,9 +177,7 @@ void pack_dense_theta(const ParamBlockMeta& meta,
   }
 }
 
-void unpack_dense_theta(const ParamBlockMeta& meta,
-                        core::ConstMatrixView Theta_in,
-                        double* vec_out) {
+void unpack_dense_theta(const ParamBlockMeta& meta, core::ConstMatrixView Theta_in, double* vec_out) {
   const std::size_t d_in = meta.in_dim;
   const std::size_t d_out = meta.out_dim;
   for (std::size_t r = 0; r < d_in; ++r) {
@@ -230,7 +232,8 @@ void unpack_qmc_atom_theta(const ParamBlockMeta& meta,
 
 void WeightedMovingAverage::update(const double* batch_stat, double ema_old, double ema_new) {
   const std::size_t sz = value.size();
-  if (sz == 0) return;
+  if (sz == 0)
+    return;
 
   const double pos_new = ema_new > 0.0 ? ema_new : 0.0;
   weight = ema_old * weight + pos_new;
@@ -271,11 +274,11 @@ void KfacCurvatureEstimator::init(const std::vector<ParamBlockMeta>& blocks,
 
     auto mark_range = [&](std::size_t off, std::size_t len) {
       const std::size_t end = std::min(off + len, num_params);
-      for (std::size_t idx = off; idx < end; ++idx) covered_mask_[idx] = true;
+      for (std::size_t idx = off; idx < end; ++idx)
+        covered_mask_[idx] = true;
     };
 
-    if (m.kfac_type == ParamBlockType::DenseKronecker ||
-        m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+    if (m.kfac_type == ParamBlockType::DenseKronecker || m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
       const std::size_t d_a = m.in_dim + (m.has_bias ? 1 : 0);
       const std::size_t d_g = m.out_dim;
       st.kron.resize(1);
@@ -287,7 +290,8 @@ void KfacCurvatureEstimator::init(const std::vector<ParamBlockMeta>& blocks,
       sk.batch_a.resize({d_a, d_a}, true);
       sk.batch_g.resize({d_g, d_g}, true);
       mark_range(m.offset, m.in_dim * m.out_dim);
-      if (m.has_bias) mark_range(m.bias_offset, m.out_dim);
+      if (m.has_bias)
+        mark_range(m.bias_offset, m.out_dim);
     } else if (m.kfac_type == ParamBlockType::QmcBlockedDense) {
       const std::size_t n_atoms = std::max<std::size_t>(m.repeat_count, 1);
       const std::size_t d_a = 3;
@@ -337,15 +341,14 @@ void KfacCurvatureEstimator::accumulate_dense(std::size_t block_idx,
                                               bool has_bias,
                                               core::ConstMatrixView dY_re,
                                               core::ConstMatrixView dY_im) {
-  if (block_idx >= states_.size()) return;
+  if (block_idx >= states_.size())
+    return;
   BlockState& st = states_[block_idx];
-  if (st.kron.empty()) return;
+  if (st.kron.empty())
+    return;
   SubKroneckerState& sk = st.kron[0];
-  core::vjp::accumulate_kronecker_stats(X, has_bias && st.meta.has_bias,
-                                        dY_re, dY_im,
-                                        sk.batch_a.matrix_view(),
-                                        sk.batch_g.matrix_view(),
-                                        1.0, 2.0);
+  core::vjp::accumulate_kronecker_stats(X, has_bias && st.meta.has_bias, dY_re, dY_im, sk.batch_a.matrix_view(),
+                                        sk.batch_g.matrix_view(), 1.0, 2.0);
 }
 
 void KfacCurvatureEstimator::accumulate_qmc_blocked_dense(std::size_t block_idx,
@@ -353,22 +356,22 @@ void KfacCurvatureEstimator::accumulate_qmc_blocked_dense(std::size_t block_idx,
                                                           core::ConstMatrixView ae_atom,
                                                           core::ConstMatrixView dY_re,
                                                           core::ConstMatrixView dY_im) {
-  if (block_idx >= states_.size()) return;
+  if (block_idx >= states_.size())
+    return;
   BlockState& st = states_[block_idx];
-  if (atom_idx >= st.kron.size()) return;
+  if (atom_idx >= st.kron.size())
+    return;
   SubKroneckerState& sk = st.kron[atom_idx];
-  core::vjp::accumulate_kronecker_stats(ae_atom, false,
-                                        dY_re, dY_im,
-                                        sk.batch_a.matrix_view(),
-                                        sk.batch_g.matrix_view(),
-                                        1.0, 2.0);
+  core::vjp::accumulate_kronecker_stats(ae_atom, false, dY_re, dY_im, sk.batch_a.matrix_view(),
+                                        sk.batch_g.matrix_view(), 1.0, 2.0);
 }
 
 void KfacCurvatureEstimator::accumulate_diagonal(std::size_t block_idx,
                                                  const double* dparam_re,
                                                  const double* dparam_im,
                                                  std::size_t n) {
-  if (block_idx >= states_.size()) return;
+  if (block_idx >= states_.size())
+    return;
   BlockState& st = states_[block_idx];
   const std::size_t cnt = std::min(n, st.batch_diag_sq.size());
   double* sq = st.batch_diag_sq.data();
@@ -385,22 +388,18 @@ void KfacCurvatureEstimator::accumulate_diagonal(std::size_t block_idx,
 }
 
 void KfacCurvatureEstimator::merge_block_from(std::size_t bi, const KfacCurvatureEstimator& worker) {
-  if (bi >= states_.size()) return;
+  if (bi >= states_.size())
+    return;
   BlockState& dst = states_[bi];
   const BlockState& src = worker.states_[bi];
   for (std::size_t sub = 0; sub < dst.kron.size(); ++sub) {
-    core::linalg::axpy(dst.kron[sub].batch_a.size(), 1.0,
-                       src.kron[sub].batch_a.data(), dst.kron[sub].batch_a.data());
-    core::linalg::axpy(dst.kron[sub].batch_g.size(), 1.0,
-                       src.kron[sub].batch_g.data(), dst.kron[sub].batch_g.data());
+    core::linalg::axpy(dst.kron[sub].batch_a.size(), 1.0, src.kron[sub].batch_a.data(), dst.kron[sub].batch_a.data());
+    core::linalg::axpy(dst.kron[sub].batch_g.size(), 1.0, src.kron[sub].batch_g.data(), dst.kron[sub].batch_g.data());
   }
   if (!dst.batch_diag_sq.empty()) {
-    core::linalg::axpy(dst.batch_diag_sq.size(), 1.0,
-                       src.batch_diag_sq.data(), dst.batch_diag_sq.data());
-    core::linalg::axpy(dst.batch_sum_re.size(), 1.0,
-                       src.batch_sum_re.data(), dst.batch_sum_re.data());
-    core::linalg::axpy(dst.batch_sum_im.size(), 1.0,
-                       src.batch_sum_im.data(), dst.batch_sum_im.data());
+    core::linalg::axpy(dst.batch_diag_sq.size(), 1.0, src.batch_diag_sq.data(), dst.batch_diag_sq.data());
+    core::linalg::axpy(dst.batch_sum_re.size(), 1.0, src.batch_sum_re.data(), dst.batch_sum_re.data());
+    core::linalg::axpy(dst.batch_sum_im.size(), 1.0, src.batch_sum_im.data(), dst.batch_sum_im.data());
   }
 }
 
@@ -415,7 +414,8 @@ void KfacCurvatureEstimator::merge_batch_from(const KfacCurvatureEstimator& work
 void KfacCurvatureEstimator::finalize_batch_and_update_ema(std::size_t num_walkers,
                                                            double cov_ema_decay,
                                                            bool center_diag) {
-  if (num_walkers == 0) return;
+  if (num_walkers == 0)
+    return;
   core::linalg::ScopedBlasSingleThread blas_guard;
   const double inv_b = 1.0 / static_cast<double>(num_walkers);
 
@@ -430,8 +430,7 @@ void KfacCurvatureEstimator::finalize_batch_and_update_ema(std::size_t num_walke
     } else if (!st.batch_diag_sq.empty()) {
       const std::size_t sz = st.batch_diag_sq.size();
       std::vector<double> stat(sz, 0.0);
-      if (st.meta.kfac_type == ParamBlockType::Diagonal &&
-          generic_mode_ == KfacGenericDiagMode::KfacJaxNaive) {
+      if (st.meta.kfac_type == ParamBlockType::Diagonal && generic_mode_ == KfacGenericDiagMode::KfacJaxNaive) {
         // Exact `kfac_jax.NaiveDiagonal`: `(2 / B) * ((sum_b O_re)^2 + (sum_b O_im)^2)`
         const double* sr = st.batch_sum_re.data();
         const double* si = st.batch_sum_im.data();
@@ -461,10 +460,10 @@ void KfacCurvatureEstimator::finalize_batch_and_update_ema(std::size_t num_walke
   }
 }
 
-void KfacCurvatureEstimator::update_ema_from_centered_scores(core::ConstMatrixView A_centered,
-                                                             double cov_ema_decay) {
+void KfacCurvatureEstimator::update_ema_from_centered_scores(core::ConstMatrixView A_centered, double cov_ema_decay) {
   const std::size_t M = A_centered.rows();
-  if (M == 0 || A_centered.cols() != num_params_) return;
+  if (M == 0 || A_centered.cols() != num_params_)
+    return;
   core::linalg::ScopedBlasSingleThread blas_guard;
 
   core::Tensor<double> theta_buf;
@@ -473,20 +472,17 @@ void KfacCurvatureEstimator::update_ema_from_centered_scores(core::ConstMatrixVi
 
   for (auto& st : states_) {
     const ParamBlockMeta& m = st.meta;
-    if (m.kfac_type == ParamBlockType::DenseKronecker ||
-        m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+    if (m.kfac_type == ParamBlockType::DenseKronecker || m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
       SubKroneckerState& sk = st.kron[0];
       theta_buf.resize({sk.d_a, sk.d_g}, false);
       ca_buf.resize({sk.d_a, sk.d_a}, true);
       cg_buf.resize({sk.d_g, sk.d_g}, true);
       for (std::size_t r = 0; r < M; ++r) {
         pack_dense_theta(m, A_centered.row_ptr(r), theta_buf.matrix_view());
-        core::linalg::gemm(theta_buf.matrix_view(), theta_buf.matrix_view(), ca_buf.matrix_view(),
-                           1.0, 1.0, core::linalg::Transpose::kNoTrans,
-                           core::linalg::Transpose::kTrans);
-        core::linalg::gemm(theta_buf.matrix_view(), theta_buf.matrix_view(), cg_buf.matrix_view(),
-                           1.0, 1.0, core::linalg::Transpose::kTrans,
-                           core::linalg::Transpose::kNoTrans);
+        core::linalg::gemm(theta_buf.matrix_view(), theta_buf.matrix_view(), ca_buf.matrix_view(), 1.0, 1.0,
+                           core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kTrans);
+        core::linalg::gemm(theta_buf.matrix_view(), theta_buf.matrix_view(), cg_buf.matrix_view(), 1.0, 1.0,
+                           core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans);
       }
       sk.ema_a.update(ca_buf.data(), cov_ema_decay, 1.0);
       sk.ema_g.update(cg_buf.data(), cov_ema_decay, 1.0);
@@ -498,12 +494,10 @@ void KfacCurvatureEstimator::update_ema_from_centered_scores(core::ConstMatrixVi
         cg_buf.resize({sk.d_g, sk.d_g}, true);
         for (std::size_t r = 0; r < M; ++r) {
           pack_qmc_atom_theta(m, j, A_centered.row_ptr(r), theta_buf.matrix_view());
-          core::linalg::gemm(theta_buf.matrix_view(), theta_buf.matrix_view(), ca_buf.matrix_view(),
-                             1.0, 1.0, core::linalg::Transpose::kNoTrans,
-                             core::linalg::Transpose::kTrans);
-          core::linalg::gemm(theta_buf.matrix_view(), theta_buf.matrix_view(), cg_buf.matrix_view(),
-                             1.0, 1.0, core::linalg::Transpose::kTrans,
-                             core::linalg::Transpose::kNoTrans);
+          core::linalg::gemm(theta_buf.matrix_view(), theta_buf.matrix_view(), ca_buf.matrix_view(), 1.0, 1.0,
+                             core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kTrans);
+          core::linalg::gemm(theta_buf.matrix_view(), theta_buf.matrix_view(), cg_buf.matrix_view(), 1.0, 1.0,
+                             core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans);
         }
         sk.ema_a.update(ca_buf.data(), cov_ema_decay, 1.0);
         sk.ema_g.update(cg_buf.data(), cov_ema_decay, 1.0);
@@ -535,9 +529,7 @@ void KfacCurvatureEstimator::update_inverses(double identity_weight, core::Arena
 
     if (!st.kron.empty()) {
       for (auto& sk : st.kron) {
-        compute_pi_adjusted_2d(sk.ema_a.value.matrix_view(),
-                               sk.ema_g.value.matrix_view(),
-                               tilde_gamma, a_hat, g_hat);
+        compute_pi_adjusted_2d(sk.ema_a.value.matrix_view(), sk.ema_g.value.matrix_view(), tilde_gamma, a_hat, g_hat);
         invert_psd_scaled(a_hat, inv_sqrt_s, sk.inv_a_scaled, work_buf, scratch);
         invert_psd_scaled(g_hat, inv_sqrt_s, sk.inv_g_scaled, work_buf, scratch);
       }
@@ -560,7 +552,8 @@ void KfacCurvatureEstimator::apply_inverse(const double* grad_in, double* precon
   if (!inverses_ready_) {
     throw std::logic_error("KfacCurvatureEstimator::apply_inverse called before inverses_ready_");
   }
-  if (num_params_ == 0) return;
+  if (num_params_ == 0)
+    return;
   core::linalg::ScopedBlasSingleThread blas_guard;
 
   // Handle any uncovered indices with identity/damping fallback:
@@ -581,8 +574,7 @@ void KfacCurvatureEstimator::apply_inverse(const double* grad_in, double* precon
 
   for (const auto& st : states_) {
     const ParamBlockMeta& m = st.meta;
-    if (m.kfac_type == ParamBlockType::DenseKronecker ||
-        m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+    if (m.kfac_type == ParamBlockType::DenseKronecker || m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
       const SubKroneckerState& sk = st.kron[0];
       ensure_scratch(sk.d_a * sk.d_g);
       core::MatrixView<double> G_theta(buf_in.data(), sk.d_a, sk.d_g);
@@ -590,8 +582,7 @@ void KfacCurvatureEstimator::apply_inverse(const double* grad_in, double* precon
       core::MatrixView<double> P_theta(buf_out.data(), sk.d_a, sk.d_g);
       pack_dense_theta(m, grad_in, G_theta);
       core::linalg::gemm(sk.inv_a_scaled.matrix_view(), G_theta, tmp, 1.0, 0.0);
-      core::linalg::gemm(tmp, sk.inv_g_scaled.matrix_view(), P_theta, 1.0, 0.0,
-                         core::linalg::Transpose::kNoTrans,
+      core::linalg::gemm(tmp, sk.inv_g_scaled.matrix_view(), P_theta, 1.0, 0.0, core::linalg::Transpose::kNoTrans,
                          core::linalg::Transpose::kTrans);
       unpack_dense_theta(m, P_theta, precond_out);
     } else if (m.kfac_type == ParamBlockType::QmcBlockedDense) {
@@ -603,8 +594,7 @@ void KfacCurvatureEstimator::apply_inverse(const double* grad_in, double* precon
         core::MatrixView<double> S_out(buf_out.data(), sk.d_a, sk.d_g);
         pack_qmc_atom_theta(m, j, grad_in, S_in);
         core::linalg::gemm(sk.inv_a_scaled.matrix_view(), S_in, tmp, 1.0, 0.0);
-        core::linalg::gemm(tmp, sk.inv_g_scaled.matrix_view(), S_out, 1.0, 0.0,
-                           core::linalg::Transpose::kNoTrans,
+        core::linalg::gemm(tmp, sk.inv_g_scaled.matrix_view(), S_out, 1.0, 0.0, core::linalg::Transpose::kNoTrans,
                            core::linalg::Transpose::kTrans);
         unpack_qmc_atom_theta(m, j, S_out, precond_out);
       }
@@ -617,8 +607,7 @@ void KfacCurvatureEstimator::apply_inverse(const double* grad_in, double* precon
   }
 }
 
-void KfacCurvatureEstimator::apply_inverse_batch(core::ConstMatrixView O_in,
-                                                 core::MatrixView<double> Z_out) const {
+void KfacCurvatureEstimator::apply_inverse_batch(core::ConstMatrixView O_in, core::MatrixView<double> Z_out) const {
   if (!inverses_ready_) {
     throw std::logic_error("KfacCurvatureEstimator::apply_inverse_batch called before inverses_ready_");
   }
@@ -632,10 +621,9 @@ void KfacCurvatureEstimator::apply_inverse_batch(core::ConstMatrixView O_in,
   }
 }
 
-void KfacCurvatureEstimator::apply_damped_forward(const double* vec_in,
-                                                  double* fv_out,
-                                                  double identity_weight) const {
-  if (num_params_ == 0) return;
+void KfacCurvatureEstimator::apply_damped_forward(const double* vec_in, double* fv_out, double identity_weight) const {
+  if (num_params_ == 0)
+    return;
   core::linalg::ScopedBlasSingleThread blas_guard;
   for (std::size_t j = 0; j < num_params_; ++j) {
     if (!covered_mask_[j]) {
@@ -647,20 +635,16 @@ void KfacCurvatureEstimator::apply_damped_forward(const double* vec_in,
     const ParamBlockMeta& m = st.meta;
     const double s = m.fixed_scale();
 
-    if (m.kfac_type == ParamBlockType::DenseKronecker ||
-        m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+    if (m.kfac_type == ParamBlockType::DenseKronecker || m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
       const SubKroneckerState& sk = st.kron[0];
       core::Tensor<double> V({sk.d_a, sk.d_g}, false);
       core::Tensor<double> tmp({sk.d_a, sk.d_g}, false);
       pack_dense_theta(m, vec_in, V.matrix_view());
       // Exact `(s * (A kron G) + identity_weight * I) V = s * A * V * G^T + identity_weight * V`:
-      core::linalg::gemm(sk.ema_a.value.matrix_view(), V.matrix_view(),
-                         tmp.matrix_view(), s, 0.0);
+      core::linalg::gemm(sk.ema_a.value.matrix_view(), V.matrix_view(), tmp.matrix_view(), s, 0.0);
       core::Tensor<double> Out = V;
-      core::linalg::gemm(tmp.matrix_view(), sk.ema_g.value.matrix_view(),
-                         Out.matrix_view(), 1.0, identity_weight,
-                         core::linalg::Transpose::kNoTrans,
-                         core::linalg::Transpose::kTrans);
+      core::linalg::gemm(tmp.matrix_view(), sk.ema_g.value.matrix_view(), Out.matrix_view(), 1.0, identity_weight,
+                         core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kTrans);
       unpack_dense_theta(m, Out.matrix_view(), fv_out);
     } else if (m.kfac_type == ParamBlockType::QmcBlockedDense) {
       for (std::size_t j = 0; j < st.kron.size(); ++j) {
@@ -668,13 +652,10 @@ void KfacCurvatureEstimator::apply_damped_forward(const double* vec_in,
         core::Tensor<double> V({sk.d_a, sk.d_g}, false);
         core::Tensor<double> tmp({sk.d_a, sk.d_g}, false);
         pack_qmc_atom_theta(m, j, vec_in, V.matrix_view());
-        core::linalg::gemm(sk.ema_a.value.matrix_view(), V.matrix_view(),
-                           tmp.matrix_view(), s, 0.0);
+        core::linalg::gemm(sk.ema_a.value.matrix_view(), V.matrix_view(), tmp.matrix_view(), s, 0.0);
         core::Tensor<double> Out = V;
-        core::linalg::gemm(tmp.matrix_view(), sk.ema_g.value.matrix_view(),
-                           Out.matrix_view(), 1.0, identity_weight,
-                           core::linalg::Transpose::kNoTrans,
-                           core::linalg::Transpose::kTrans);
+        core::linalg::gemm(tmp.matrix_view(), sk.ema_g.value.matrix_view(), Out.matrix_view(), 1.0, identity_weight,
+                           core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kTrans);
         unpack_qmc_atom_theta(m, j, Out.matrix_view(), fv_out);
       }
     } else {
@@ -693,13 +674,12 @@ void KfacCurvatureEstimator::apply_damped_forward(const double* vec_in,
 
 void KfacCurvatureEstimator::update_eigenbases(core::Arena* scratch) {
   core::linalg::ScopedBlasSingleThread blas_guard;
-  auto compute_eig = [&](const core::Tensor<double>& M,
-                         core::Tensor<double>& Q_out,
-                         std::vector<double>& s_out) {
+  auto compute_eig = [&](const core::Tensor<double>& M, core::Tensor<double>& Q_out, std::vector<double>& s_out) {
     const std::size_t n = M.dim(0);
     Q_out.resize({n, n}, true);
     s_out.assign(n, 0.0);
-    if (n == 0) return;
+    if (n == 0)
+      return;
     if (n == 1) {
       Q_out(0, 0) = 1.0;
       s_out[0] = std::max(M(0, 0), 0.0);
@@ -747,15 +727,18 @@ void compute_pi_adjusted_1d(const std::vector<double>& s_a,
   const std::size_t d_g = s_g.size();
   s_a_pi.assign(d_a, 0.0);
   s_g_pi.assign(d_g, 0.0);
-  if (d_a == 0 || d_g == 0) return;
+  if (d_a == 0 || d_g == 0)
+    return;
 
   const double d_safe = std::max(tilde_gamma, 1.0e-30);
   double tr_a = 0.0;
-  for (double v : s_a) tr_a += std::max(v, 0.0);
+  for (double v : s_a)
+    tr_a += std::max(v, 0.0);
   const double n_a = tr_a / static_cast<double>(d_a);
 
   double tr_g = 0.0;
-  for (double v : s_g) tr_g += std::max(v, 0.0);
+  for (double v : s_g)
+    tr_g += std::max(v, 0.0);
   const double n_g = tr_g / static_cast<double>(d_g);
 
   if (n_a <= 0.0 || n_g <= 0.0) {
@@ -804,16 +787,18 @@ void compute_pi_adjusted_1d(const std::vector<double>& s_a,
 
 void KfacCurvatureEstimator::extract_kfac_diag(double* kfac_diag_out) const {
   if (!eigenbases_ready_) {
-    throw std::logic_error(
-        "KfacCurvatureEstimator::extract_kfac_diag called before update_eigenbases()");
+    throw std::logic_error("KfacCurvatureEstimator::extract_kfac_diag called before update_eigenbases()");
   }
-  if (num_params_ == 0) return;
+  if (num_params_ == 0)
+    return;
   std::memset(kfac_diag_out, 0, num_params_ * sizeof(double));
 
   auto sub_trace_inv = [](const SubKroneckerState& sk) noexcept {
     double ta = 0.0, tg = 0.0;
-    for (double v : sk.eig_s_a) ta += std::max(v, 0.0);
-    for (double v : sk.eig_s_g) tg += std::max(v, 0.0);
+    for (double v : sk.eig_s_a)
+      ta += std::max(v, 0.0);
+    for (double v : sk.eig_s_g)
+      tg += std::max(v, 0.0);
     const double T = std::sqrt(ta * tg);
     return (T > 1.0e-30) ? (1.0 / T) : 0.0;
   };
@@ -821,8 +806,7 @@ void KfacCurvatureEstimator::extract_kfac_diag(double* kfac_diag_out) const {
   for (const auto& st : states_) {
     const ParamBlockMeta& m = st.meta;
     const double s_fixed = centered_marginal_mode_ ? 1.0 : m.fixed_scale();
-    if (m.kfac_type == ParamBlockType::DenseKronecker ||
-        m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+    if (m.kfac_type == ParamBlockType::DenseKronecker || m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
       const SubKroneckerState& sk = st.kron[0];
       const double s = centered_marginal_mode_ ? sub_trace_inv(sk) : s_fixed;
       core::Tensor<double> E({sk.d_a, sk.d_g}, false);
@@ -863,18 +847,20 @@ void KfacCurvatureEstimator::compute_pi_damping_cross(const double* kfac_diag,
                                                       double* m_cross_out,
                                                       bool use_centered_ratios) const {
   if (!eigenbases_ready_) {
-    throw std::logic_error(
-        "KfacCurvatureEstimator::compute_pi_damping_cross called before update_eigenbases()");
+    throw std::logic_error("KfacCurvatureEstimator::compute_pi_damping_cross called before update_eigenbases()");
   }
-  if (num_params_ == 0) return;
+  if (num_params_ == 0)
+    return;
   const double id_w = std::max(identity_weight, 1.0e-30);
 
   if (centered_marginal_mode_) {
     std::fill(m_cross_out, m_cross_out + num_params_, id_w);
     auto fill_centered_cross = [&](const SubKroneckerState& sk, core::MatrixView<double> E) {
       double ta = 0.0, tg = 0.0;
-      for (double v : sk.eig_s_a) ta += std::max(v, 0.0);
-      for (double v : sk.eig_s_g) tg += std::max(v, 0.0);
+      for (double v : sk.eig_s_a)
+        ta += std::max(v, 0.0);
+      for (double v : sk.eig_s_g)
+        tg += std::max(v, 0.0);
       const double T = std::sqrt(ta * tg);
       if (sk.d_a > 1 && sk.d_g > 1 && T > 1.0e-30) {
         const double root = std::sqrt(id_w / T);
@@ -890,14 +876,14 @@ void KfacCurvatureEstimator::compute_pi_damping_cross(const double* kfac_diag,
       } else {
         for (std::size_t r = 0; r < sk.d_a; ++r) {
           double* row = E.row_ptr(r);
-          for (std::size_t c = 0; c < sk.d_g; ++c) row[c] = id_w;
+          for (std::size_t c = 0; c < sk.d_g; ++c)
+            row[c] = id_w;
         }
       }
     };
     for (const auto& st : states_) {
       const ParamBlockMeta& m = st.meta;
-      if (m.kfac_type == ParamBlockType::DenseKronecker ||
-          m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+      if (m.kfac_type == ParamBlockType::DenseKronecker || m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
         const SubKroneckerState& sk = st.kron[0];
         core::Tensor<double> E({sk.d_a, sk.d_g}, false);
         fill_centered_cross(sk, E.matrix_view());
@@ -924,13 +910,10 @@ void KfacCurvatureEstimator::compute_pi_damping_cross(const double* kfac_diag,
     const double s = m.fixed_scale();
     const double safe_s = std::max(s, 1.0e-30);
     const double tilde_gamma = id_w / safe_s;
-    const double inv_r = (use_centered_ratios && bi < last_centered_ratios_.size())
-                             ? last_centered_ratios_[bi]
-                             : -1.0;
+    const double inv_r = (use_centered_ratios && bi < last_centered_ratios_.size()) ? last_centered_ratios_[bi] : -1.0;
     const double sqrt_r = (inv_r >= 0.0) ? std::sqrt(inv_r) : 1.0;
 
-    if (m.kfac_type == ParamBlockType::DenseKronecker ||
-        m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+    if (m.kfac_type == ParamBlockType::DenseKronecker || m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
       const SubKroneckerState& sk = st.kron[0];
       compute_pi_adjusted_1d(sk.eig_s_a, sk.eig_s_g, tilde_gamma, s_a_pi, s_g_pi);
       core::Tensor<double> E({sk.d_a, sk.d_g}, false);
@@ -942,13 +925,13 @@ void KfacCurvatureEstimator::compute_pi_damping_cross(const double* kfac_diag,
       }
       unpack_dense_theta(m, E.matrix_view(), m_pi.data());
       if (inv_r >= 0.0) {
-        const std::size_t l1 = std::min(m.in_dim * m.out_dim,
-                                        num_params_ > m.offset ? num_params_ - m.offset : 0);
-        for (std::size_t i = 0; i < l1; ++i) pi_scale[m.offset + i] = sqrt_r;
+        const std::size_t l1 = std::min(m.in_dim * m.out_dim, num_params_ > m.offset ? num_params_ - m.offset : 0);
+        for (std::size_t i = 0; i < l1; ++i)
+          pi_scale[m.offset + i] = sqrt_r;
         if (m.has_bias) {
-          const std::size_t l2 =
-              std::min(m.out_dim, num_params_ > m.bias_offset ? num_params_ - m.bias_offset : 0);
-          for (std::size_t i = 0; i < l2; ++i) pi_scale[m.bias_offset + i] = sqrt_r;
+          const std::size_t l2 = std::min(m.out_dim, num_params_ > m.bias_offset ? num_params_ - m.bias_offset : 0);
+          for (std::size_t i = 0; i < l2; ++i)
+            pi_scale[m.bias_offset + i] = sqrt_r;
         }
       }
     } else if (m.kfac_type == ParamBlockType::QmcBlockedDense) {
@@ -966,7 +949,8 @@ void KfacCurvatureEstimator::compute_pi_damping_cross(const double* kfac_diag,
       }
       if (inv_r >= 0.0) {
         const std::size_t end = std::min(m.offset + m.size, num_params_);
-        for (std::size_t idx = m.offset; idx < end; ++idx) pi_scale[idx] = sqrt_r;
+        for (std::size_t idx = m.offset; idx < end; ++idx)
+          pi_scale[idx] = sqrt_r;
       }
     } else {
       const double* d = st.ema_diag.value.data();
@@ -988,7 +972,8 @@ void KfacCurvatureEstimator::calibrate_ekfac_diag(const double* ekfac_hat,
                                                   EkfacMode mode,
                                                   double* calibrated_out,
                                                   double shrink_tau) const {
-  if (num_params_ == 0) return;
+  if (num_params_ == 0)
+    return;
   if (mode == EkfacMode::Raw) {
     if (calibrated_out != ekfac_hat) {
       std::memcpy(calibrated_out, ekfac_hat, num_params_ * sizeof(double));
@@ -1011,9 +996,9 @@ void KfacCurvatureEstimator::calibrate_ekfac_diag(const double* ekfac_hat,
     constexpr double kEpsDiv = 1.0e-30;
     for (std::size_t bi = 0; bi < states_.size(); ++bi) {
       const ParamBlockMeta& m = states_[bi].meta;
-      const bool is_kron = (m.kfac_type == ParamBlockType::DenseKronecker ||
-                            m.kfac_type == ParamBlockType::RepeatedDenseKronecker ||
-                            m.kfac_type == ParamBlockType::QmcBlockedDense);
+      const bool is_kron =
+          (m.kfac_type == ParamBlockType::DenseKronecker || m.kfac_type == ParamBlockType::RepeatedDenseKronecker ||
+           m.kfac_type == ParamBlockType::QmcBlockedDense);
       if (!is_kron) {
         // Diagonal / ScaleShift / len<=1 blocks (e.g. simple_ee, norm_g):
         // blend subsample variance `ekfac_hat` with full-batch centered variance `0.5 * kfac_diag`
@@ -1034,10 +1019,9 @@ void KfacCurvatureEstimator::calibrate_ekfac_diag(const double* ekfac_hat,
                                  ? std::min(m.size, num_params_ > o1 ? num_params_ - o1 : 0)
                                  : std::min(m.in_dim * m.out_dim, num_params_ > o1 ? num_params_ - o1 : 0);
       const std::size_t o2 = m.has_bias ? m.bias_offset : 0;
-      const std::size_t l2 =
-          (m.kfac_type != ParamBlockType::QmcBlockedDense && m.has_bias)
-              ? std::min(m.out_dim, num_params_ > o2 ? num_params_ - o2 : 0)
-              : 0;
+      const std::size_t l2 = (m.kfac_type != ParamBlockType::QmcBlockedDense && m.has_bias)
+                                 ? std::min(m.out_dim, num_params_ > o2 ? num_params_ - o2 : 0)
+                                 : 0;
       double tr_k = 0.0, tr_e = 0.0;
       for (std::size_t i = 0; i < l1; ++i) {
         tr_k += kfac_diag[o1 + i];
@@ -1074,8 +1058,10 @@ void KfacCurvatureEstimator::calibrate_ekfac_diag(const double* ekfac_hat,
     auto calibrate_ranges = [&](std::size_t o1, std::size_t l1, std::size_t o2, std::size_t l2) {
       const std::size_t dim = l1 + l2;
       if (dim <= 1) {
-        for (std::size_t i = 0; i < l1 && o1 + i < num_params_; ++i) calibrated_out[o1 + i] = kfac_diag[o1 + i];
-        for (std::size_t i = 0; i < l2 && o2 + i < num_params_; ++i) calibrated_out[o2 + i] = kfac_diag[o2 + i];
+        for (std::size_t i = 0; i < l1 && o1 + i < num_params_; ++i)
+          calibrated_out[o1 + i] = kfac_diag[o1 + i];
+        for (std::size_t i = 0; i < l2 && o2 + i < num_params_; ++i)
+          calibrated_out[o2 + i] = kfac_diag[o2 + i];
         return;
       }
       double tr_k = 0.0;
@@ -1098,15 +1084,15 @@ void KfacCurvatureEstimator::calibrate_ekfac_diag(const double* ekfac_hat,
           calibrated_out[o2 + i] = ekfac_hat[o2 + i] * ratio;
         }
       } else {
-        for (std::size_t i = 0; i < l1 && o1 + i < num_params_; ++i) calibrated_out[o1 + i] = kfac_diag[o1 + i];
-        for (std::size_t i = 0; i < l2 && o2 + i < num_params_; ++i) calibrated_out[o2 + i] = kfac_diag[o2 + i];
+        for (std::size_t i = 0; i < l1 && o1 + i < num_params_; ++i)
+          calibrated_out[o1 + i] = kfac_diag[o1 + i];
+        for (std::size_t i = 0; i < l2 && o2 + i < num_params_; ++i)
+          calibrated_out[o2 + i] = kfac_diag[o2 + i];
       }
     };
 
-    if (m.kfac_type == ParamBlockType::DenseKronecker ||
-        m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
-      calibrate_ranges(m.offset, m.in_dim * m.out_dim,
-                       m.has_bias ? m.bias_offset : 0, m.has_bias ? m.out_dim : 0);
+    if (m.kfac_type == ParamBlockType::DenseKronecker || m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+      calibrate_ranges(m.offset, m.in_dim * m.out_dim, m.has_bias ? m.bias_offset : 0, m.has_bias ? m.out_dim : 0);
     } else {
       calibrate_ranges(m.offset, m.size, 0, 0);
     }
@@ -1115,10 +1101,10 @@ void KfacCurvatureEstimator::calibrate_ekfac_diag(const double* ekfac_hat,
 
 void KfacCurvatureEstimator::project_to_eigenbasis(const double* v_in, double* u_out) const {
   if (!eigenbases_ready_) {
-    throw std::logic_error(
-        "KfacCurvatureEstimator::project_to_eigenbasis called before update_eigenbases()");
+    throw std::logic_error("KfacCurvatureEstimator::project_to_eigenbasis called before update_eigenbases()");
   }
-  if (num_params_ == 0) return;
+  if (num_params_ == 0)
+    return;
   core::linalg::ScopedBlasSingleThread blas_guard;
   if (u_out != v_in) {
     std::memcpy(u_out, v_in, num_params_ * sizeof(double));
@@ -1126,16 +1112,15 @@ void KfacCurvatureEstimator::project_to_eigenbasis(const double* v_in, double* u
 
   for (const auto& st : states_) {
     const ParamBlockMeta& m = st.meta;
-    if (m.kfac_type == ParamBlockType::DenseKronecker ||
-        m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+    if (m.kfac_type == ParamBlockType::DenseKronecker || m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
       const SubKroneckerState& sk = st.kron[0];
       core::Tensor<double> V({sk.d_a, sk.d_g}, false);
       core::Tensor<double> tmp({sk.d_a, sk.d_g}, false);
       core::Tensor<double> U({sk.d_a, sk.d_g}, false);
       pack_dense_theta(m, v_in, V.matrix_view());
       // U = Q_A^T * V * Q_G:
-      core::linalg::gemm(sk.eig_q_a.matrix_view(), V.matrix_view(), tmp.matrix_view(),
-                         1.0, 0.0, core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans);
+      core::linalg::gemm(sk.eig_q_a.matrix_view(), V.matrix_view(), tmp.matrix_view(), 1.0, 0.0,
+                         core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans);
       core::linalg::gemm(tmp.matrix_view(), sk.eig_q_g.matrix_view(), U.matrix_view(), 1.0, 0.0);
       unpack_dense_theta(m, U.matrix_view(), u_out);
     } else if (m.kfac_type == ParamBlockType::QmcBlockedDense) {
@@ -1145,8 +1130,8 @@ void KfacCurvatureEstimator::project_to_eigenbasis(const double* v_in, double* u
         core::Tensor<double> tmp({sk.d_a, sk.d_g}, false);
         core::Tensor<double> U({sk.d_a, sk.d_g}, false);
         pack_qmc_atom_theta(m, j, v_in, V.matrix_view());
-        core::linalg::gemm(sk.eig_q_a.matrix_view(), V.matrix_view(), tmp.matrix_view(),
-                           1.0, 0.0, core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans);
+        core::linalg::gemm(sk.eig_q_a.matrix_view(), V.matrix_view(), tmp.matrix_view(), 1.0, 0.0,
+                           core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans);
         core::linalg::gemm(tmp.matrix_view(), sk.eig_q_g.matrix_view(), U.matrix_view(), 1.0, 0.0);
         unpack_qmc_atom_theta(m, j, U.matrix_view(), u_out);
       }
@@ -1168,10 +1153,10 @@ void KfacCurvatureEstimator::project_batch_to_eigenbasis(core::ConstMatrixView O
 
 void KfacCurvatureEstimator::lift_from_eigenbasis(const double* u_in, double* v_out) const {
   if (!eigenbases_ready_) {
-    throw std::logic_error(
-        "KfacCurvatureEstimator::lift_from_eigenbasis called before update_eigenbases()");
+    throw std::logic_error("KfacCurvatureEstimator::lift_from_eigenbasis called before update_eigenbases()");
   }
-  if (num_params_ == 0) return;
+  if (num_params_ == 0)
+    return;
   core::linalg::ScopedBlasSingleThread blas_guard;
   if (v_out != u_in) {
     std::memcpy(v_out, u_in, num_params_ * sizeof(double));
@@ -1179,8 +1164,7 @@ void KfacCurvatureEstimator::lift_from_eigenbasis(const double* u_in, double* v_
 
   for (const auto& st : states_) {
     const ParamBlockMeta& m = st.meta;
-    if (m.kfac_type == ParamBlockType::DenseKronecker ||
-        m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+    if (m.kfac_type == ParamBlockType::DenseKronecker || m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
       const SubKroneckerState& sk = st.kron[0];
       core::Tensor<double> U({sk.d_a, sk.d_g}, false);
       core::Tensor<double> tmp({sk.d_a, sk.d_g}, false);
@@ -1188,8 +1172,8 @@ void KfacCurvatureEstimator::lift_from_eigenbasis(const double* u_in, double* v_
       pack_dense_theta(m, u_in, U.matrix_view());
       // V = Q_A * U * Q_G^T:
       core::linalg::gemm(sk.eig_q_a.matrix_view(), U.matrix_view(), tmp.matrix_view(), 1.0, 0.0);
-      core::linalg::gemm(tmp.matrix_view(), sk.eig_q_g.matrix_view(), V.matrix_view(),
-                         1.0, 0.0, core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kTrans);
+      core::linalg::gemm(tmp.matrix_view(), sk.eig_q_g.matrix_view(), V.matrix_view(), 1.0, 0.0,
+                         core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kTrans);
       unpack_dense_theta(m, V.matrix_view(), v_out);
     } else if (m.kfac_type == ParamBlockType::QmcBlockedDense) {
       for (std::size_t j = 0; j < st.kron.size(); ++j) {
@@ -1199,37 +1183,37 @@ void KfacCurvatureEstimator::lift_from_eigenbasis(const double* u_in, double* v_
         core::Tensor<double> V({sk.d_a, sk.d_g}, false);
         pack_qmc_atom_theta(m, j, u_in, U.matrix_view());
         core::linalg::gemm(sk.eig_q_a.matrix_view(), U.matrix_view(), tmp.matrix_view(), 1.0, 0.0);
-        core::linalg::gemm(tmp.matrix_view(), sk.eig_q_g.matrix_view(), V.matrix_view(),
-                           1.0, 0.0, core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kTrans);
+        core::linalg::gemm(tmp.matrix_view(), sk.eig_q_g.matrix_view(), V.matrix_view(), 1.0, 0.0,
+                           core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kTrans);
         unpack_qmc_atom_theta(m, j, V.matrix_view(), v_out);
       }
     }
   }
 }
 
-void KfacCurvatureEstimator::flip_eigenbasis_signs_for_test(std::size_t block_idx,
-                                                            std::uint64_t seed) {
-  if (block_idx >= states_.size()) return;
+void KfacCurvatureEstimator::flip_eigenbasis_signs_for_test(std::size_t block_idx, std::uint64_t seed) {
+  if (block_idx >= states_.size())
+    return;
   core::PCG64 rng(seed);
   for (auto& sk : states_[block_idx].kron) {
     for (std::size_t c = 0; c < sk.d_a; ++c) {
       const double s = (rng.next_u64() & 1ULL) ? 1.0 : -1.0;
-      for (std::size_t r = 0; r < sk.d_a; ++r) sk.eig_q_a(r, c) *= s;
+      for (std::size_t r = 0; r < sk.d_a; ++r)
+        sk.eig_q_a(r, c) *= s;
     }
     for (std::size_t c = 0; c < sk.d_g; ++c) {
       const double s = (rng.next_u64() & 1ULL) ? 1.0 : -1.0;
-      for (std::size_t r = 0; r < sk.d_g; ++r) sk.eig_q_g(r, c) *= s;
+      for (std::size_t r = 0; r < sk.d_g; ++r)
+        sk.eig_q_g(r, c) *= s;
     }
   }
 }
 
-const core::Tensor<double>& KfacCurvatureEstimator::factor_A(std::size_t block_idx,
-                                                             std::size_t sub_idx) const {
+const core::Tensor<double>& KfacCurvatureEstimator::factor_A(std::size_t block_idx, std::size_t sub_idx) const {
   return states_.at(block_idx).kron.at(sub_idx).ema_a.value;
 }
 
-const core::Tensor<double>& KfacCurvatureEstimator::factor_G(std::size_t block_idx,
-                                                             std::size_t sub_idx) const {
+const core::Tensor<double>& KfacCurvatureEstimator::factor_G(std::size_t block_idx, std::size_t sub_idx) const {
   return states_.at(block_idx).kron.at(sub_idx).ema_g.value;
 }
 
@@ -1241,12 +1225,8 @@ const core::Tensor<double>& KfacCurvatureEstimator::factor_diag(std::size_t bloc
 // KfacOptimizer
 // -----------------------------------------------------------------------------
 
-KfacOptimizer::KfacOptimizer(KfacConfig cfg,
-                             const std::vector<ParamBlockMeta>& blocks,
-                             std::size_t num_params)
-    : cfg_(cfg),
-      estimator_(blocks, num_params, cfg.generic_diag_mode),
-      velocities_(num_params, 0.0) {
+KfacOptimizer::KfacOptimizer(KfacConfig cfg, const std::vector<ParamBlockMeta>& blocks, std::size_t num_params)
+    : cfg_(cfg), estimator_(blocks, num_params, cfg.generic_diag_mode), velocities_(num_params, 0.0) {
   // Pre-warm NUMA-local thread arena pool & per-thread accumulators during optimizer construction
   // so `step 0` never pays one-time 448 MB page-fault initialization overhead!
   const int nthreads = core::max_threads();
@@ -1282,8 +1262,7 @@ OptimizerStepStats KfacOptimizer::step_from_grad(double* params_inout,
   const double damp = cfg_.damping;
   const double id_weight = damp + cfg_.l2_reg;
 
-  if (batch_walkers > 0 &&
-      (!estimator_.inverses_ready() || (step_ % std::max(cfg_.cov_update_every, 1) == 0))) {
+  if (batch_walkers > 0 && (!estimator_.inverses_ready() || (step_ % std::max(cfg_.cov_update_every, 1) == 0))) {
     estimator_.finalize_batch_and_update_ema(batch_walkers, cfg_.cov_ema_decay, cfg_.center_diag);
   }
   if (!estimator_.inverses_ready() || step_ == 0 || (step_ % std::max(cfg_.invert_every, 1) == 0)) {
@@ -1347,14 +1326,13 @@ OptimizerStepStats KfacOptimizer::step_wavefunction(Wavefunction& wf,
   const bool cmplx = wf.is_complex();
 
   // Clip local energies using exact `evaluate_loss` (`loss.py:125-141, 290-305`) convention:
-  // Note: for complex wavefunctions with `clip_from_median == true`, `loss.py` sets `clip_center = median(Re(E_L)) + 0j`
-  // and `evaluate_loss` multiplies complex gradients by `2 / B` with uncentered `Im(E_L_clip)`!
-  LocalEnergyClipResult clip = clip_and_center_local_energies(
-      local_energy_re, local_energy_im, B, cmplx,
-      clip_local_energy, clip_from_median, center_at_clipped_energy, smc_weights);
+  // Note: for complex wavefunctions with `clip_from_median == true`, `loss.py` sets `clip_center = median(Re(E_L)) +
+  // 0j` and `evaluate_loss` multiplies complex gradients by `2 / B` with uncentered `Im(E_L_clip)`!
+  LocalEnergyClipResult clip =
+      clip_and_center_local_energies(local_energy_re, local_energy_im, B, cmplx, clip_local_energy, clip_from_median,
+                                     center_at_clipped_energy, smc_weights);
 
-  const bool update_cov =
-      !estimator_.inverses_ready() || (step_ % std::max(cfg_.cov_update_every, 1) == 0);
+  const bool update_cov = !estimator_.inverses_ready() || (step_ % std::max(cfg_.cov_update_every, 1) == 0);
   if (update_cov) {
     estimator_.begin_batch();
   }
@@ -1381,16 +1359,17 @@ OptimizerStepStats KfacOptimizer::step_wavefunction(Wavefunction& wf,
   if (multi_thread) {
     const bool grow_grads = (thread_grads_.size() < nt);
     const bool grow_accs = (update_cov && thread_accs_.size() < nt);
-    if (grow_grads) thread_grads_.resize(nt);
-    if (grow_accs) thread_accs_.resize(nt);
+    if (grow_grads)
+      thread_grads_.resize(nt);
+    if (grow_accs)
+      thread_accs_.resize(nt);
 #ifdef FERMINET_HAS_OPENMP
 #pragma omp parallel num_threads(nthreads)
     {
       const std::size_t tid = static_cast<std::size_t>(omp_get_thread_num());
       thread_grads_[tid].assign(P, 0.0);
       if (update_cov) {
-        if (thread_accs_[tid].num_blocks() != estimator_.num_blocks() ||
-            thread_accs_[tid].num_params() != P) {
+        if (thread_accs_[tid].num_blocks() != estimator_.num_blocks() || thread_accs_[tid].num_params() != P) {
           thread_accs_[tid].init(estimator_.blocks(), P, cfg_.generic_diag_mode);
         } else {
           thread_accs_[tid].begin_batch();
@@ -1401,8 +1380,7 @@ OptimizerStepStats KfacOptimizer::step_wavefunction(Wavefunction& wf,
     for (std::size_t t = 0; t < nt; ++t) {
       thread_grads_[t].assign(P, 0.0);
       if (update_cov) {
-        if (thread_accs_[t].num_blocks() != estimator_.num_blocks() ||
-            thread_accs_[t].num_params() != P) {
+        if (thread_accs_[t].num_blocks() != estimator_.num_blocks() || thread_accs_[t].num_params() != P) {
           thread_accs_[t].init(estimator_.blocks(), P, cfg_.generic_diag_mode);
         } else {
           thread_accs_[t].begin_batch();
@@ -1424,9 +1402,8 @@ OptimizerStepStats KfacOptimizer::step_wavefunction(Wavefunction& wf,
         const std::size_t tid = multi_thread ? static_cast<std::size_t>(core::thread_id()) : 0;
         KfacBlockAccumulator* sink = nullptr;
         if (update_cov) {
-          sink = multi_thread
-                     ? static_cast<KfacBlockAccumulator*>(&thread_accs_[tid])
-                     : static_cast<KfacBlockAccumulator*>(&estimator_);
+          sink = multi_thread ? static_cast<KfacBlockAccumulator*>(&thread_accs_[tid])
+                              : static_cast<KfacBlockAccumulator*>(&estimator_);
         }
         double* g_re = arena.alloc<double>(P);
         double* g_im = cmplx ? arena.alloc<double>(P) : nullptr;
@@ -1487,8 +1464,8 @@ OptimizerStepStats KfacOptimizer::step_wavefunction(Wavefunction& wf,
 
   theta_buf_.resize(P);
   wf.get_params(theta_buf_.data());
-  OptimizerStepStats st = step_from_grad(theta_buf_.data(), grad_buf_.data(),
-                                         update_cov ? B : 0, clip.mean_re, clip.variance);
+  OptimizerStepStats st =
+      step_from_grad(theta_buf_.data(), grad_buf_.data(), update_cov ? B : 0, clip.mean_re, clip.variance);
   st.loss_im = clip.mean_im;
   wf.set_params(theta_buf_.data());
   return st;

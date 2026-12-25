@@ -40,11 +40,8 @@ struct ExtractedHamTables;
 // =============================================================================
 
 template <typename T>
-using GpuLogPsiBatchFn = std::function<void(CudaContext& ctx,
-                                            std::size_t batch_size,
-                                            const T* d_R_b_x_d,
-                                            T* d_sign_out,
-                                            T* d_log_abs_out)>;
+using GpuLogPsiBatchFn =
+    std::function<void(CudaContext& ctx, std::size_t batch_size, const T* d_R_b_x_d, T* d_sign_out, T* d_log_abs_out)>;
 
 template <typename T>
 using GpuJetBatchFn = std::function<void(CudaContext& ctx,
@@ -91,7 +88,8 @@ class GpuLocalEnergy {
   /// Construct from `SystemSpec` and full `ham::HamiltonianOptions` (OBC/PBC, `ccecp`, `bfd`, `ph`, `gen_ecp`).
   GpuLocalEnergy(const SystemSpec& sys, const ham::HamiltonianOptions& opts);
 
-  /// Convenience constructor from `SystemSpec`, `ham::PPOptions`, and optional global `pp_type` (`"ccecp"`, `"bfd"`, etc.).
+  /// Convenience constructor from `SystemSpec`, `ham::PPOptions`, and optional global `pp_type` (`"ccecp"`, `"bfd"`,
+  /// etc.).
   GpuLocalEnergy(const SystemSpec& sys,
                  const ham::PPOptions& pp_opts,
                  const std::string& pp_type = "",
@@ -403,10 +401,7 @@ class GpuScfTarget {
   std::size_t num_electrons() const noexcept { return spec_.system.num_electrons(); }
   std::size_t coord_dim() const noexcept { return spec_.system.coord_dim(); }
 
-  void eval_ao_batch(CudaContext& ctx,
-                     std::size_t num_points,
-                     const T* d_pts_x_3,
-                     T* d_ao_out) const;
+  void eval_ao_batch(CudaContext& ctx, std::size_t num_points, const T* d_pts_x_3, T* d_ao_out) const;
 
   void eval_target_matrices_batch(CudaContext& ctx,
                                   std::size_t batch_size,
@@ -467,8 +462,7 @@ class GpuScfTarget {
   }
 
   GpuJetBatchFn<T> make_jet_fn() const {
-    return [this](CudaContext& ctx, std::size_t B, const T* d_R, T* d_s, T* d_la, T* d_g, T* d_lap,
-                  const T* d_chol) {
+    return [this](CudaContext& ctx, std::size_t B, const T* d_R, T* d_s, T* d_la, T* d_g, T* d_lap, const T* d_chol) {
       this->eval_jet_batch(ctx, B, d_R, d_s, d_la, d_g, d_lap, d_chol);
     };
   }

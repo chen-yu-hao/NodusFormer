@@ -40,8 +40,10 @@ template <typename T>
 inline int vg_env_tile_rows() noexcept {
   static const int tile = []() {
     const char* env = std::getenv("FERMINET_VG_ENV_TILE");
-    if (env != nullptr && env[0] == '2') return 2;
-    if (env != nullptr && env[0] == '4') return 4;
+    if (env != nullptr && env[0] == '2')
+      return 2;
+    if (env != nullptr && env[0] == '4')
+      return 4;
     return 4;
   }();
   return tile;
@@ -70,7 +72,8 @@ struct VgStageProfiler {
   }
 
   ~VgStageProfiler() noexcept {
-    if (!active || std::uncaught_exceptions() != 0) return;
+    if (!active || std::uncaught_exceptions() != 0)
+      return;
     try {
       if (marks.size() >= 2) {
         marks.back().ev.synchronize();
@@ -88,7 +91,8 @@ struct VgStageProfiler {
   }
 
   void mark(const char* name) {
-    if (!active) return;
+    if (!active)
+      return;
     CudaEventHandle ev(0);
     ev.record(stream);
     marks.push_back(Mark{name, std::move(ev)});
@@ -104,50 +108,66 @@ constexpr std::size_t kPairFeatDim = net::kNfPairFeatDim;
 
 template <typename T>
 __device__ __forceinline__ T vg_fma(T a, T b, T c) {
-  if constexpr (std::is_same_v<T, float>) return fmaf(a, b, c);
-  else return fma(a, b, c);
+  if constexpr (std::is_same_v<T, float>)
+    return fmaf(a, b, c);
+  else
+    return fma(a, b, c);
 }
 
 template <typename T>
 __device__ __forceinline__ T vg_exp(T x) {
-  if constexpr (std::is_same_v<T, float>) return expf(x);
-  else return exp(x);
+  if constexpr (std::is_same_v<T, float>)
+    return expf(x);
+  else
+    return exp(x);
 }
 
 template <typename T>
 __device__ __forceinline__ T vg_tanh(T x) {
-  if constexpr (std::is_same_v<T, float>) return tanhf(x);
-  else return tanh(x);
+  if constexpr (std::is_same_v<T, float>)
+    return tanhf(x);
+  else
+    return tanh(x);
 }
 
 template <typename T>
 __device__ __forceinline__ T vg_sqrt(T x) {
-  if constexpr (std::is_same_v<T, float>) return sqrtf(x);
-  else return sqrt(x);
+  if constexpr (std::is_same_v<T, float>)
+    return sqrtf(x);
+  else
+    return sqrt(x);
 }
 
 template <typename T>
 __device__ __forceinline__ T vg_rsqrt(T x) {
-  if constexpr (std::is_same_v<T, float>) return rsqrtf(x);
-  else return rsqrt(x);
+  if constexpr (std::is_same_v<T, float>)
+    return rsqrtf(x);
+  else
+    return rsqrt(x);
 }
 
 template <typename T>
 __device__ __forceinline__ T vg_fabs(T x) {
-  if constexpr (std::is_same_v<T, float>) return fabsf(x);
-  else return fabs(x);
+  if constexpr (std::is_same_v<T, float>)
+    return fabsf(x);
+  else
+    return fabs(x);
 }
 
 template <typename T>
 __device__ __forceinline__ T vg_log(T x) {
-  if constexpr (std::is_same_v<T, float>) return logf(x);
-  else return log(x);
+  if constexpr (std::is_same_v<T, float>)
+    return logf(x);
+  else
+    return log(x);
 }
 
 template <typename T>
 __device__ __forceinline__ T vg_log1p(T x) {
-  if constexpr (std::is_same_v<T, float>) return log1pf(x);
-  else return log1p(x);
+  if constexpr (std::is_same_v<T, float>)
+    return log1pf(x);
+  else
+    return log1p(x);
 }
 
 template <typename T>
@@ -191,7 +211,8 @@ __device__ __forceinline__ T vg_warp_max(T val) {
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
     const T o = __shfl_xor_sync(kFullMask, val, off);
-    if (o > val) val = o;
+    if (o > val)
+      val = o;
   }
   return val;
 }
@@ -270,8 +291,7 @@ __device__ __forceinline__ void vg_rescale_s_ds(T r, T& s, T& ds) {
 template <int Tag, typename T, typename KernelFn>
 inline bool configure_vg_smem(CudaContext& ctx, KernelFn kernel, std::size_t smem_bytes) {
   (void)Tag;
-  const bool need_max_shared =
-      (smem_bytes >= 16384u) || (smem_bytes + 256u > ctx.props().shared_mem_per_block);
+  const bool need_max_shared = (smem_bytes >= 16384u) || (smem_bytes + 256u > ctx.props().shared_mem_per_block);
   return configure_kernel_smem(ctx, kernel, smem_bytes, need_max_shared);
 }
 
@@ -292,7 +312,8 @@ __global__ void build_1e_feat_valgrad_obc_kernel(std::size_t B_c,
                                                  T* __restrict__ d_r_ae_out) {
   const unsigned int atom_slots = (na > 0) ? static_cast<unsigned int>(na) : 1u;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= B_c * ne * atom_slots) return;
+  if (idx >= B_c * ne * atom_slots)
+    return;
 
   const unsigned int ne_u = static_cast<unsigned int>(ne);
   const std::size_t bi = idx / atom_slots;
@@ -304,7 +325,8 @@ __global__ void build_1e_feat_valgrad_obc_kernel(std::size_t B_c,
   if (I == 0u) {
     feat_out[bi * d_in + d1] = d_spins[bi % ne_u];
   }
-  if (na == 0) return;
+  if (na == 0)
+    return;
 
   const T* ri = d_R + bi * 3;
   const T* aI = d_atoms + static_cast<std::size_t>(I) * 3;
@@ -333,10 +355,9 @@ __global__ void build_1e_feat_valgrad_obc_kernel(std::size_t B_c,
     dst[3] = u2 * s;
   }
   if (fp.zora_features) {
-    const T z_s =
-        (I < static_cast<unsigned int>(fp.z_scale_len) && fp.d_z_scale != nullptr)
-            ? static_cast<T>(fp.d_z_scale[I])
-            : T(1);
+    const T z_s = (I < static_cast<unsigned int>(fp.z_scale_len) && fp.d_z_scale != nullptr)
+                      ? static_cast<T>(fp.d_z_scale[I])
+                      : T(1);
     const T g_z = z_s / (T(1) + z_s * r);
     dst[4] = vg_log1p(z_s * r);
     dst[5] = u0 * g_z;
@@ -348,16 +369,16 @@ __global__ void build_1e_feat_valgrad_obc_kernel(std::size_t B_c,
 // Zero-`sqrtf`, SMEM-cached unordered-pair RBF builder (`16` threads per pair = 100% active lanes!).
 // Replaces 32x redundant `unpack_upair_dev` `sqrtf` calls and 50% idle threads!
 template <typename T, bool WriteD1 = true, bool CoreRbf = false>
-__global__ __launch_bounds__(256) void valgrad_build_upair_rbf_smem_kernel(
-    std::size_t B_c,
-    unsigned int ne,
-    unsigned int n_upairs,
-    const T* __restrict__ d_R,
-    const T* __restrict__ d_spins,
-    T* __restrict__ pair_f_u_out,
-    T* __restrict__ pair_d1_u_out) {
+__global__ __launch_bounds__(256) void valgrad_build_upair_rbf_smem_kernel(std::size_t B_c,
+                                                                           unsigned int ne,
+                                                                           unsigned int n_upairs,
+                                                                           const T* __restrict__ d_R,
+                                                                           const T* __restrict__ d_spins,
+                                                                           T* __restrict__ pair_f_u_out,
+                                                                           T* __restrict__ pair_d1_u_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.y);
-  if (b >= B_c) return;
+  if (b >= B_c)
+    return;
   const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
   const unsigned int D = 3u * ne;
 
@@ -366,12 +387,14 @@ __global__ __launch_bounds__(256) void valgrad_build_upair_rbf_smem_kernel(
   T* s_spins = s_R + D;
 
   const T* R_b = d_R + b * D;
-  for (unsigned int d = tid; d < D; d += 256u) s_R[d] = R_b[d];
-  for (unsigned int i = tid; i < ne; i += 256u) s_spins[i] = d_spins[i];
+  for (unsigned int d = tid; d < D; d += 256u)
+    s_R[d] = R_b[d];
+  for (unsigned int i = tid; i < ne; i += 256u)
+    s_spins[i] = d_spins[i];
   __syncthreads();
 
-  const unsigned int hw = tid >> 4;        // 0..15
-  const unsigned int k = tid & 15u;        // 0..15 (exact RBF index!)
+  const unsigned int hw = tid >> 4;  // 0..15
+  const unsigned int k = tid & 15u;  // 0..15 (exact RBF index!)
   const unsigned int pb = static_cast<unsigned int>(blockIdx.x);
   const unsigned int n_pb = static_cast<unsigned int>(gridDim.x);
   const std::size_t base_up = b * static_cast<std::size_t>(n_upairs);
@@ -381,10 +404,11 @@ __global__ __launch_bounds__(256) void valgrad_build_upair_rbf_smem_kernel(
   const unsigned int group_stride = n_pb * 16u;
   for (unsigned int iter = 0u;; ++iter) {
     const unsigned int base_i = iter * group_stride;
-    if (base_i + 1u >= ne) break;
-    const unsigned int i =
-        (iter & 1u) ? (base_i + (group_stride - 1u - group_id)) : (base_i + group_id);
-    if (i + 1u >= ne) continue;
+    if (base_i + 1u >= ne)
+      break;
+    const unsigned int i = (iter & 1u) ? (base_i + (group_stride - 1u - group_id)) : (base_i + group_id);
+    if (i + 1u >= ne)
+      continue;
     const unsigned int row0 = upair_row_start_u32(i, ne);
     const T rix = s_R[i * 3u + 0u];
     const T riy = s_R[i * 3u + 1u];
@@ -414,21 +438,21 @@ __global__ __launch_bounds__(256) void valgrad_build_upair_rbf_smem_kernel(
 // =============================================================================
 
 template <typename T, int kC>
-__global__ __launch_bounds__(128) void fused_tanh_res_g0_rmsnorm_spec_warp_kernel(
-    const T* __restrict__ x_in,
-    const T* __restrict__ z_lin,
-    std::size_t z_ld,
-    const T* __restrict__ z_bias,
-    const T* __restrict__ g0,
-    const T* __restrict__ g0_scale,
-    const T* __restrict__ norm_scale,
-    T* __restrict__ tanh_out,
-    T* __restrict__ prenorm_out,
-    T* __restrict__ out,
-    std::size_t rows) {
+__global__ __launch_bounds__(128) void fused_tanh_res_g0_rmsnorm_spec_warp_kernel(const T* __restrict__ x_in,
+                                                                                  const T* __restrict__ z_lin,
+                                                                                  std::size_t z_ld,
+                                                                                  const T* __restrict__ z_bias,
+                                                                                  const T* __restrict__ g0,
+                                                                                  const T* __restrict__ g0_scale,
+                                                                                  const T* __restrict__ norm_scale,
+                                                                                  T* __restrict__ tanh_out,
+                                                                                  T* __restrict__ prenorm_out,
+                                                                                  T* __restrict__ out,
+                                                                                  std::size_t rows) {
   const std::size_t row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const unsigned int lane = static_cast<unsigned int>(threadIdx.x & 31);
-  if (row >= rows) return;
+  if (row >= rows)
+    return;
 
   constexpr int kItems = kC / 32;
   const std::size_t base = row * static_cast<std::size_t>(kC);
@@ -440,12 +464,14 @@ __global__ __launch_bounds__(128) void fused_tanh_res_g0_rmsnorm_spec_warp_kerne
   for (int k = 0; k < kItems; ++k) {
     const unsigned int c = static_cast<unsigned int>(k * 32) + lane;
     const T th = vg_tanh(z_lin[zbase + c] + vg_ldg(z_bias + c));
-    if (tanh_out != nullptr) tanh_out[base + c] = th;
+    if (tanh_out != nullptr)
+      tanh_out[base + c] = th;
     T pre = x_in[base + c] + th;
     if (g0_scale != nullptr && g0 != nullptr) {
       pre = vg_fma(vg_ldg(g0_scale + c), g0[base + c], pre);
     }
-    if (prenorm_out != nullptr) prenorm_out[base + c] = pre;
+    if (prenorm_out != nullptr)
+      prenorm_out[base + c] = pre;
     pre_reg[k] = pre;
     if (norm_scale == nullptr) {
       out[base + c] = pre;
@@ -453,7 +479,8 @@ __global__ __launch_bounds__(128) void fused_tanh_res_g0_rmsnorm_spec_warp_kerne
       ms = vg_fma(pre, pre, ms);
     }
   }
-  if (norm_scale == nullptr) return;
+  if (norm_scale == nullptr)
+    return;
 
   constexpr T kInvC = T(1) / static_cast<T>(kC);
   const T s = vg_rsqrt(vg_warp_sum<T>(ms) * kInvC + static_cast<T>(kRmsNormEps));
@@ -465,42 +492,46 @@ __global__ __launch_bounds__(128) void fused_tanh_res_g0_rmsnorm_spec_warp_kerne
 }
 
 template <typename T>
-__global__ __launch_bounds__(128) void fused_tanh_res_g0_rmsnorm_strided_warp_kernel(
-    const T* __restrict__ x_in,
-    const T* __restrict__ z_lin,
-    std::size_t z_ld,
-    const T* __restrict__ z_bias,
-    const T* __restrict__ g0,
-    const T* __restrict__ g0_scale,
-    const T* __restrict__ norm_scale,
-    T* __restrict__ tanh_out,
-    T* __restrict__ prenorm_out,
-    T* __restrict__ out,
-    std::size_t rows,
-    std::size_t C) {
+__global__ __launch_bounds__(128) void fused_tanh_res_g0_rmsnorm_strided_warp_kernel(const T* __restrict__ x_in,
+                                                                                     const T* __restrict__ z_lin,
+                                                                                     std::size_t z_ld,
+                                                                                     const T* __restrict__ z_bias,
+                                                                                     const T* __restrict__ g0,
+                                                                                     const T* __restrict__ g0_scale,
+                                                                                     const T* __restrict__ norm_scale,
+                                                                                     T* __restrict__ tanh_out,
+                                                                                     T* __restrict__ prenorm_out,
+                                                                                     T* __restrict__ out,
+                                                                                     std::size_t rows,
+                                                                                     std::size_t C) {
   const std::size_t row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x & 31);
-  if (row >= rows || C == 0) return;
+  if (row >= rows || C == 0)
+    return;
 
   const std::size_t base = row * C;
   const std::size_t zbase = row * z_ld;
   T ms = T(0);
   for (std::size_t c = static_cast<std::size_t>(lane); c < C; c += 32) {
     const T th = vg_tanh(z_lin[zbase + c] + vg_ldg(z_bias + c));
-    if (tanh_out != nullptr) tanh_out[base + c] = th;
+    if (tanh_out != nullptr)
+      tanh_out[base + c] = th;
     T pre = x_in[base + c] + th;
     if (g0_scale != nullptr && g0 != nullptr) {
       pre = vg_fma(vg_ldg(g0_scale + c), g0[base + c], pre);
     }
-    if (prenorm_out != nullptr) prenorm_out[base + c] = pre;
+    if (prenorm_out != nullptr)
+      prenorm_out[base + c] = pre;
     if (norm_scale == nullptr) {
       out[base + c] = pre;
     } else {
-      if (prenorm_out == nullptr) out[base + c] = pre;
+      if (prenorm_out == nullptr)
+        out[base + c] = pre;
       ms = vg_fma(pre, pre, ms);
     }
   }
-  if (norm_scale == nullptr) return;
+  if (norm_scale == nullptr)
+    return;
   const T s = vg_rsqrt(vg_warp_sum<T>(ms) / static_cast<T>(C) + static_cast<T>(kRmsNormEps));
   for (std::size_t c = static_cast<std::size_t>(lane); c < C; c += 32) {
     const T pre = (prenorm_out != nullptr) ? prenorm_out[base + c] : out[base + c];
@@ -543,22 +574,22 @@ inline void launch_fused_tanh_res_g0_rmsnorm(CudaContext& ctx,
 }
 
 template <typename T, int kC>
-__global__ __launch_bounds__(128) void fused_rmsnorm_g0_tanh_vjp_spec_warp_kernel(
-    const T* __restrict__ prenorm,
-    const T* __restrict__ norm_scale,
-    const T* __restrict__ dy_in,
-    const T* __restrict__ g0_scale,
-    T* __restrict__ dg0_acc,
-    bool init_dg0_acc,
-    bool add_dg0_to_dx,
-    const T* __restrict__ tanh_y,
-    T* __restrict__ dx_out,
-    T* __restrict__ dz_out,
-    std::size_t dz_ld,
-    std::size_t rows) {
+__global__ __launch_bounds__(128) void fused_rmsnorm_g0_tanh_vjp_spec_warp_kernel(const T* __restrict__ prenorm,
+                                                                                  const T* __restrict__ norm_scale,
+                                                                                  const T* __restrict__ dy_in,
+                                                                                  const T* __restrict__ g0_scale,
+                                                                                  T* __restrict__ dg0_acc,
+                                                                                  bool init_dg0_acc,
+                                                                                  bool add_dg0_to_dx,
+                                                                                  const T* __restrict__ tanh_y,
+                                                                                  T* __restrict__ dx_out,
+                                                                                  T* __restrict__ dz_out,
+                                                                                  std::size_t dz_ld,
+                                                                                  std::size_t rows) {
   const std::size_t row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const unsigned int lane = static_cast<unsigned int>(threadIdx.x & 31);
-  if (row >= rows) return;
+  if (row >= rows)
+    return;
 
   constexpr int kItems = kC / 32;
   const std::size_t base = row * static_cast<std::size_t>(kC);
@@ -570,8 +601,8 @@ __global__ __launch_bounds__(128) void fused_rmsnorm_g0_tanh_vjp_spec_warp_kerne
       const unsigned int c = static_cast<unsigned int>(k * 32) + lane;
       const T dx = dy_in[base + c];
       if (g0_scale != nullptr && dg0_acc != nullptr) {
-        dg0_acc[base + c] = init_dg0_acc ? (dx * vg_ldg(g0_scale + c))
-                                         : vg_fma(dx, vg_ldg(g0_scale + c), dg0_acc[base + c]);
+        dg0_acc[base + c] =
+            init_dg0_acc ? (dx * vg_ldg(g0_scale + c)) : vg_fma(dx, vg_ldg(g0_scale + c), dg0_acc[base + c]);
       }
       if (dx_out != nullptr) {
         dx_out[base + c] = add_dg0_to_dx ? (dx + dg0_acc[base + c]) : dx;
@@ -607,8 +638,8 @@ __global__ __launch_bounds__(128) void fused_rmsnorm_g0_tanh_vjp_spec_warp_kerne
     const unsigned int c = static_cast<unsigned int>(k * 32) + lane;
     const T dx = s * vg_fma(-xr[k], s2_coeff, dysc[k]);
     if (g0_scale != nullptr && dg0_acc != nullptr) {
-      dg0_acc[base + c] = init_dg0_acc ? (dx * vg_ldg(g0_scale + c))
-                                       : vg_fma(dx, vg_ldg(g0_scale + c), dg0_acc[base + c]);
+      dg0_acc[base + c] =
+          init_dg0_acc ? (dx * vg_ldg(g0_scale + c)) : vg_fma(dx, vg_ldg(g0_scale + c), dg0_acc[base + c]);
     }
     if (dx_out != nullptr) {
       dx_out[base + c] = add_dg0_to_dx ? (dx + dg0_acc[base + c]) : dx;
@@ -621,23 +652,23 @@ __global__ __launch_bounds__(128) void fused_rmsnorm_g0_tanh_vjp_spec_warp_kerne
 }
 
 template <typename T>
-__global__ __launch_bounds__(128) void fused_rmsnorm_g0_tanh_vjp_warp_kernel(
-    const T* __restrict__ prenorm,
-    const T* __restrict__ norm_scale,
-    const T* __restrict__ dy_in,
-    const T* __restrict__ g0_scale,
-    T* __restrict__ dg0_acc,
-    bool init_dg0_acc,
-    bool add_dg0_to_dx,
-    const T* __restrict__ tanh_y,
-    T* __restrict__ dx_out,
-    T* __restrict__ dz_out,
-    std::size_t dz_ld,
-    std::size_t rows,
-    std::size_t C) {
+__global__ __launch_bounds__(128) void fused_rmsnorm_g0_tanh_vjp_warp_kernel(const T* __restrict__ prenorm,
+                                                                             const T* __restrict__ norm_scale,
+                                                                             const T* __restrict__ dy_in,
+                                                                             const T* __restrict__ g0_scale,
+                                                                             T* __restrict__ dg0_acc,
+                                                                             bool init_dg0_acc,
+                                                                             bool add_dg0_to_dx,
+                                                                             const T* __restrict__ tanh_y,
+                                                                             T* __restrict__ dx_out,
+                                                                             T* __restrict__ dz_out,
+                                                                             std::size_t dz_ld,
+                                                                             std::size_t rows,
+                                                                             std::size_t C) {
   const std::size_t row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x & 31);
-  if (row >= rows || C == 0) return;
+  if (row >= rows || C == 0)
+    return;
 
   const std::size_t base = row * C;
   const std::size_t dz_base = row * dz_ld;
@@ -646,8 +677,8 @@ __global__ __launch_bounds__(128) void fused_rmsnorm_g0_tanh_vjp_warp_kernel(
     for (std::size_t c = static_cast<std::size_t>(lane); c < C; c += 32) {
       const T dx = dy_in[base + c];
       if (g0_scale != nullptr && dg0_acc != nullptr) {
-        dg0_acc[base + c] = init_dg0_acc ? (dx * vg_ldg(g0_scale + c))
-                                         : vg_fma(dx, vg_ldg(g0_scale + c), dg0_acc[base + c]);
+        dg0_acc[base + c] =
+            init_dg0_acc ? (dx * vg_ldg(g0_scale + c)) : vg_fma(dx, vg_ldg(g0_scale + c), dg0_acc[base + c]);
       }
       if (dx_out != nullptr) {
         dx_out[base + c] = add_dg0_to_dx ? (dx + dg0_acc[base + c]) : dx;
@@ -673,8 +704,8 @@ __global__ __launch_bounds__(128) void fused_rmsnorm_g0_tanh_vjp_warp_kernel(
   for (std::size_t c = static_cast<std::size_t>(lane); c < C; c += 32) {
     const T dx = s * vg_fma(-prenorm[base + c], s2_coeff, dy_in[base + c] * vg_ldg(norm_scale + c));
     if (g0_scale != nullptr && dg0_acc != nullptr) {
-      dg0_acc[base + c] = init_dg0_acc ? (dx * vg_ldg(g0_scale + c))
-                                       : vg_fma(dx, vg_ldg(g0_scale + c), dg0_acc[base + c]);
+      dg0_acc[base + c] =
+          init_dg0_acc ? (dx * vg_ldg(g0_scale + c)) : vg_fma(dx, vg_ldg(g0_scale + c), dg0_acc[base + c]);
     }
     if (dx_out != nullptr) {
       dx_out[base + c] = add_dg0_to_dx ? (dx + dg0_acc[base + c]) : dx;
@@ -703,36 +734,36 @@ inline void launch_fused_rmsnorm_g0_tanh_vjp(CudaContext& ctx,
                                              std::size_t C) {
   const unsigned int blks = static_cast<unsigned int>((rows * 32 + 127) / 128);
   if (C == 256) {
-    fused_rmsnorm_g0_tanh_vjp_spec_warp_kernel<T, 256><<<blks, 128, 0, ctx.stream()>>>(
-        prenorm, norm_scale, dy_in, g0_scale, dg0_acc, init_dg0_acc, add_dg0_to_dx, tanh_y, dx_out,
-        dz_out, dz_ld, rows);
+    fused_rmsnorm_g0_tanh_vjp_spec_warp_kernel<T, 256>
+        <<<blks, 128, 0, ctx.stream()>>>(prenorm, norm_scale, dy_in, g0_scale, dg0_acc, init_dg0_acc, add_dg0_to_dx,
+                                         tanh_y, dx_out, dz_out, dz_ld, rows);
     FERMINET_CUDA_LAUNCH_CHECK();
   } else if (C == 64) {
-    fused_rmsnorm_g0_tanh_vjp_spec_warp_kernel<T, 64><<<blks, 128, 0, ctx.stream()>>>(
-        prenorm, norm_scale, dy_in, g0_scale, dg0_acc, init_dg0_acc, add_dg0_to_dx, tanh_y, dx_out,
-        dz_out, dz_ld, rows);
+    fused_rmsnorm_g0_tanh_vjp_spec_warp_kernel<T, 64>
+        <<<blks, 128, 0, ctx.stream()>>>(prenorm, norm_scale, dy_in, g0_scale, dg0_acc, init_dg0_acc, add_dg0_to_dx,
+                                         tanh_y, dx_out, dz_out, dz_ld, rows);
     FERMINET_CUDA_LAUNCH_CHECK();
   } else if (C == 128) {
-    fused_rmsnorm_g0_tanh_vjp_spec_warp_kernel<T, 128><<<blks, 128, 0, ctx.stream()>>>(
-        prenorm, norm_scale, dy_in, g0_scale, dg0_acc, init_dg0_acc, add_dg0_to_dx, tanh_y, dx_out,
-        dz_out, dz_ld, rows);
+    fused_rmsnorm_g0_tanh_vjp_spec_warp_kernel<T, 128>
+        <<<blks, 128, 0, ctx.stream()>>>(prenorm, norm_scale, dy_in, g0_scale, dg0_acc, init_dg0_acc, add_dg0_to_dx,
+                                         tanh_y, dx_out, dz_out, dz_ld, rows);
     FERMINET_CUDA_LAUNCH_CHECK();
   } else {
-    fused_rmsnorm_g0_tanh_vjp_warp_kernel<T><<<blks, 128, 0, ctx.stream()>>>(
-        prenorm, norm_scale, dy_in, g0_scale, dg0_acc, init_dg0_acc, add_dg0_to_dx, tanh_y, dx_out,
-        dz_out, dz_ld, rows, C);
+    fused_rmsnorm_g0_tanh_vjp_warp_kernel<T><<<blks, 128, 0, ctx.stream()>>>(prenorm, norm_scale, dy_in, g0_scale,
+                                                                             dg0_acc, init_dg0_acc, add_dg0_to_dx,
+                                                                             tanh_y, dx_out, dz_out, dz_ld, rows, C);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
 // Vectorized 128-bit in-place `tanh(z + bias)` & `dz *= (1 - y^2)` kernels.
-static __global__ __launch_bounds__(256) void valgrad_tanh_bias_f32x4_kernel(
-    float* __restrict__ z,
-    const float* __restrict__ bias,
-    std::size_t rows,
-    unsigned int C4) {
+static __global__ __launch_bounds__(256) void valgrad_tanh_bias_f32x4_kernel(float* __restrict__ z,
+                                                                             const float* __restrict__ bias,
+                                                                             std::size_t rows,
+                                                                             unsigned int C4) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * 256 + threadIdx.x;
-  if (idx >= rows * C4) return;
+  if (idx >= rows * C4)
+    return;
   const unsigned int c4 = static_cast<unsigned int>(idx % C4);
   const float4 b = reinterpret_cast<const float4*>(bias)[c4];
   float4 v = reinterpret_cast<float4*>(z)[idx];
@@ -743,13 +774,13 @@ static __global__ __launch_bounds__(256) void valgrad_tanh_bias_f32x4_kernel(
   reinterpret_cast<float4*>(z)[idx] = v;
 }
 
-static __global__ __launch_bounds__(256) void valgrad_tanh_bias_f64x2_kernel(
-    double* __restrict__ z,
-    const double* __restrict__ bias,
-    std::size_t rows,
-    unsigned int C2) {
+static __global__ __launch_bounds__(256) void valgrad_tanh_bias_f64x2_kernel(double* __restrict__ z,
+                                                                             const double* __restrict__ bias,
+                                                                             std::size_t rows,
+                                                                             unsigned int C2) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * 256 + threadIdx.x;
-  if (idx >= rows * C2) return;
+  if (idx >= rows * C2)
+    return;
   const unsigned int c2 = static_cast<unsigned int>(idx % C2);
   const double2 b = reinterpret_cast<const double2*>(bias)[c2];
   double2 v = reinterpret_cast<double2*>(z)[idx];
@@ -758,12 +789,12 @@ static __global__ __launch_bounds__(256) void valgrad_tanh_bias_f64x2_kernel(
   reinterpret_cast<double2*>(z)[idx] = v;
 }
 
-static __global__ __launch_bounds__(256) void valgrad_tanh_vjp_f32x4_kernel(
-    const float* __restrict__ y,
-    float* __restrict__ dz,
-    std::size_t n4) {
+static __global__ __launch_bounds__(256) void valgrad_tanh_vjp_f32x4_kernel(const float* __restrict__ y,
+                                                                            float* __restrict__ dz,
+                                                                            std::size_t n4) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * 256 + threadIdx.x;
-  if (idx >= n4) return;
+  if (idx >= n4)
+    return;
   const float4 yv = reinterpret_cast<const float4*>(y)[idx];
   float4 dv = reinterpret_cast<float4*>(dz)[idx];
   dv.x *= (1.0f - yv.x * yv.x);
@@ -773,12 +804,12 @@ static __global__ __launch_bounds__(256) void valgrad_tanh_vjp_f32x4_kernel(
   reinterpret_cast<float4*>(dz)[idx] = dv;
 }
 
-static __global__ __launch_bounds__(256) void valgrad_tanh_vjp_f64x2_kernel(
-    const double* __restrict__ y,
-    double* __restrict__ dz,
-    std::size_t n2) {
+static __global__ __launch_bounds__(256) void valgrad_tanh_vjp_f64x2_kernel(const double* __restrict__ y,
+                                                                            double* __restrict__ dz,
+                                                                            std::size_t n2) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * 256 + threadIdx.x;
-  if (idx >= n2) return;
+  if (idx >= n2)
+    return;
   const double2 yv = reinterpret_cast<const double2*>(y)[idx];
   double2 dv = reinterpret_cast<double2*>(dz)[idx];
   dv.x *= (1.0 - yv.x * yv.x);
@@ -789,7 +820,8 @@ static __global__ __launch_bounds__(256) void valgrad_tanh_vjp_f64x2_kernel(
 template <typename T>
 inline bool launch_tanh_bias_vec(CudaContext& ctx, T* z, const T* bias, std::size_t rows, std::size_t C) {
   if constexpr (std::is_same_v<T, float>) {
-    if ((C & 3u) == 0u && ((reinterpret_cast<std::uintptr_t>(z) | reinterpret_cast<std::uintptr_t>(bias)) & 15u) == 0u) {
+    if ((C & 3u) == 0u &&
+        ((reinterpret_cast<std::uintptr_t>(z) | reinterpret_cast<std::uintptr_t>(bias)) & 15u) == 0u) {
       const std::size_t n4 = rows * (C >> 2);
       valgrad_tanh_bias_f32x4_kernel<<<static_cast<unsigned int>((n4 + 255) / 256), 256, 0, ctx.stream()>>>(
           z, bias, rows, static_cast<unsigned int>(C >> 2));
@@ -797,7 +829,8 @@ inline bool launch_tanh_bias_vec(CudaContext& ctx, T* z, const T* bias, std::siz
       return true;
     }
   } else {
-    if ((C & 1u) == 0u && ((reinterpret_cast<std::uintptr_t>(z) | reinterpret_cast<std::uintptr_t>(bias)) & 15u) == 0u) {
+    if ((C & 1u) == 0u &&
+        ((reinterpret_cast<std::uintptr_t>(z) | reinterpret_cast<std::uintptr_t>(bias)) & 15u) == 0u) {
       const std::size_t n2 = rows * (C >> 1);
       valgrad_tanh_bias_f64x2_kernel<<<static_cast<unsigned int>((n2 + 255) / 256), 256, 0, ctx.stream()>>>(
           z, bias, rows, static_cast<unsigned int>(C >> 1));
@@ -811,18 +844,18 @@ inline bool launch_tanh_bias_vec(CudaContext& ctx, T* z, const T* bias, std::siz
 template <typename T>
 inline bool launch_tanh_vjp_vec(CudaContext& ctx, const T* y, T* dz, std::size_t total) {
   if constexpr (std::is_same_v<T, float>) {
-    if ((total & 3u) == 0u && ((reinterpret_cast<std::uintptr_t>(y) | reinterpret_cast<std::uintptr_t>(dz)) & 15u) == 0u) {
+    if ((total & 3u) == 0u &&
+        ((reinterpret_cast<std::uintptr_t>(y) | reinterpret_cast<std::uintptr_t>(dz)) & 15u) == 0u) {
       const std::size_t n4 = total >> 2;
-      valgrad_tanh_vjp_f32x4_kernel<<<static_cast<unsigned int>((n4 + 255) / 256), 256, 0, ctx.stream()>>>(
-          y, dz, n4);
+      valgrad_tanh_vjp_f32x4_kernel<<<static_cast<unsigned int>((n4 + 255) / 256), 256, 0, ctx.stream()>>>(y, dz, n4);
       FERMINET_CUDA_LAUNCH_CHECK();
       return true;
     }
   } else {
-    if ((total & 1u) == 0u && ((reinterpret_cast<std::uintptr_t>(y) | reinterpret_cast<std::uintptr_t>(dz)) & 15u) == 0u) {
+    if ((total & 1u) == 0u &&
+        ((reinterpret_cast<std::uintptr_t>(y) | reinterpret_cast<std::uintptr_t>(dz)) & 15u) == 0u) {
       const std::size_t n2 = total >> 1;
-      valgrad_tanh_vjp_f64x2_kernel<<<static_cast<unsigned int>((n2 + 255) / 256), 256, 0, ctx.stream()>>>(
-          y, dz, n2);
+      valgrad_tanh_vjp_f64x2_kernel<<<static_cast<unsigned int>((n2 + 255) / 256), 256, 0, ctx.stream()>>>(y, dz, n2);
       FERMINET_CUDA_LAUNCH_CHECK();
       return true;
     }
@@ -839,27 +872,27 @@ inline bool launch_tanh_vjp_vec(CudaContext& ctx, const T* y, T* dz, std::size_t
 // =============================================================================
 
 template <typename T>
-__global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_kernel(
-    std::size_t B_c,
-    unsigned int ne,
-    unsigned int H,
-    unsigned int qk_dim,
-    unsigned int v_dim,
-    const T* __restrict__ Q,
-    const T* __restrict__ K,
-    const T* __restrict__ V,
-    unsigned int q_stride,
-    unsigned int k_stride,
-    unsigned int v_stride,
-    const T* __restrict__ b_u_all,
-    unsigned int bias_ld,
-    unsigned int bias_col0,
-    bool bias_head_major,
-    T* __restrict__ out,
-    bool accum_out,
-    T* __restrict__ probs_out) {
+__global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_kernel(std::size_t B_c,
+                                                                    unsigned int ne,
+                                                                    unsigned int H,
+                                                                    unsigned int qk_dim,
+                                                                    unsigned int v_dim,
+                                                                    const T* __restrict__ Q,
+                                                                    const T* __restrict__ K,
+                                                                    const T* __restrict__ V,
+                                                                    unsigned int q_stride,
+                                                                    unsigned int k_stride,
+                                                                    unsigned int v_stride,
+                                                                    const T* __restrict__ b_u_all,
+                                                                    unsigned int bias_ld,
+                                                                    unsigned int bias_col0,
+                                                                    bool bias_head_major,
+                                                                    T* __restrict__ out,
+                                                                    bool accum_out,
+                                                                    T* __restrict__ probs_out) {
   const std::size_t bh = static_cast<std::size_t>(blockIdx.x);
-  if (bh >= B_c * H) return;
+  if (bh >= B_c * H)
+    return;
   const std::size_t b = bh / H;
   const unsigned int h = static_cast<unsigned int>(bh % H);
   const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
@@ -902,9 +935,11 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_kernel(
       const T* bu_b = b_u_all + (b * bias_ld + h_col) * static_cast<std::size_t>(n_upairs);
       for (unsigned int iter = 0u;; ++iter) {
         const unsigned int base_i = iter * 8u;
-        if (base_i + 1u >= ne) break;
+        if (base_i + 1u >= ne)
+          break;
         const unsigned int i = (iter & 1u) ? (base_i + (7u - wid)) : (base_i + wid);
-        if (i + 1u >= ne) continue;
+        if (i + 1u >= ne)
+          continue;
         const unsigned int row0 = upair_row_start_u32(i, ne);
         for (unsigned int j = i + 1u + lane; j < ne; j += 32u) {
           const T bv = bu_b[row0 + (j - i - 1u)];
@@ -937,9 +972,11 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_kernel(
     T q_reg[16];
     if (qk_dim == 8u) {
 #pragma unroll
-      for (unsigned int m = 0; m < 8u; ++m) q_reg[m] = s_Q[i * 8u + m];
+      for (unsigned int m = 0; m < 8u; ++m)
+        q_reg[m] = s_Q[i * 8u + m];
     } else {
-      for (unsigned int m = 0; m < qk_dim; ++m) q_reg[m] = s_Q[i * qk_dim + m];
+      for (unsigned int m = 0; m < qk_dim; ++m)
+        q_reg[m] = s_Q[i * qk_dim + m];
     }
 
     T* p_sm = s_P + i * LD;
@@ -949,17 +986,21 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_kernel(
         T z = p_sm[j];
         const T* kj = s_K + j * 8u;
 #pragma unroll
-        for (unsigned int m = 0; m < 8u; ++m) z = vg_fma(q_reg[m], kj[m], z);
+        for (unsigned int m = 0; m < 8u; ++m)
+          z = vg_fma(q_reg[m], kj[m], z);
         p_sm[j] = z;
-        if (z > max_z) max_z = z;
+        if (z > max_z)
+          max_z = z;
       }
     } else {
       for (unsigned int j = lane; j < ne; j += 32u) {
         T z = p_sm[j];
         const T* kj = s_K + j * qk_dim;
-        for (unsigned int m = 0; m < qk_dim; ++m) z = vg_fma(q_reg[m], kj[m], z);
+        for (unsigned int m = 0; m < qk_dim; ++m)
+          z = vg_fma(q_reg[m], kj[m], z);
         p_sm[j] = z;
-        if (z > max_z) max_z = z;
+        if (z > max_z)
+          max_z = z;
       }
     }
     max_z = vg_warp_max<T>(max_z);
@@ -976,7 +1017,8 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_kernel(
     for (unsigned int j = lane; j < ne; j += 32u) {
       const T p = p_sm[j] * inv_s;
       p_sm[j] = p;
-      if (probs_out != nullptr) p_row[j] = p;
+      if (probs_out != nullptr)
+        p_row[j] = p;
     }
     __syncwarp();
 
@@ -1013,34 +1055,34 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_kernel(
 //            compute `dQ = s_dZ @ s_K` and `dK = s_dZ^T @ s_Q` (register-tiled, 256 threads!).
 //   Total SMEM at `ne=60, qk=8, v=16`: `22.3 KB` FP32 / `44.6 KB` FP64 (<= 48 KB DEFAULT SMEM!).
 template <typename T>
-__global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_kernel(
-    std::size_t B_c,
-    unsigned int ne,
-    unsigned int H,
-    unsigned int qk_dim,
-    unsigned int v_dim,
-    const T* __restrict__ Q,
-    const T* __restrict__ K,
-    const T* __restrict__ V,
-    unsigned int q_stride,
-    unsigned int k_stride,
-    unsigned int v_stride,
-    const T* __restrict__ P_probs,
-    const T* __restrict__ dOut,
-    T dq_scale,
-    T* __restrict__ dQ_out,
-    T* __restrict__ dK_out,
-    T* __restrict__ dV_out,
-    unsigned int dq_stride,
-    unsigned int dk_stride,
-    unsigned int dv_stride,
-    T* __restrict__ d_b_u_all,
-    unsigned int bias_ld,
-    unsigned int bias_col0,
-    bool bias_head_major,
-    T* __restrict__ dB_ordered = nullptr) {
+__global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_kernel(std::size_t B_c,
+                                                                    unsigned int ne,
+                                                                    unsigned int H,
+                                                                    unsigned int qk_dim,
+                                                                    unsigned int v_dim,
+                                                                    const T* __restrict__ Q,
+                                                                    const T* __restrict__ K,
+                                                                    const T* __restrict__ V,
+                                                                    unsigned int q_stride,
+                                                                    unsigned int k_stride,
+                                                                    unsigned int v_stride,
+                                                                    const T* __restrict__ P_probs,
+                                                                    const T* __restrict__ dOut,
+                                                                    T dq_scale,
+                                                                    T* __restrict__ dQ_out,
+                                                                    T* __restrict__ dK_out,
+                                                                    T* __restrict__ dV_out,
+                                                                    unsigned int dq_stride,
+                                                                    unsigned int dk_stride,
+                                                                    unsigned int dv_stride,
+                                                                    T* __restrict__ d_b_u_all,
+                                                                    unsigned int bias_ld,
+                                                                    unsigned int bias_col0,
+                                                                    bool bias_head_major,
+                                                                    T* __restrict__ dB_ordered = nullptr) {
   const std::size_t bh = static_cast<std::size_t>(blockIdx.x);
-  if (bh >= B_c * H) return;
+  if (bh >= B_c * H)
+    return;
   const std::size_t b = bh / H;
   const unsigned int h = static_cast<unsigned int>(bh % H);
   const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
@@ -1109,9 +1151,11 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_kernel(
     T do_reg[32];
     if (v_dim == 16u) {
 #pragma unroll
-      for (unsigned int d = 0; d < 16u; ++d) do_reg[d] = s_dO[i * 16u + d];
+      for (unsigned int d = 0; d < 16u; ++d)
+        do_reg[d] = s_dO[i * 16u + d];
     } else {
-      for (unsigned int d = 0; d < v_dim; ++d) do_reg[d] = s_dO[i * v_dim + d];
+      for (unsigned int d = 0; d < v_dim; ++d)
+        do_reg[d] = s_dO[i * v_dim + d];
     }
     T* p_sm = s_P + i * LD;
     T p_reg[3], dp_reg[3];
@@ -1122,7 +1166,8 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_kernel(
         const T* vj = s_V + j * 16u;
         T dp = T(0);
 #pragma unroll
-        for (unsigned int d = 0; d < 16u; ++d) dp = vg_fma(do_reg[d], vj[d], dp);
+        for (unsigned int d = 0; d < 16u; ++d)
+          dp = vg_fma(do_reg[d], vj[d], dp);
         const T pv = p_sm[j];
         p_reg[cnt] = pv;
         dp_reg[cnt] = dp;
@@ -1132,7 +1177,8 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_kernel(
       for (unsigned int j = lane; j < ne; j += 32u, ++cnt) {
         const T* vj = s_V + j * v_dim;
         T dp = T(0);
-        for (unsigned int d = 0; d < v_dim; ++d) dp = vg_fma(do_reg[d], vj[d], dp);
+        for (unsigned int d = 0; d < v_dim; ++d)
+          dp = vg_fma(do_reg[d], vj[d], dp);
         const T pv = p_sm[j];
         p_reg[cnt] = pv;
         dp_reg[cnt] = dp;
@@ -1165,9 +1211,11 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_kernel(
       T* dbu_b = d_b_u_all + (b * bias_ld + h_col) * static_cast<std::size_t>(n_upairs);
       for (unsigned int iter = 0u;; ++iter) {
         const unsigned int base_i = iter * 8u;
-        if (base_i + 1u >= ne) break;
+        if (base_i + 1u >= ne)
+          break;
         const unsigned int i = (iter & 1u) ? (base_i + (7u - wid)) : (base_i + wid);
-        if (i + 1u >= ne) continue;
+        if (i + 1u >= ne)
+          continue;
         const unsigned int row0 = upair_row_start_u32(i, ne);
         for (unsigned int j = i + 1u + lane; j < ne; j += 32u) {
           dbu_b[row0 + (j - i - 1u)] = s_P[i * LD + j] + s_P[j * LD + i];
@@ -1239,25 +1287,25 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_kernel(
 // Zero-Spill (`STACK: 0`), Zero-Bank-Conflict Specialized Attention Forward (`ne <= 64, qk=8, v=16`).
 // Stores `s_K_T[8 * LD]` transposed & `s_V[ne * 17]` padded -> eliminates 8x/16x SMEM bank conflicts!
 template <typename T>
-__global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_q8v16_kernel(
-    std::size_t B_c,
-    unsigned int ne,
-    unsigned int H,
-    const T* __restrict__ Q,
-    const T* __restrict__ K,
-    const T* __restrict__ V,
-    unsigned int q_stride,
-    unsigned int k_stride,
-    unsigned int v_stride,
-    const T* __restrict__ b_u_all,
-    unsigned int bias_ld,
-    unsigned int bias_col0,
-    bool bias_head_major,
-    T* __restrict__ out,
-    bool accum_out,
-    T* __restrict__ probs_out) {
+__global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_q8v16_kernel(std::size_t B_c,
+                                                                          unsigned int ne,
+                                                                          unsigned int H,
+                                                                          const T* __restrict__ Q,
+                                                                          const T* __restrict__ K,
+                                                                          const T* __restrict__ V,
+                                                                          unsigned int q_stride,
+                                                                          unsigned int k_stride,
+                                                                          unsigned int v_stride,
+                                                                          const T* __restrict__ b_u_all,
+                                                                          unsigned int bias_ld,
+                                                                          unsigned int bias_col0,
+                                                                          bool bias_head_major,
+                                                                          T* __restrict__ out,
+                                                                          bool accum_out,
+                                                                          T* __restrict__ probs_out) {
   const std::size_t bh = static_cast<std::size_t>(blockIdx.x);
-  if (bh >= B_c * H) return;
+  if (bh >= B_c * H)
+    return;
   const std::size_t b = bh / H;
   const unsigned int h = static_cast<unsigned int>(bh % H);
   const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
@@ -1271,10 +1319,10 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_q8v16_kernel(
   const unsigned int d_v = H * 16u;
 
   extern __shared__ unsigned char smem_raw[];
-  T* s_Q = reinterpret_cast<T*>(smem_raw);       // [ne * 8]
-  T* s_K_T = s_Q + ne * 8u;                      // [8 * LD] (transposed, 0 bank conflicts!)
-  T* s_V = s_K_T + 8u * LD;                      // [ne * 17] (padded, 0 FP64 bank conflicts!)
-  T* s_P = s_V + ne * kVLd;                      // [ne * LD]
+  T* s_Q = reinterpret_cast<T*>(smem_raw);  // [ne * 8]
+  T* s_K_T = s_Q + ne * 8u;                 // [8 * LD] (transposed, 0 bank conflicts!)
+  T* s_V = s_K_T + 8u * LD;                 // [ne * 17] (padded, 0 FP64 bank conflicts!)
+  T* s_P = s_V + ne * kVLd;                 // [ne * LD]
 
   const T* Q_b = Q + (b * ne) * q_stride + h * 8u;
   const T* K_b = K + (b * ne) * k_stride + h * 8u;
@@ -1293,14 +1341,17 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_q8v16_kernel(
   }
 
   if (b_u_all != nullptr && n_upairs > 0u) {
-    for (unsigned int i = tid; i < ne; i += 256u) s_P[i * LD + i] = T(0);
+    for (unsigned int i = tid; i < ne; i += 256u)
+      s_P[i * LD + i] = T(0);
     if (bias_head_major) {
       const T* bu_b = b_u_all + (b * bias_ld + h_col) * static_cast<std::size_t>(n_upairs);
       for (unsigned int iter = 0u;; ++iter) {
         const unsigned int base_i = iter * 8u;
-        if (base_i + 1u >= ne) break;
+        if (base_i + 1u >= ne)
+          break;
         const unsigned int i = (iter & 1u) ? (base_i + (7u - wid)) : (base_i + wid);
-        if (i + 1u >= ne) continue;
+        if (i + 1u >= ne)
+          continue;
         const unsigned int row0 = upair_row_start_u32(i, ne);
         for (unsigned int j = i + 1u + lane; j < ne; j += 32u) {
           const T bv = bu_b[row0 + (j - i - 1u)];
@@ -1320,7 +1371,8 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_q8v16_kernel(
       }
     }
   } else {
-    for (unsigned int idx = tid; idx < ne * LD; idx += 256u) s_P[idx] = T(0);
+    for (unsigned int idx = tid; idx < ne * LD; idx += 256u)
+      s_P[idx] = T(0);
   }
   __syncthreads();
 
@@ -1370,12 +1422,14 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_q8v16_kernel(
     if (hj0) {
       const T p = e0 * inv_s;
       p_sm[j0] = p;
-      if (probs_out != nullptr) vg_stcs(p_row + j0, p);
+      if (probs_out != nullptr)
+        vg_stcs(p_row + j0, p);
     }
     if (hj1) {
       const T p = e1 * inv_s;
       p_sm[j1] = p;
-      if (probs_out != nullptr) vg_stcs(p_row + j1, p);
+      if (probs_out != nullptr)
+        vg_stcs(p_row + j1, p);
     }
     __syncwarp();
 
@@ -1396,32 +1450,32 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_q8v16_kernel(
 // Zero-Spill (`STACK: 0`), Zero-Bank-Conflict Specialized Attention Backward (`ne <= 64, qk=8, v=16`).
 // Stores `s_V_T[16 * LD]` transposed -> eliminates 16-way (FP32) / 32-way (FP64) bank conflicts in `s_dZ`!
 template <typename T>
-__global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_q8v16_kernel(
-    std::size_t B_c,
-    unsigned int ne,
-    unsigned int H,
-    const T* __restrict__ Q,
-    const T* __restrict__ K,
-    const T* __restrict__ V,
-    unsigned int q_stride,
-    unsigned int k_stride,
-    unsigned int v_stride,
-    const T* __restrict__ P_probs,
-    const T* __restrict__ dOut,
-    T dq_scale,
-    T* __restrict__ dQ_out,
-    T* __restrict__ dK_out,
-    T* __restrict__ dV_out,
-    unsigned int dq_stride,
-    unsigned int dk_stride,
-    unsigned int dv_stride,
-    T* __restrict__ d_b_u_all,
-    unsigned int bias_ld,
-    unsigned int bias_col0,
-    bool bias_head_major,
-    T* __restrict__ dB_ordered = nullptr) {
+__global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_q8v16_kernel(std::size_t B_c,
+                                                                          unsigned int ne,
+                                                                          unsigned int H,
+                                                                          const T* __restrict__ Q,
+                                                                          const T* __restrict__ K,
+                                                                          const T* __restrict__ V,
+                                                                          unsigned int q_stride,
+                                                                          unsigned int k_stride,
+                                                                          unsigned int v_stride,
+                                                                          const T* __restrict__ P_probs,
+                                                                          const T* __restrict__ dOut,
+                                                                          T dq_scale,
+                                                                          T* __restrict__ dQ_out,
+                                                                          T* __restrict__ dK_out,
+                                                                          T* __restrict__ dV_out,
+                                                                          unsigned int dq_stride,
+                                                                          unsigned int dk_stride,
+                                                                          unsigned int dv_stride,
+                                                                          T* __restrict__ d_b_u_all,
+                                                                          unsigned int bias_ld,
+                                                                          unsigned int bias_col0,
+                                                                          bool bias_head_major,
+                                                                          T* __restrict__ dB_ordered = nullptr) {
   const std::size_t bh = static_cast<std::size_t>(blockIdx.x);
-  if (bh >= B_c * H) return;
+  if (bh >= B_c * H)
+    return;
   const std::size_t b = bh / H;
   const unsigned int h = static_cast<unsigned int>(bh % H);
   const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
@@ -1434,10 +1488,10 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_q8v16_kernel(
   const unsigned int d_v = H * 16u;
 
   extern __shared__ unsigned char smem_raw[];
-  T* s_P = reinterpret_cast<T*>(smem_raw);       // [ne * LD]
+  T* s_P = reinterpret_cast<T*>(smem_raw);  // [ne * LD]
   T* s_buf = s_P + ne * LD;
-  T* s_V_T = s_buf;                              // [16 * LD] (transposed, 0 bank conflicts!)
-  T* s_dO = s_V_T + 16u * LD;                    // [ne * 17]
+  T* s_V_T = s_buf;            // [16 * LD] (transposed, 0 bank conflicts!)
+  T* s_dO = s_V_T + 16u * LD;  // [ne * 17]
 
   const T* V_b = V + (b * ne) * v_stride + h * 16u;
   const T* dO_b = dOut + (b * ne) * d_v + h * 16u;
@@ -1451,8 +1505,10 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_q8v16_kernel(
   for (unsigned int i = wid; i < ne; i += 8u) {
     const T* p_row = p_bh + i * ne;
     T* sm_row = s_P + i * LD;
-    if (lane < ne) sm_row[lane] = vg_ldcs(p_row + lane);
-    if (lane + 32u < ne) sm_row[lane + 32u] = vg_ldcs(p_row + lane + 32u);
+    if (lane < ne)
+      sm_row[lane] = vg_ldcs(p_row + lane);
+    if (lane + 32u < ne)
+      sm_row[lane + 32u] = vg_ldcs(p_row + lane + 32u);
   }
   __syncthreads();
 
@@ -1475,14 +1531,20 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_q8v16_kernel(
       if ((reinterpret_cast<std::uintptr_t>(dst) & 15u) == 0u) {
         *reinterpret_cast<float4*>(dst) = make_float4(a0, a1, a2, a3);
       } else {
-        dst[0] = a0; dst[1] = a1; dst[2] = a2; dst[3] = a3;
+        dst[0] = a0;
+        dst[1] = a1;
+        dst[2] = a2;
+        dst[3] = a3;
       }
     } else {
       if ((reinterpret_cast<std::uintptr_t>(dst) & 15u) == 0u) {
         reinterpret_cast<double2*>(dst)[0] = make_double2(a0, a1);
         reinterpret_cast<double2*>(dst)[1] = make_double2(a2, a3);
       } else {
-        dst[0] = a0; dst[1] = a1; dst[2] = a2; dst[3] = a3;
+        dst[0] = a0;
+        dst[1] = a1;
+        dst[2] = a2;
+        dst[3] = a3;
       }
     }
   }
@@ -1505,33 +1567,49 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_q8v16_kernel(
     T dot_p = T(0);
     if (hj0) {
       dp0 = d0 * s_V_T[0u * LD + j0];
-      dp0 = vg_fma(d1, s_V_T[1u * LD + j0], dp0);   dp0 = vg_fma(d2, s_V_T[2u * LD + j0], dp0);
-      dp0 = vg_fma(d3, s_V_T[3u * LD + j0], dp0);   dp0 = vg_fma(d4, s_V_T[4u * LD + j0], dp0);
-      dp0 = vg_fma(d5, s_V_T[5u * LD + j0], dp0);   dp0 = vg_fma(d6, s_V_T[6u * LD + j0], dp0);
-      dp0 = vg_fma(d7, s_V_T[7u * LD + j0], dp0);   dp0 = vg_fma(d8, s_V_T[8u * LD + j0], dp0);
-      dp0 = vg_fma(d9, s_V_T[9u * LD + j0], dp0);   dp0 = vg_fma(d10, s_V_T[10u * LD + j0], dp0);
-      dp0 = vg_fma(d11, s_V_T[11u * LD + j0], dp0); dp0 = vg_fma(d12, s_V_T[12u * LD + j0], dp0);
-      dp0 = vg_fma(d13, s_V_T[13u * LD + j0], dp0); dp0 = vg_fma(d14, s_V_T[14u * LD + j0], dp0);
+      dp0 = vg_fma(d1, s_V_T[1u * LD + j0], dp0);
+      dp0 = vg_fma(d2, s_V_T[2u * LD + j0], dp0);
+      dp0 = vg_fma(d3, s_V_T[3u * LD + j0], dp0);
+      dp0 = vg_fma(d4, s_V_T[4u * LD + j0], dp0);
+      dp0 = vg_fma(d5, s_V_T[5u * LD + j0], dp0);
+      dp0 = vg_fma(d6, s_V_T[6u * LD + j0], dp0);
+      dp0 = vg_fma(d7, s_V_T[7u * LD + j0], dp0);
+      dp0 = vg_fma(d8, s_V_T[8u * LD + j0], dp0);
+      dp0 = vg_fma(d9, s_V_T[9u * LD + j0], dp0);
+      dp0 = vg_fma(d10, s_V_T[10u * LD + j0], dp0);
+      dp0 = vg_fma(d11, s_V_T[11u * LD + j0], dp0);
+      dp0 = vg_fma(d12, s_V_T[12u * LD + j0], dp0);
+      dp0 = vg_fma(d13, s_V_T[13u * LD + j0], dp0);
+      dp0 = vg_fma(d14, s_V_T[14u * LD + j0], dp0);
       dp0 = vg_fma(d15, s_V_T[15u * LD + j0], dp0);
       p0 = p_sm[j0];
       dot_p = vg_fma(p0, dp0, dot_p);
     }
     if (hj1) {
       dp1 = d0 * s_V_T[0u * LD + j1];
-      dp1 = vg_fma(d1, s_V_T[1u * LD + j1], dp1);   dp1 = vg_fma(d2, s_V_T[2u * LD + j1], dp1);
-      dp1 = vg_fma(d3, s_V_T[3u * LD + j1], dp1);   dp1 = vg_fma(d4, s_V_T[4u * LD + j1], dp1);
-      dp1 = vg_fma(d5, s_V_T[5u * LD + j1], dp1);   dp1 = vg_fma(d6, s_V_T[6u * LD + j1], dp1);
-      dp1 = vg_fma(d7, s_V_T[7u * LD + j1], dp1);   dp1 = vg_fma(d8, s_V_T[8u * LD + j1], dp1);
-      dp1 = vg_fma(d9, s_V_T[9u * LD + j1], dp1);   dp1 = vg_fma(d10, s_V_T[10u * LD + j1], dp1);
-      dp1 = vg_fma(d11, s_V_T[11u * LD + j1], dp1); dp1 = vg_fma(d12, s_V_T[12u * LD + j1], dp1);
-      dp1 = vg_fma(d13, s_V_T[13u * LD + j1], dp1); dp1 = vg_fma(d14, s_V_T[14u * LD + j1], dp1);
+      dp1 = vg_fma(d1, s_V_T[1u * LD + j1], dp1);
+      dp1 = vg_fma(d2, s_V_T[2u * LD + j1], dp1);
+      dp1 = vg_fma(d3, s_V_T[3u * LD + j1], dp1);
+      dp1 = vg_fma(d4, s_V_T[4u * LD + j1], dp1);
+      dp1 = vg_fma(d5, s_V_T[5u * LD + j1], dp1);
+      dp1 = vg_fma(d6, s_V_T[6u * LD + j1], dp1);
+      dp1 = vg_fma(d7, s_V_T[7u * LD + j1], dp1);
+      dp1 = vg_fma(d8, s_V_T[8u * LD + j1], dp1);
+      dp1 = vg_fma(d9, s_V_T[9u * LD + j1], dp1);
+      dp1 = vg_fma(d10, s_V_T[10u * LD + j1], dp1);
+      dp1 = vg_fma(d11, s_V_T[11u * LD + j1], dp1);
+      dp1 = vg_fma(d12, s_V_T[12u * LD + j1], dp1);
+      dp1 = vg_fma(d13, s_V_T[13u * LD + j1], dp1);
+      dp1 = vg_fma(d14, s_V_T[14u * LD + j1], dp1);
       dp1 = vg_fma(d15, s_V_T[15u * LD + j1], dp1);
       p1 = p_sm[j1];
       dot_p = vg_fma(p1, dp1, dot_p);
     }
     dot_p = vg_warp_sum<T>(dot_p);
-    if (hj0) p_sm[j0] = p0 * (dp0 - dot_p);
-    if (hj1) p_sm[j1] = p1 * (dp1 - dot_p);
+    if (hj0)
+      p_sm[j0] = p0 * (dp0 - dot_p);
+    if (hj1)
+      p_sm[j1] = p1 * (dp1 - dot_p);
   }
   __syncthreads();
 
@@ -1552,9 +1630,11 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_q8v16_kernel(
       T* dbu_b = d_b_u_all + (b * bias_ld + h_col) * static_cast<std::size_t>(n_upairs);
       for (unsigned int iter = 0u;; ++iter) {
         const unsigned int base_i = iter * 8u;
-        if (base_i + 1u >= ne) break;
+        if (base_i + 1u >= ne)
+          break;
         const unsigned int i = (iter & 1u) ? (base_i + (7u - wid)) : (base_i + wid);
-        if (i + 1u >= ne) continue;
+        if (i + 1u >= ne)
+          continue;
         const unsigned int row0 = upair_row_start_u32(i, ne);
         for (unsigned int j = i + 1u + lane; j < ne; j += 32u) {
           dbu_b[row0 + (j - i - 1u)] = s_P[i * LD + j] + s_P[j * LD + i];
@@ -1606,12 +1686,14 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_q8v16_kernel(
       if ((reinterpret_cast<std::uintptr_t>(dq_dst) & 15u) == 0u) {
         *reinterpret_cast<double2*>(dq_dst) = make_double2(q0 * dq_scale, q1 * dq_scale);
       } else {
-        dq_dst[0] = q0 * dq_scale; dq_dst[1] = q1 * dq_scale;
+        dq_dst[0] = q0 * dq_scale;
+        dq_dst[1] = q1 * dq_scale;
       }
       if ((reinterpret_cast<std::uintptr_t>(dk_dst) & 15u) == 0u) {
         *reinterpret_cast<double2*>(dk_dst) = make_double2(k0, k1);
       } else {
-        dk_dst[0] = k0; dk_dst[1] = k1;
+        dk_dst[0] = k0;
+        dk_dst[1] = k1;
       }
     } else {
       dq_dst[0] = q0 * dq_scale;
@@ -1625,26 +1707,26 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_q8v16_kernel(
 // Fused attention with compile-time Q/K and V head widths (`kVDim` multiple of 16).
 // Reuses dead `s_Q/s_K_T` SMEM for padded `s_V_tile[ne * (kVTile + 1)]` + 4x4 register-tiled `P @ V`!
 template <typename T, unsigned int kVTile, bool kSmallNe, unsigned int kQk = 8u, unsigned int kVDim = 64u>
-__global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(
-    std::size_t B_c,
-    unsigned int ne,
-    unsigned int H,
-    const T* __restrict__ Q,
-    const T* __restrict__ K,
-    const T* __restrict__ V,
-    unsigned int q_stride,
-    unsigned int k_stride,
-    unsigned int v_stride,
-    const T* __restrict__ b_u_all,
-    unsigned int bias_ld,
-    unsigned int bias_col0,
-    bool bias_head_major,
-    T* __restrict__ out,
-    bool accum_out,
-    T* __restrict__ probs_out) {
+__global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(std::size_t B_c,
+                                                                        unsigned int ne,
+                                                                        unsigned int H,
+                                                                        const T* __restrict__ Q,
+                                                                        const T* __restrict__ K,
+                                                                        const T* __restrict__ V,
+                                                                        unsigned int q_stride,
+                                                                        unsigned int k_stride,
+                                                                        unsigned int v_stride,
+                                                                        const T* __restrict__ b_u_all,
+                                                                        unsigned int bias_ld,
+                                                                        unsigned int bias_col0,
+                                                                        bool bias_head_major,
+                                                                        T* __restrict__ out,
+                                                                        bool accum_out,
+                                                                        T* __restrict__ probs_out) {
   static_assert(kVDim % 16u == 0u && kVTile % 4u == 0u && kVDim % kVTile == 0u);
   const std::size_t bh = static_cast<std::size_t>(blockIdx.x);
-  if (bh >= B_c * H) return;
+  if (bh >= B_c * H)
+    return;
   const std::size_t b = bh / H;
   const unsigned int h = static_cast<unsigned int>(bh % H);
   const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
@@ -1658,8 +1740,8 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(
   const unsigned int d_v = H * kVDim;
 
   extern __shared__ unsigned char smem_raw[];
-  T* s_P = reinterpret_cast<T*>(smem_raw);       // [ne * LD]
-  T* s_buf = s_P + ne * LD;                      // Phase 1: s_Q[ne*kQk] + s_K_T[kQk*LD]; Phase 2: s_V[ne*kVLd]
+  T* s_P = reinterpret_cast<T*>(smem_raw);  // [ne * LD]
+  T* s_buf = s_P + ne * LD;                 // Phase 1: s_Q[ne*kQk] + s_K_T[kQk*LD]; Phase 2: s_V[ne*kVLd]
   T* s_Q = s_buf;
   T* s_K_T = s_Q + ne * kQk;
 
@@ -1675,14 +1757,17 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(
   }
 
   if (b_u_all != nullptr && n_upairs > 0u) {
-    for (unsigned int i = tid; i < ne; i += 256u) s_P[i * LD + i] = T(0);
+    for (unsigned int i = tid; i < ne; i += 256u)
+      s_P[i * LD + i] = T(0);
     if (bias_head_major) {
       const T* bu_b = b_u_all + (b * bias_ld + h_col) * static_cast<std::size_t>(n_upairs);
       for (unsigned int iter = 0u;; ++iter) {
         const unsigned int base_i = iter * 8u;
-        if (base_i + 1u >= ne) break;
+        if (base_i + 1u >= ne)
+          break;
         const unsigned int i = (iter & 1u) ? (base_i + (7u - wid)) : (base_i + wid);
-        if (i + 1u >= ne) continue;
+        if (i + 1u >= ne)
+          continue;
         const unsigned int row0 = upair_row_start_u32(i, ne);
         for (unsigned int j = i + 1u + lane; j < ne; j += 32u) {
           const T bv = bu_b[row0 + (j - i - 1u)];
@@ -1702,7 +1787,8 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(
       }
     }
   } else {
-    for (unsigned int idx = tid; idx < ne * LD; idx += 256u) s_P[idx] = T(0);
+    for (unsigned int idx = tid; idx < ne * LD; idx += 256u)
+      s_P[idx] = T(0);
   }
   __syncthreads();
 
@@ -1720,12 +1806,14 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(
     if (hj0) {
       z0 = p_sm[j0];
 #pragma unroll 8
-      for (unsigned int m = 0; m < kQk; ++m) z0 = vg_fma(qi[m], s_K_T[m * LD + j0], z0);
+      for (unsigned int m = 0; m < kQk; ++m)
+        z0 = vg_fma(qi[m], s_K_T[m * LD + j0], z0);
     }
     if (hj1) {
       z1 = p_sm[j1];
 #pragma unroll 8
-      for (unsigned int m = 0; m < kQk; ++m) z1 = vg_fma(qi[m], s_K_T[m * LD + j1], z1);
+      for (unsigned int m = 0; m < kQk; ++m)
+        z1 = vg_fma(qi[m], s_K_T[m * LD + j1], z1);
     }
     if constexpr (kSmallNe) {
       const T max_z = vg_warp_max<T>((z0 > z1) ? z0 : z1);
@@ -1733,8 +1821,18 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(
       const T e1 = hj1 ? vg_exp(z1 - max_z) : T(0);
       const T inv_s = T(1) / vg_warp_sum<T>(e0 + e1);
       T* p_row = p_bh + i * ne;
-      if (hj0) { const T p = e0 * inv_s; p_sm[j0] = p; if (probs_out != nullptr) vg_stcs(p_row + j0, p); }
-      if (hj1) { const T p = e1 * inv_s; p_sm[j1] = p; if (probs_out != nullptr) vg_stcs(p_row + j1, p); }
+      if (hj0) {
+        const T p = e0 * inv_s;
+        p_sm[j0] = p;
+        if (probs_out != nullptr)
+          vg_stcs(p_row + j0, p);
+      }
+      if (hj1) {
+        const T p = e1 * inv_s;
+        p_sm[j1] = p;
+        if (probs_out != nullptr)
+          vg_stcs(p_row + j1, p);
+      }
     } else {
       const unsigned int j2 = lane + 64u, j3 = lane + 96u;
       const bool hj2 = (j2 < ne), hj3 = (j3 < ne);
@@ -1742,16 +1840,20 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(
       if (hj2) {
         z2 = p_sm[j2];
 #pragma unroll 8
-        for (unsigned int m = 0; m < kQk; ++m) z2 = vg_fma(qi[m], s_K_T[m * LD + j2], z2);
+        for (unsigned int m = 0; m < kQk; ++m)
+          z2 = vg_fma(qi[m], s_K_T[m * LD + j2], z2);
       }
       if (hj3) {
         z3 = p_sm[j3];
 #pragma unroll 8
-        for (unsigned int m = 0; m < kQk; ++m) z3 = vg_fma(qi[m], s_K_T[m * LD + j3], z3);
+        for (unsigned int m = 0; m < kQk; ++m)
+          z3 = vg_fma(qi[m], s_K_T[m * LD + j3], z3);
       }
       T lm = (z0 > z1) ? z0 : z1;
-      if (z2 > lm) lm = z2;
-      if (z3 > lm) lm = z3;
+      if (z2 > lm)
+        lm = z2;
+      if (z3 > lm)
+        lm = z3;
       const T max_z = vg_warp_max<T>(lm);
       const T e0 = hj0 ? vg_exp(z0 - max_z) : T(0);
       const T e1 = hj1 ? vg_exp(z1 - max_z) : T(0);
@@ -1759,10 +1861,30 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(
       const T e3 = hj3 ? vg_exp(z3 - max_z) : T(0);
       const T inv_s = T(1) / vg_warp_sum<T>((e0 + e1) + (e2 + e3));
       T* p_row = p_bh + i * ne;
-      if (hj0) { const T p = e0 * inv_s; p_sm[j0] = p; if (probs_out != nullptr) vg_stcs(p_row + j0, p); }
-      if (hj1) { const T p = e1 * inv_s; p_sm[j1] = p; if (probs_out != nullptr) vg_stcs(p_row + j1, p); }
-      if (hj2) { const T p = e2 * inv_s; p_sm[j2] = p; if (probs_out != nullptr) vg_stcs(p_row + j2, p); }
-      if (hj3) { const T p = e3 * inv_s; p_sm[j3] = p; if (probs_out != nullptr) vg_stcs(p_row + j3, p); }
+      if (hj0) {
+        const T p = e0 * inv_s;
+        p_sm[j0] = p;
+        if (probs_out != nullptr)
+          vg_stcs(p_row + j0, p);
+      }
+      if (hj1) {
+        const T p = e1 * inv_s;
+        p_sm[j1] = p;
+        if (probs_out != nullptr)
+          vg_stcs(p_row + j1, p);
+      }
+      if (hj2) {
+        const T p = e2 * inv_s;
+        p_sm[j2] = p;
+        if (probs_out != nullptr)
+          vg_stcs(p_row + j2, p);
+      }
+      if (hj3) {
+        const T p = e3 * inv_s;
+        p_sm[j3] = p;
+        if (probs_out != nullptr)
+          vg_stcs(p_row + j3, p);
+      }
     }
   }
   __syncthreads();
@@ -1780,7 +1902,10 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(
       if ((reinterpret_cast<std::uintptr_t>(dst) & 15u) == 0u) {
         if (accum_out) {
           float4 cur = *reinterpret_cast<const float4*>(dst);
-          cur.x += c0; cur.y += c1; cur.z += c2; cur.w += c3;
+          cur.x += c0;
+          cur.y += c1;
+          cur.z += c2;
+          cur.w += c3;
           *reinterpret_cast<float4*>(dst) = cur;
         } else {
           *reinterpret_cast<float4*>(dst) = make_float4(c0, c1, c2, c3);
@@ -1792,7 +1917,10 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(
         if (accum_out) {
           double2 cur0 = reinterpret_cast<const double2*>(dst)[0];
           double2 cur1 = reinterpret_cast<const double2*>(dst)[1];
-          cur0.x += c0; cur0.y += c1; cur1.x += c2; cur1.y += c3;
+          cur0.x += c0;
+          cur0.y += c1;
+          cur1.x += c2;
+          cur1.y += c3;
           reinterpret_cast<double2*>(dst)[0] = cur0;
           reinterpret_cast<double2*>(dst)[1] = cur1;
         } else {
@@ -1803,9 +1931,15 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(
       }
     }
     if (accum_out) {
-      dst[0] += c0; dst[1] += c1; dst[2] += c2; dst[3] += c3;
+      dst[0] += c0;
+      dst[1] += c1;
+      dst[2] += c2;
+      dst[3] += c3;
     } else {
-      dst[0] = c0; dst[1] = c1; dst[2] = c2; dst[3] = c3;
+      dst[0] = c0;
+      dst[1] = c1;
+      dst[2] = c2;
+      dst[3] = c3;
     }
   };
 
@@ -1827,58 +1961,83 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(
         for (unsigned int j = 0u; j < ne; ++j) {
           const T w0 = p0[j];
           const T* vj = s_V + j * kVLd + d0;
-          a0 = vg_fma(w0, vj[0], a0); a1 = vg_fma(w0, vj[1], a1);
-          a2 = vg_fma(w0, vj[2], a2); a3 = vg_fma(w0, vj[3], a3);
+          a0 = vg_fma(w0, vj[0], a0);
+          a1 = vg_fma(w0, vj[1], a1);
+          a2 = vg_fma(w0, vj[2], a2);
+          a3 = vg_fma(w0, vj[3], a3);
         }
         store4(out_b + i0 * d_v + v0 + d0, a0, a1, a2, a3);
       }
     } else {
-    for (unsigned int t = tid; t < n_tasks; t += 256u) {
-      const unsigned int i0 = (t / kC4) * kRStep;
-      const unsigned int d0 = (t % kC4) << 2;
-      if constexpr (kRStep == 4u) {
-        const bool h1 = (i0 + 1u < ne), h2 = (i0 + 2u < ne), h3 = (i0 + 3u < ne);
-        const T* p0 = s_P + i0 * LD;
-        const T* p1 = h1 ? (p0 + LD) : p0;
-        const T* p2 = h2 ? (p0 + 2u * LD) : p0;
-        const T* p3 = h3 ? (p0 + 3u * LD) : p0;
-        T a00 = T(0), a01 = T(0), a02 = T(0), a03 = T(0);
-        T a10 = T(0), a11 = T(0), a12 = T(0), a13 = T(0);
-        T a20 = T(0), a21 = T(0), a22 = T(0), a23 = T(0);
-        T a30 = T(0), a31 = T(0), a32 = T(0), a33 = T(0);
-        for (unsigned int j = 0u; j < ne; ++j) {
-          const T w0 = p0[j], w1 = p1[j], w2 = p2[j], w3 = p3[j];
-          const T* vj = s_V + j * kVLd + d0;
-          const T v0v = vj[0], v1v = vj[1], v2v = vj[2], v3v = vj[3];
-          a00 = vg_fma(w0, v0v, a00); a01 = vg_fma(w0, v1v, a01); a02 = vg_fma(w0, v2v, a02); a03 = vg_fma(w0, v3v, a03);
-          a10 = vg_fma(w1, v0v, a10); a11 = vg_fma(w1, v1v, a11); a12 = vg_fma(w1, v2v, a12); a13 = vg_fma(w1, v3v, a13);
-          a20 = vg_fma(w2, v0v, a20); a21 = vg_fma(w2, v1v, a21); a22 = vg_fma(w2, v2v, a22); a23 = vg_fma(w2, v3v, a23);
-          a30 = vg_fma(w3, v0v, a30); a31 = vg_fma(w3, v1v, a31); a32 = vg_fma(w3, v2v, a32); a33 = vg_fma(w3, v3v, a33);
+      for (unsigned int t = tid; t < n_tasks; t += 256u) {
+        const unsigned int i0 = (t / kC4) * kRStep;
+        const unsigned int d0 = (t % kC4) << 2;
+        if constexpr (kRStep == 4u) {
+          const bool h1 = (i0 + 1u < ne), h2 = (i0 + 2u < ne), h3 = (i0 + 3u < ne);
+          const T* p0 = s_P + i0 * LD;
+          const T* p1 = h1 ? (p0 + LD) : p0;
+          const T* p2 = h2 ? (p0 + 2u * LD) : p0;
+          const T* p3 = h3 ? (p0 + 3u * LD) : p0;
+          T a00 = T(0), a01 = T(0), a02 = T(0), a03 = T(0);
+          T a10 = T(0), a11 = T(0), a12 = T(0), a13 = T(0);
+          T a20 = T(0), a21 = T(0), a22 = T(0), a23 = T(0);
+          T a30 = T(0), a31 = T(0), a32 = T(0), a33 = T(0);
+          for (unsigned int j = 0u; j < ne; ++j) {
+            const T w0 = p0[j], w1 = p1[j], w2 = p2[j], w3 = p3[j];
+            const T* vj = s_V + j * kVLd + d0;
+            const T v0v = vj[0], v1v = vj[1], v2v = vj[2], v3v = vj[3];
+            a00 = vg_fma(w0, v0v, a00);
+            a01 = vg_fma(w0, v1v, a01);
+            a02 = vg_fma(w0, v2v, a02);
+            a03 = vg_fma(w0, v3v, a03);
+            a10 = vg_fma(w1, v0v, a10);
+            a11 = vg_fma(w1, v1v, a11);
+            a12 = vg_fma(w1, v2v, a12);
+            a13 = vg_fma(w1, v3v, a13);
+            a20 = vg_fma(w2, v0v, a20);
+            a21 = vg_fma(w2, v1v, a21);
+            a22 = vg_fma(w2, v2v, a22);
+            a23 = vg_fma(w2, v3v, a23);
+            a30 = vg_fma(w3, v0v, a30);
+            a31 = vg_fma(w3, v1v, a31);
+            a32 = vg_fma(w3, v2v, a32);
+            a33 = vg_fma(w3, v3v, a33);
+          }
+          store4(out_b + i0 * d_v + v0 + d0, a00, a01, a02, a03);
+          if (h1)
+            store4(out_b + (i0 + 1u) * d_v + v0 + d0, a10, a11, a12, a13);
+          if (h2)
+            store4(out_b + (i0 + 2u) * d_v + v0 + d0, a20, a21, a22, a23);
+          if (h3)
+            store4(out_b + (i0 + 3u) * d_v + v0 + d0, a30, a31, a32, a33);
+        } else {
+          const bool h1 = (i0 + 1u < ne);
+          const T* p0 = s_P + i0 * LD;
+          const T* p1 = h1 ? (p0 + LD) : p0;
+          T a00 = T(0), a01 = T(0), a02 = T(0), a03 = T(0);
+          T a10 = T(0), a11 = T(0), a12 = T(0), a13 = T(0);
+          for (unsigned int j = 0u; j < ne; ++j) {
+            const T w0 = p0[j], w1 = p1[j];
+            const T* vj = s_V + j * kVLd + d0;
+            const T v0v = vj[0], v1v = vj[1], v2v = vj[2], v3v = vj[3];
+            a00 = vg_fma(w0, v0v, a00);
+            a01 = vg_fma(w0, v1v, a01);
+            a02 = vg_fma(w0, v2v, a02);
+            a03 = vg_fma(w0, v3v, a03);
+            a10 = vg_fma(w1, v0v, a10);
+            a11 = vg_fma(w1, v1v, a11);
+            a12 = vg_fma(w1, v2v, a12);
+            a13 = vg_fma(w1, v3v, a13);
+          }
+          store4(out_b + i0 * d_v + v0 + d0, a00, a01, a02, a03);
+          if (h1)
+            store4(out_b + (i0 + 1u) * d_v + v0 + d0, a10, a11, a12, a13);
         }
-        store4(out_b + i0 * d_v + v0 + d0, a00, a01, a02, a03);
-        if (h1) store4(out_b + (i0 + 1u) * d_v + v0 + d0, a10, a11, a12, a13);
-        if (h2) store4(out_b + (i0 + 2u) * d_v + v0 + d0, a20, a21, a22, a23);
-        if (h3) store4(out_b + (i0 + 3u) * d_v + v0 + d0, a30, a31, a32, a33);
-      } else {
-        const bool h1 = (i0 + 1u < ne);
-        const T* p0 = s_P + i0 * LD;
-        const T* p1 = h1 ? (p0 + LD) : p0;
-        T a00 = T(0), a01 = T(0), a02 = T(0), a03 = T(0);
-        T a10 = T(0), a11 = T(0), a12 = T(0), a13 = T(0);
-        for (unsigned int j = 0u; j < ne; ++j) {
-          const T w0 = p0[j], w1 = p1[j];
-          const T* vj = s_V + j * kVLd + d0;
-          const T v0v = vj[0], v1v = vj[1], v2v = vj[2], v3v = vj[3];
-          a00 = vg_fma(w0, v0v, a00); a01 = vg_fma(w0, v1v, a01); a02 = vg_fma(w0, v2v, a02); a03 = vg_fma(w0, v3v, a03);
-          a10 = vg_fma(w1, v0v, a10); a11 = vg_fma(w1, v1v, a11); a12 = vg_fma(w1, v2v, a12); a13 = vg_fma(w1, v3v, a13);
-        }
-        store4(out_b + i0 * d_v + v0 + d0, a00, a01, a02, a03);
-        if (h1) store4(out_b + (i0 + 1u) * d_v + v0 + d0, a10, a11, a12, a13);
       }
     }
-    }
     if constexpr (kVTile < kVDim) {
-      if (v0 + kVTile < kVDim) __syncthreads();
+      if (v0 + kVTile < kVDim)
+        __syncthreads();
     }
   }
 }
@@ -1887,33 +2046,33 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(
 // ZERO `s_dP` SMEM! Reuses `s_buf` across Phase 1 (`dV`), Phase 2 (`s_V_T` + `s_dO_row` -> `s_dZ`
 // in-place over `s_P`), and Phase 3 (`s_Q/s_K` -> `d_b_u_all`, `dQ`, `dK`)!
 template <typename T, bool kFullVT, bool kSmallNe, unsigned int kQk = 8u, unsigned int kVDim = 64u>
-__global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(
-    std::size_t B_c,
-    unsigned int ne,
-    unsigned int H,
-    const T* __restrict__ Q,
-    const T* __restrict__ K,
-    const T* __restrict__ V,
-    unsigned int q_stride,
-    unsigned int k_stride,
-    unsigned int v_stride,
-    const T* __restrict__ P_probs,
-    const T* __restrict__ dOut,
-    T dq_scale,
-    T* __restrict__ dQ_out,
-    T* __restrict__ dK_out,
-    T* __restrict__ dV_out,
-    unsigned int dq_stride,
-    unsigned int dk_stride,
-    unsigned int dv_stride,
-    T* __restrict__ d_b_u_all,
-    unsigned int bias_ld,
-    unsigned int bias_col0,
-    bool bias_head_major,
-    T* __restrict__ dB_ordered = nullptr) {
+__global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(std::size_t B_c,
+                                                                        unsigned int ne,
+                                                                        unsigned int H,
+                                                                        const T* __restrict__ Q,
+                                                                        const T* __restrict__ K,
+                                                                        const T* __restrict__ V,
+                                                                        unsigned int q_stride,
+                                                                        unsigned int k_stride,
+                                                                        unsigned int v_stride,
+                                                                        const T* __restrict__ P_probs,
+                                                                        const T* __restrict__ dOut,
+                                                                        T dq_scale,
+                                                                        T* __restrict__ dQ_out,
+                                                                        T* __restrict__ dK_out,
+                                                                        T* __restrict__ dV_out,
+                                                                        unsigned int dq_stride,
+                                                                        unsigned int dk_stride,
+                                                                        unsigned int dv_stride,
+                                                                        T* __restrict__ d_b_u_all,
+                                                                        unsigned int bias_ld,
+                                                                        unsigned int bias_col0,
+                                                                        bool bias_head_major,
+                                                                        T* __restrict__ dB_ordered = nullptr) {
   static_assert(kVDim % 16u == 0u && kQk % 2u == 0u);
   const std::size_t bh = static_cast<std::size_t>(blockIdx.x);
-  if (bh >= B_c * H) return;
+  if (bh >= B_c * H)
+    return;
   const std::size_t b = bh / H;
   const unsigned int h = static_cast<unsigned int>(bh % H);
   const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
@@ -1925,7 +2084,7 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(
   const unsigned int d_v = H * kVDim;
 
   extern __shared__ unsigned char smem_raw[];
-  T* s_P = reinterpret_cast<T*>(smem_raw);       // [ne * LD]
+  T* s_P = reinterpret_cast<T*>(smem_raw);  // [ne * LD]
   T* s_buf = s_P + ne * LD;
 
   // 1. Load `s_P` once.
@@ -1933,11 +2092,15 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(
   for (unsigned int i = wid; i < ne; i += 8u) {
     const T* p_row = p_bh + i * ne;
     T* sm_row = s_P + i * LD;
-    if (lane < ne) sm_row[lane] = vg_ldcs(p_row + lane);
-    if (lane + 32u < ne) sm_row[lane + 32u] = vg_ldcs(p_row + lane + 32u);
+    if (lane < ne)
+      sm_row[lane] = vg_ldcs(p_row + lane);
+    if (lane + 32u < ne)
+      sm_row[lane + 32u] = vg_ldcs(p_row + lane + 32u);
     if constexpr (!kSmallNe) {
-      if (lane + 64u < ne) sm_row[lane + 64u] = vg_ldcs(p_row + lane + 64u);
-      if (lane + 96u < ne) sm_row[lane + 96u] = vg_ldcs(p_row + lane + 96u);
+      if (lane + 64u < ne)
+        sm_row[lane + 64u] = vg_ldcs(p_row + lane + 64u);
+      if (lane + 96u < ne)
+        sm_row[lane + 96u] = vg_ldcs(p_row + lane + 96u);
     }
   }
 
@@ -1964,7 +2127,10 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(
         return;
       }
     }
-    dst[0] = c0; dst[1] = c1; dst[2] = c2; dst[3] = c3;
+    dst[0] = c0;
+    dst[1] = c1;
+    dst[2] = c2;
+    dst[3] = c3;
   };
 
   for (unsigned int v0 = 0u; v0 < kVDim; v0 += kDVTile) {
@@ -1984,54 +2150,78 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(
         for (unsigned int i = 0u; i < ne; ++i) {
           const T p0 = s_P[i * LD + j0];
           const T* doi = s_buf + i * kDVLd + d0;
-          a0 = vg_fma(p0, doi[0], a0); a1 = vg_fma(p0, doi[1], a1);
-          a2 = vg_fma(p0, doi[2], a2); a3 = vg_fma(p0, doi[3], a3);
+          a0 = vg_fma(p0, doi[0], a0);
+          a1 = vg_fma(p0, doi[1], a1);
+          a2 = vg_fma(p0, doi[2], a2);
+          a3 = vg_fma(p0, doi[3], a3);
         }
         store_dv4(dV_b + j0 * dv_stride + v0 + d0, a0, a1, a2, a3);
       }
     } else {
-    for (unsigned int t = tid; t < n_dv_tasks; t += 256u) {
-      const unsigned int j0 = (t / kC4) * kJStep;
-      const unsigned int d0 = (t % kC4) << 2;
-      if constexpr (kJStep == 4u) {
-        const bool h1 = (j0 + 1u < ne), h2 = (j0 + 2u < ne), h3 = (j0 + 3u < ne);
-        T a00 = T(0), a01 = T(0), a02 = T(0), a03 = T(0);
-        T a10 = T(0), a11 = T(0), a12 = T(0), a13 = T(0);
-        T a20 = T(0), a21 = T(0), a22 = T(0), a23 = T(0);
-        T a30 = T(0), a31 = T(0), a32 = T(0), a33 = T(0);
-        for (unsigned int i = 0u; i < ne; ++i) {
-          const T* pi = s_P + i * LD + j0;
-          const T p0 = pi[0];
-          const T p1 = h1 ? pi[1] : T(0);
-          const T p2 = h2 ? pi[2] : T(0);
-          const T p3 = h3 ? pi[3] : T(0);
-          const T* doi = s_buf + i * kDVLd + d0;
-          const T o0 = doi[0], o1 = doi[1], o2 = doi[2], o3 = doi[3];
-          a00 = vg_fma(p0, o0, a00); a01 = vg_fma(p0, o1, a01); a02 = vg_fma(p0, o2, a02); a03 = vg_fma(p0, o3, a03);
-          a10 = vg_fma(p1, o0, a10); a11 = vg_fma(p1, o1, a11); a12 = vg_fma(p1, o2, a12); a13 = vg_fma(p1, o3, a13);
-          a20 = vg_fma(p2, o0, a20); a21 = vg_fma(p2, o1, a21); a22 = vg_fma(p2, o2, a22); a23 = vg_fma(p2, o3, a23);
-          a30 = vg_fma(p3, o0, a30); a31 = vg_fma(p3, o1, a31); a32 = vg_fma(p3, o2, a32); a33 = vg_fma(p3, o3, a33);
+      for (unsigned int t = tid; t < n_dv_tasks; t += 256u) {
+        const unsigned int j0 = (t / kC4) * kJStep;
+        const unsigned int d0 = (t % kC4) << 2;
+        if constexpr (kJStep == 4u) {
+          const bool h1 = (j0 + 1u < ne), h2 = (j0 + 2u < ne), h3 = (j0 + 3u < ne);
+          T a00 = T(0), a01 = T(0), a02 = T(0), a03 = T(0);
+          T a10 = T(0), a11 = T(0), a12 = T(0), a13 = T(0);
+          T a20 = T(0), a21 = T(0), a22 = T(0), a23 = T(0);
+          T a30 = T(0), a31 = T(0), a32 = T(0), a33 = T(0);
+          for (unsigned int i = 0u; i < ne; ++i) {
+            const T* pi = s_P + i * LD + j0;
+            const T p0 = pi[0];
+            const T p1 = h1 ? pi[1] : T(0);
+            const T p2 = h2 ? pi[2] : T(0);
+            const T p3 = h3 ? pi[3] : T(0);
+            const T* doi = s_buf + i * kDVLd + d0;
+            const T o0 = doi[0], o1 = doi[1], o2 = doi[2], o3 = doi[3];
+            a00 = vg_fma(p0, o0, a00);
+            a01 = vg_fma(p0, o1, a01);
+            a02 = vg_fma(p0, o2, a02);
+            a03 = vg_fma(p0, o3, a03);
+            a10 = vg_fma(p1, o0, a10);
+            a11 = vg_fma(p1, o1, a11);
+            a12 = vg_fma(p1, o2, a12);
+            a13 = vg_fma(p1, o3, a13);
+            a20 = vg_fma(p2, o0, a20);
+            a21 = vg_fma(p2, o1, a21);
+            a22 = vg_fma(p2, o2, a22);
+            a23 = vg_fma(p2, o3, a23);
+            a30 = vg_fma(p3, o0, a30);
+            a31 = vg_fma(p3, o1, a31);
+            a32 = vg_fma(p3, o2, a32);
+            a33 = vg_fma(p3, o3, a33);
+          }
+          store_dv4(dV_b + j0 * dv_stride + v0 + d0, a00, a01, a02, a03);
+          if (h1)
+            store_dv4(dV_b + (j0 + 1u) * dv_stride + v0 + d0, a10, a11, a12, a13);
+          if (h2)
+            store_dv4(dV_b + (j0 + 2u) * dv_stride + v0 + d0, a20, a21, a22, a23);
+          if (h3)
+            store_dv4(dV_b + (j0 + 3u) * dv_stride + v0 + d0, a30, a31, a32, a33);
+        } else {
+          const bool h1 = (j0 + 1u < ne);
+          T a00 = T(0), a01 = T(0), a02 = T(0), a03 = T(0);
+          T a10 = T(0), a11 = T(0), a12 = T(0), a13 = T(0);
+          for (unsigned int i = 0u; i < ne; ++i) {
+            const T p0 = s_P[i * LD + j0];
+            const T p1 = h1 ? s_P[i * LD + j0 + 1u] : T(0);
+            const T* doi = s_buf + i * kDVLd + d0;
+            const T o0 = doi[0], o1 = doi[1], o2 = doi[2], o3 = doi[3];
+            a00 = vg_fma(p0, o0, a00);
+            a01 = vg_fma(p0, o1, a01);
+            a02 = vg_fma(p0, o2, a02);
+            a03 = vg_fma(p0, o3, a03);
+            a10 = vg_fma(p1, o0, a10);
+            a11 = vg_fma(p1, o1, a11);
+            a12 = vg_fma(p1, o2, a12);
+            a13 = vg_fma(p1, o3, a13);
+          }
+          store_dv4(dV_b + j0 * dv_stride + v0 + d0, a00, a01, a02, a03);
+          if (h1)
+            store_dv4(dV_b + (j0 + 1u) * dv_stride + v0 + d0, a10, a11, a12, a13);
         }
-        store_dv4(dV_b + j0 * dv_stride + v0 + d0, a00, a01, a02, a03);
-        if (h1) store_dv4(dV_b + (j0 + 1u) * dv_stride + v0 + d0, a10, a11, a12, a13);
-        if (h2) store_dv4(dV_b + (j0 + 2u) * dv_stride + v0 + d0, a20, a21, a22, a23);
-        if (h3) store_dv4(dV_b + (j0 + 3u) * dv_stride + v0 + d0, a30, a31, a32, a33);
-      } else {
-        const bool h1 = (j0 + 1u < ne);
-        T a00 = T(0), a01 = T(0), a02 = T(0), a03 = T(0);
-        T a10 = T(0), a11 = T(0), a12 = T(0), a13 = T(0);
-        for (unsigned int i = 0u; i < ne; ++i) {
-          const T p0 = s_P[i * LD + j0];
-          const T p1 = h1 ? s_P[i * LD + j0 + 1u] : T(0);
-          const T* doi = s_buf + i * kDVLd + d0;
-          const T o0 = doi[0], o1 = doi[1], o2 = doi[2], o3 = doi[3];
-          a00 = vg_fma(p0, o0, a00); a01 = vg_fma(p0, o1, a01); a02 = vg_fma(p0, o2, a02); a03 = vg_fma(p0, o3, a03);
-          a10 = vg_fma(p1, o0, a10); a11 = vg_fma(p1, o1, a11); a12 = vg_fma(p1, o2, a12); a13 = vg_fma(p1, o3, a13);
-        }
-        store_dv4(dV_b + j0 * dv_stride + v0 + d0, a00, a01, a02, a03);
-        if (h1) store_dv4(dV_b + (j0 + 1u) * dv_stride + v0 + d0, a10, a11, a12, a13);
       }
-    }
     }
     __syncthreads();
   }
@@ -2057,7 +2247,8 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(
     for (unsigned int i = wid; i < ne; i += 8u) {
       const T* doi_g = dO_b + i * d_v;
 #pragma unroll
-      for (unsigned int d = lane; d < kVDim; d += 32u) my_do[d] = doi_g[d];
+      for (unsigned int d = lane; d < kVDim; d += 32u)
+        my_do[d] = doi_g[d];
       __syncwarp();
 
       if constexpr (kSmallNe) {
@@ -2067,25 +2258,41 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(
           const T w0 = my_do[d0 + 0u], w1 = my_do[d0 + 1u], w2 = my_do[d0 + 2u], w3 = my_do[d0 + 3u];
           const T w4 = my_do[d0 + 4u], w5 = my_do[d0 + 5u], w6 = my_do[d0 + 6u], w7 = my_do[d0 + 7u];
           if (hj0) {
-            dp0 = vg_fma(w0, s_V_T[(d0 + 0u) * LD + j0], dp0); dp0 = vg_fma(w1, s_V_T[(d0 + 1u) * LD + j0], dp0);
-            dp0 = vg_fma(w2, s_V_T[(d0 + 2u) * LD + j0], dp0); dp0 = vg_fma(w3, s_V_T[(d0 + 3u) * LD + j0], dp0);
-            dp0 = vg_fma(w4, s_V_T[(d0 + 4u) * LD + j0], dp0); dp0 = vg_fma(w5, s_V_T[(d0 + 5u) * LD + j0], dp0);
-            dp0 = vg_fma(w6, s_V_T[(d0 + 6u) * LD + j0], dp0); dp0 = vg_fma(w7, s_V_T[(d0 + 7u) * LD + j0], dp0);
+            dp0 = vg_fma(w0, s_V_T[(d0 + 0u) * LD + j0], dp0);
+            dp0 = vg_fma(w1, s_V_T[(d0 + 1u) * LD + j0], dp0);
+            dp0 = vg_fma(w2, s_V_T[(d0 + 2u) * LD + j0], dp0);
+            dp0 = vg_fma(w3, s_V_T[(d0 + 3u) * LD + j0], dp0);
+            dp0 = vg_fma(w4, s_V_T[(d0 + 4u) * LD + j0], dp0);
+            dp0 = vg_fma(w5, s_V_T[(d0 + 5u) * LD + j0], dp0);
+            dp0 = vg_fma(w6, s_V_T[(d0 + 6u) * LD + j0], dp0);
+            dp0 = vg_fma(w7, s_V_T[(d0 + 7u) * LD + j0], dp0);
           }
           if (hj1) {
-            dp1 = vg_fma(w0, s_V_T[(d0 + 0u) * LD + j1], dp1); dp1 = vg_fma(w1, s_V_T[(d0 + 1u) * LD + j1], dp1);
-            dp1 = vg_fma(w2, s_V_T[(d0 + 2u) * LD + j1], dp1); dp1 = vg_fma(w3, s_V_T[(d0 + 3u) * LD + j1], dp1);
-            dp1 = vg_fma(w4, s_V_T[(d0 + 4u) * LD + j1], dp1); dp1 = vg_fma(w5, s_V_T[(d0 + 5u) * LD + j1], dp1);
-            dp1 = vg_fma(w6, s_V_T[(d0 + 6u) * LD + j1], dp1); dp1 = vg_fma(w7, s_V_T[(d0 + 7u) * LD + j1], dp1);
+            dp1 = vg_fma(w0, s_V_T[(d0 + 0u) * LD + j1], dp1);
+            dp1 = vg_fma(w1, s_V_T[(d0 + 1u) * LD + j1], dp1);
+            dp1 = vg_fma(w2, s_V_T[(d0 + 2u) * LD + j1], dp1);
+            dp1 = vg_fma(w3, s_V_T[(d0 + 3u) * LD + j1], dp1);
+            dp1 = vg_fma(w4, s_V_T[(d0 + 4u) * LD + j1], dp1);
+            dp1 = vg_fma(w5, s_V_T[(d0 + 5u) * LD + j1], dp1);
+            dp1 = vg_fma(w6, s_V_T[(d0 + 6u) * LD + j1], dp1);
+            dp1 = vg_fma(w7, s_V_T[(d0 + 7u) * LD + j1], dp1);
           }
         }
         T* p_sm = s_P + i * LD;
         T p0 = T(0), p1 = T(0), dot_p = T(0);
-        if (hj0) { p0 = p_sm[j0]; dot_p = vg_fma(p0, dp0, dot_p); }
-        if (hj1) { p1 = p_sm[j1]; dot_p = vg_fma(p1, dp1, dot_p); }
+        if (hj0) {
+          p0 = p_sm[j0];
+          dot_p = vg_fma(p0, dp0, dot_p);
+        }
+        if (hj1) {
+          p1 = p_sm[j1];
+          dot_p = vg_fma(p1, dp1, dot_p);
+        }
         dot_p = vg_warp_sum<T>(dot_p);
-        if (hj0) p_sm[j0] = p0 * (dp0 - dot_p);
-        if (hj1) p_sm[j1] = p1 * (dp1 - dot_p);
+        if (hj0)
+          p_sm[j0] = p0 * (dp0 - dot_p);
+        if (hj1)
+          p_sm[j1] = p1 * (dp1 - dot_p);
       } else {
         const unsigned int j2 = lane + 64u, j3 = lane + 96u;
         const bool hj2 = (j2 < ne), hj3 = (j3 < ne);
@@ -2094,41 +2301,73 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(
           const T w0 = my_do[d0 + 0u], w1 = my_do[d0 + 1u], w2 = my_do[d0 + 2u], w3 = my_do[d0 + 3u];
           const T w4 = my_do[d0 + 4u], w5 = my_do[d0 + 5u], w6 = my_do[d0 + 6u], w7 = my_do[d0 + 7u];
           if (hj0) {
-            dp0 = vg_fma(w0, s_V_T[(d0 + 0u) * LD + j0], dp0); dp0 = vg_fma(w1, s_V_T[(d0 + 1u) * LD + j0], dp0);
-            dp0 = vg_fma(w2, s_V_T[(d0 + 2u) * LD + j0], dp0); dp0 = vg_fma(w3, s_V_T[(d0 + 3u) * LD + j0], dp0);
-            dp0 = vg_fma(w4, s_V_T[(d0 + 4u) * LD + j0], dp0); dp0 = vg_fma(w5, s_V_T[(d0 + 5u) * LD + j0], dp0);
-            dp0 = vg_fma(w6, s_V_T[(d0 + 6u) * LD + j0], dp0); dp0 = vg_fma(w7, s_V_T[(d0 + 7u) * LD + j0], dp0);
+            dp0 = vg_fma(w0, s_V_T[(d0 + 0u) * LD + j0], dp0);
+            dp0 = vg_fma(w1, s_V_T[(d0 + 1u) * LD + j0], dp0);
+            dp0 = vg_fma(w2, s_V_T[(d0 + 2u) * LD + j0], dp0);
+            dp0 = vg_fma(w3, s_V_T[(d0 + 3u) * LD + j0], dp0);
+            dp0 = vg_fma(w4, s_V_T[(d0 + 4u) * LD + j0], dp0);
+            dp0 = vg_fma(w5, s_V_T[(d0 + 5u) * LD + j0], dp0);
+            dp0 = vg_fma(w6, s_V_T[(d0 + 6u) * LD + j0], dp0);
+            dp0 = vg_fma(w7, s_V_T[(d0 + 7u) * LD + j0], dp0);
           }
           if (hj1) {
-            dp1 = vg_fma(w0, s_V_T[(d0 + 0u) * LD + j1], dp1); dp1 = vg_fma(w1, s_V_T[(d0 + 1u) * LD + j1], dp1);
-            dp1 = vg_fma(w2, s_V_T[(d0 + 2u) * LD + j1], dp1); dp1 = vg_fma(w3, s_V_T[(d0 + 3u) * LD + j1], dp1);
-            dp1 = vg_fma(w4, s_V_T[(d0 + 4u) * LD + j1], dp1); dp1 = vg_fma(w5, s_V_T[(d0 + 5u) * LD + j1], dp1);
-            dp1 = vg_fma(w6, s_V_T[(d0 + 6u) * LD + j1], dp1); dp1 = vg_fma(w7, s_V_T[(d0 + 7u) * LD + j1], dp1);
+            dp1 = vg_fma(w0, s_V_T[(d0 + 0u) * LD + j1], dp1);
+            dp1 = vg_fma(w1, s_V_T[(d0 + 1u) * LD + j1], dp1);
+            dp1 = vg_fma(w2, s_V_T[(d0 + 2u) * LD + j1], dp1);
+            dp1 = vg_fma(w3, s_V_T[(d0 + 3u) * LD + j1], dp1);
+            dp1 = vg_fma(w4, s_V_T[(d0 + 4u) * LD + j1], dp1);
+            dp1 = vg_fma(w5, s_V_T[(d0 + 5u) * LD + j1], dp1);
+            dp1 = vg_fma(w6, s_V_T[(d0 + 6u) * LD + j1], dp1);
+            dp1 = vg_fma(w7, s_V_T[(d0 + 7u) * LD + j1], dp1);
           }
           if (hj2) {
-            dp2 = vg_fma(w0, s_V_T[(d0 + 0u) * LD + j2], dp2); dp2 = vg_fma(w1, s_V_T[(d0 + 1u) * LD + j2], dp2);
-            dp2 = vg_fma(w2, s_V_T[(d0 + 2u) * LD + j2], dp2); dp2 = vg_fma(w3, s_V_T[(d0 + 3u) * LD + j2], dp2);
-            dp2 = vg_fma(w4, s_V_T[(d0 + 4u) * LD + j2], dp2); dp2 = vg_fma(w5, s_V_T[(d0 + 5u) * LD + j2], dp2);
-            dp2 = vg_fma(w6, s_V_T[(d0 + 6u) * LD + j2], dp2); dp2 = vg_fma(w7, s_V_T[(d0 + 7u) * LD + j2], dp2);
+            dp2 = vg_fma(w0, s_V_T[(d0 + 0u) * LD + j2], dp2);
+            dp2 = vg_fma(w1, s_V_T[(d0 + 1u) * LD + j2], dp2);
+            dp2 = vg_fma(w2, s_V_T[(d0 + 2u) * LD + j2], dp2);
+            dp2 = vg_fma(w3, s_V_T[(d0 + 3u) * LD + j2], dp2);
+            dp2 = vg_fma(w4, s_V_T[(d0 + 4u) * LD + j2], dp2);
+            dp2 = vg_fma(w5, s_V_T[(d0 + 5u) * LD + j2], dp2);
+            dp2 = vg_fma(w6, s_V_T[(d0 + 6u) * LD + j2], dp2);
+            dp2 = vg_fma(w7, s_V_T[(d0 + 7u) * LD + j2], dp2);
           }
           if (hj3) {
-            dp3 = vg_fma(w0, s_V_T[(d0 + 0u) * LD + j3], dp3); dp3 = vg_fma(w1, s_V_T[(d0 + 1u) * LD + j3], dp3);
-            dp3 = vg_fma(w2, s_V_T[(d0 + 2u) * LD + j3], dp3); dp3 = vg_fma(w3, s_V_T[(d0 + 3u) * LD + j3], dp3);
-            dp3 = vg_fma(w4, s_V_T[(d0 + 4u) * LD + j3], dp3); dp3 = vg_fma(w5, s_V_T[(d0 + 5u) * LD + j3], dp3);
-            dp3 = vg_fma(w6, s_V_T[(d0 + 6u) * LD + j3], dp3); dp3 = vg_fma(w7, s_V_T[(d0 + 7u) * LD + j3], dp3);
+            dp3 = vg_fma(w0, s_V_T[(d0 + 0u) * LD + j3], dp3);
+            dp3 = vg_fma(w1, s_V_T[(d0 + 1u) * LD + j3], dp3);
+            dp3 = vg_fma(w2, s_V_T[(d0 + 2u) * LD + j3], dp3);
+            dp3 = vg_fma(w3, s_V_T[(d0 + 3u) * LD + j3], dp3);
+            dp3 = vg_fma(w4, s_V_T[(d0 + 4u) * LD + j3], dp3);
+            dp3 = vg_fma(w5, s_V_T[(d0 + 5u) * LD + j3], dp3);
+            dp3 = vg_fma(w6, s_V_T[(d0 + 6u) * LD + j3], dp3);
+            dp3 = vg_fma(w7, s_V_T[(d0 + 7u) * LD + j3], dp3);
           }
         }
         T* p_sm = s_P + i * LD;
         T p0 = T(0), p1 = T(0), p2 = T(0), p3 = T(0), dot_p = T(0);
-        if (hj0) { p0 = p_sm[j0]; dot_p = vg_fma(p0, dp0, dot_p); }
-        if (hj1) { p1 = p_sm[j1]; dot_p = vg_fma(p1, dp1, dot_p); }
-        if (hj2) { p2 = p_sm[j2]; dot_p = vg_fma(p2, dp2, dot_p); }
-        if (hj3) { p3 = p_sm[j3]; dot_p = vg_fma(p3, dp3, dot_p); }
+        if (hj0) {
+          p0 = p_sm[j0];
+          dot_p = vg_fma(p0, dp0, dot_p);
+        }
+        if (hj1) {
+          p1 = p_sm[j1];
+          dot_p = vg_fma(p1, dp1, dot_p);
+        }
+        if (hj2) {
+          p2 = p_sm[j2];
+          dot_p = vg_fma(p2, dp2, dot_p);
+        }
+        if (hj3) {
+          p3 = p_sm[j3];
+          dot_p = vg_fma(p3, dp3, dot_p);
+        }
         dot_p = vg_warp_sum<T>(dot_p);
-        if (hj0) p_sm[j0] = p0 * (dp0 - dot_p);
-        if (hj1) p_sm[j1] = p1 * (dp1 - dot_p);
-        if (hj2) p_sm[j2] = p2 * (dp2 - dot_p);
-        if (hj3) p_sm[j3] = p3 * (dp3 - dot_p);
+        if (hj0)
+          p_sm[j0] = p0 * (dp0 - dot_p);
+        if (hj1)
+          p_sm[j1] = p1 * (dp1 - dot_p);
+        if (hj2)
+          p_sm[j2] = p2 * (dp2 - dot_p);
+        if (hj3)
+          p_sm[j3] = p3 * (dp3 - dot_p);
       }
     }
   } else {
@@ -2147,35 +2386,52 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(
           const unsigned int d = idx & 15u;
           s_V_tile[d * LD + j] = V_b[j * v_stride + v0 + d];
         }
-        if (active && lane < 16u) my_do[lane] = dO_b[i * d_v + v0 + lane];
+        if (active && lane < 16u)
+          my_do[lane] = dO_b[i * d_v + v0 + lane];
         __syncthreads();
         if (active) {
           for (unsigned int d0 = 0u; d0 < 16u; d0 += 8u) {
             const T w0 = my_do[d0 + 0u], w1 = my_do[d0 + 1u], w2 = my_do[d0 + 2u], w3 = my_do[d0 + 3u];
             const T w4 = my_do[d0 + 4u], w5 = my_do[d0 + 5u], w6 = my_do[d0 + 6u], w7 = my_do[d0 + 7u];
             if (hj0) {
-              dp0 = vg_fma(w0, s_V_tile[(d0 + 0u) * LD + j0], dp0); dp0 = vg_fma(w1, s_V_tile[(d0 + 1u) * LD + j0], dp0);
-              dp0 = vg_fma(w2, s_V_tile[(d0 + 2u) * LD + j0], dp0); dp0 = vg_fma(w3, s_V_tile[(d0 + 3u) * LD + j0], dp0);
-              dp0 = vg_fma(w4, s_V_tile[(d0 + 4u) * LD + j0], dp0); dp0 = vg_fma(w5, s_V_tile[(d0 + 5u) * LD + j0], dp0);
-              dp0 = vg_fma(w6, s_V_tile[(d0 + 6u) * LD + j0], dp0); dp0 = vg_fma(w7, s_V_tile[(d0 + 7u) * LD + j0], dp0);
+              dp0 = vg_fma(w0, s_V_tile[(d0 + 0u) * LD + j0], dp0);
+              dp0 = vg_fma(w1, s_V_tile[(d0 + 1u) * LD + j0], dp0);
+              dp0 = vg_fma(w2, s_V_tile[(d0 + 2u) * LD + j0], dp0);
+              dp0 = vg_fma(w3, s_V_tile[(d0 + 3u) * LD + j0], dp0);
+              dp0 = vg_fma(w4, s_V_tile[(d0 + 4u) * LD + j0], dp0);
+              dp0 = vg_fma(w5, s_V_tile[(d0 + 5u) * LD + j0], dp0);
+              dp0 = vg_fma(w6, s_V_tile[(d0 + 6u) * LD + j0], dp0);
+              dp0 = vg_fma(w7, s_V_tile[(d0 + 7u) * LD + j0], dp0);
             }
             if (hj1) {
-              dp1 = vg_fma(w0, s_V_tile[(d0 + 0u) * LD + j1], dp1); dp1 = vg_fma(w1, s_V_tile[(d0 + 1u) * LD + j1], dp1);
-              dp1 = vg_fma(w2, s_V_tile[(d0 + 2u) * LD + j1], dp1); dp1 = vg_fma(w3, s_V_tile[(d0 + 3u) * LD + j1], dp1);
-              dp1 = vg_fma(w4, s_V_tile[(d0 + 4u) * LD + j1], dp1); dp1 = vg_fma(w5, s_V_tile[(d0 + 5u) * LD + j1], dp1);
-              dp1 = vg_fma(w6, s_V_tile[(d0 + 6u) * LD + j1], dp1); dp1 = vg_fma(w7, s_V_tile[(d0 + 7u) * LD + j1], dp1);
+              dp1 = vg_fma(w0, s_V_tile[(d0 + 0u) * LD + j1], dp1);
+              dp1 = vg_fma(w1, s_V_tile[(d0 + 1u) * LD + j1], dp1);
+              dp1 = vg_fma(w2, s_V_tile[(d0 + 2u) * LD + j1], dp1);
+              dp1 = vg_fma(w3, s_V_tile[(d0 + 3u) * LD + j1], dp1);
+              dp1 = vg_fma(w4, s_V_tile[(d0 + 4u) * LD + j1], dp1);
+              dp1 = vg_fma(w5, s_V_tile[(d0 + 5u) * LD + j1], dp1);
+              dp1 = vg_fma(w6, s_V_tile[(d0 + 6u) * LD + j1], dp1);
+              dp1 = vg_fma(w7, s_V_tile[(d0 + 7u) * LD + j1], dp1);
             }
             if (hj2) {
-              dp2 = vg_fma(w0, s_V_tile[(d0 + 0u) * LD + j2], dp2); dp2 = vg_fma(w1, s_V_tile[(d0 + 1u) * LD + j2], dp2);
-              dp2 = vg_fma(w2, s_V_tile[(d0 + 2u) * LD + j2], dp2); dp2 = vg_fma(w3, s_V_tile[(d0 + 3u) * LD + j2], dp2);
-              dp2 = vg_fma(w4, s_V_tile[(d0 + 4u) * LD + j2], dp2); dp2 = vg_fma(w5, s_V_tile[(d0 + 5u) * LD + j2], dp2);
-              dp2 = vg_fma(w6, s_V_tile[(d0 + 6u) * LD + j2], dp2); dp2 = vg_fma(w7, s_V_tile[(d0 + 7u) * LD + j2], dp2);
+              dp2 = vg_fma(w0, s_V_tile[(d0 + 0u) * LD + j2], dp2);
+              dp2 = vg_fma(w1, s_V_tile[(d0 + 1u) * LD + j2], dp2);
+              dp2 = vg_fma(w2, s_V_tile[(d0 + 2u) * LD + j2], dp2);
+              dp2 = vg_fma(w3, s_V_tile[(d0 + 3u) * LD + j2], dp2);
+              dp2 = vg_fma(w4, s_V_tile[(d0 + 4u) * LD + j2], dp2);
+              dp2 = vg_fma(w5, s_V_tile[(d0 + 5u) * LD + j2], dp2);
+              dp2 = vg_fma(w6, s_V_tile[(d0 + 6u) * LD + j2], dp2);
+              dp2 = vg_fma(w7, s_V_tile[(d0 + 7u) * LD + j2], dp2);
             }
             if (hj3) {
-              dp3 = vg_fma(w0, s_V_tile[(d0 + 0u) * LD + j3], dp3); dp3 = vg_fma(w1, s_V_tile[(d0 + 1u) * LD + j3], dp3);
-              dp3 = vg_fma(w2, s_V_tile[(d0 + 2u) * LD + j3], dp3); dp3 = vg_fma(w3, s_V_tile[(d0 + 3u) * LD + j3], dp3);
-              dp3 = vg_fma(w4, s_V_tile[(d0 + 4u) * LD + j3], dp3); dp3 = vg_fma(w5, s_V_tile[(d0 + 5u) * LD + j3], dp3);
-              dp3 = vg_fma(w6, s_V_tile[(d0 + 6u) * LD + j3], dp3); dp3 = vg_fma(w7, s_V_tile[(d0 + 7u) * LD + j3], dp3);
+              dp3 = vg_fma(w0, s_V_tile[(d0 + 0u) * LD + j3], dp3);
+              dp3 = vg_fma(w1, s_V_tile[(d0 + 1u) * LD + j3], dp3);
+              dp3 = vg_fma(w2, s_V_tile[(d0 + 2u) * LD + j3], dp3);
+              dp3 = vg_fma(w3, s_V_tile[(d0 + 3u) * LD + j3], dp3);
+              dp3 = vg_fma(w4, s_V_tile[(d0 + 4u) * LD + j3], dp3);
+              dp3 = vg_fma(w5, s_V_tile[(d0 + 5u) * LD + j3], dp3);
+              dp3 = vg_fma(w6, s_V_tile[(d0 + 6u) * LD + j3], dp3);
+              dp3 = vg_fma(w7, s_V_tile[(d0 + 7u) * LD + j3], dp3);
             }
           }
         }
@@ -2184,15 +2440,31 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(
       if (active) {
         T* p_sm = s_P + i * LD;
         T p0 = T(0), p1 = T(0), p2 = T(0), p3 = T(0), dot_p = T(0);
-        if (hj0) { p0 = p_sm[j0]; dot_p = vg_fma(p0, dp0, dot_p); }
-        if (hj1) { p1 = p_sm[j1]; dot_p = vg_fma(p1, dp1, dot_p); }
-        if (hj2) { p2 = p_sm[j2]; dot_p = vg_fma(p2, dp2, dot_p); }
-        if (hj3) { p3 = p_sm[j3]; dot_p = vg_fma(p3, dp3, dot_p); }
+        if (hj0) {
+          p0 = p_sm[j0];
+          dot_p = vg_fma(p0, dp0, dot_p);
+        }
+        if (hj1) {
+          p1 = p_sm[j1];
+          dot_p = vg_fma(p1, dp1, dot_p);
+        }
+        if (hj2) {
+          p2 = p_sm[j2];
+          dot_p = vg_fma(p2, dp2, dot_p);
+        }
+        if (hj3) {
+          p3 = p_sm[j3];
+          dot_p = vg_fma(p3, dp3, dot_p);
+        }
         dot_p = vg_warp_sum<T>(dot_p);
-        if (hj0) p_sm[j0] = p0 * (dp0 - dot_p);
-        if (hj1) p_sm[j1] = p1 * (dp1 - dot_p);
-        if (hj2) p_sm[j2] = p2 * (dp2 - dot_p);
-        if (hj3) p_sm[j3] = p3 * (dp3 - dot_p);
+        if (hj0)
+          p_sm[j0] = p0 * (dp0 - dot_p);
+        if (hj1)
+          p_sm[j1] = p1 * (dp1 - dot_p);
+        if (hj2)
+          p_sm[j2] = p2 * (dp2 - dot_p);
+        if (hj3)
+          p_sm[j3] = p3 * (dp3 - dot_p);
       }
     }
   }
@@ -2215,9 +2487,11 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(
       T* dbu_b = d_b_u_all + (b * bias_ld + h_col) * static_cast<std::size_t>(n_upairs);
       for (unsigned int iter = 0u;; ++iter) {
         const unsigned int base_i = iter * 8u;
-        if (base_i + 1u >= ne) break;
+        if (base_i + 1u >= ne)
+          break;
         const unsigned int i = (iter & 1u) ? (base_i + (7u - wid)) : (base_i + wid);
-        if (i + 1u >= ne) continue;
+        if (i + 1u >= ne)
+          continue;
         const unsigned int row0 = upair_row_start_u32(i, ne);
         for (unsigned int j = i + 1u + lane; j < ne; j += 32u) {
           dbu_b[row0 + (j - i - 1u)] = s_P[i * LD + j] + s_P[j * LD + i];
@@ -2268,16 +2542,20 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(
       if ((reinterpret_cast<std::uintptr_t>(dq_dst) & 15u) == 0u) {
         *reinterpret_cast<double2*>(dq_dst) = make_double2(q0 * dq_scale, q1 * dq_scale);
       } else {
-        dq_dst[0] = q0 * dq_scale; dq_dst[1] = q1 * dq_scale;
+        dq_dst[0] = q0 * dq_scale;
+        dq_dst[1] = q1 * dq_scale;
       }
       if ((reinterpret_cast<std::uintptr_t>(dk_dst) & 15u) == 0u) {
         *reinterpret_cast<double2*>(dk_dst) = make_double2(k0, k1);
       } else {
-        dk_dst[0] = k0; dk_dst[1] = k1;
+        dk_dst[0] = k0;
+        dk_dst[1] = k1;
       }
     } else {
-      dq_dst[0] = q0 * dq_scale; dq_dst[1] = q1 * dq_scale;
-      dk_dst[0] = k0; dk_dst[1] = k1;
+      dq_dst[0] = q0 * dq_scale;
+      dq_dst[1] = q1 * dq_scale;
+      dk_dst[0] = k0;
+      dk_dst[1] = k1;
     }
   }
 }
@@ -2287,14 +2565,19 @@ inline unsigned int pick_attn_fwd_q8v64_vtile(CudaContext& ctx, std::size_t ne) 
   const std::size_t LD = ne | std::size_t{1};
   const std::size_t def_smem = ctx.props().shared_mem_per_block;
   const std::size_t smem64 = (ne * LD + std::max(ne * 8 + 8 * LD, ne * 65)) * sizeof(T);
-  if (smem64 + 256 <= def_smem) return 64u;
+  if (smem64 + 256 <= def_smem)
+    return 64u;
   const std::size_t smem32 = (ne * LD + std::max(ne * 8 + 8 * LD, ne * 33)) * sizeof(T);
-  if (smem32 + 256 <= def_smem) return 32u;
+  if (smem32 + 256 <= def_smem)
+    return 32u;
   const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
-  if (smem64 + 256 <= max_smem && std::is_same_v<T, float>) return 64u;
-  if (smem32 + 256 <= max_smem) return 32u;
+  if (smem64 + 256 <= max_smem && std::is_same_v<T, float>)
+    return 64u;
+  if (smem32 + 256 <= max_smem)
+    return 32u;
   const std::size_t smem16 = (ne * LD + std::max(ne * 8 + 8 * LD, ne * 17)) * sizeof(T);
-  if (smem16 + 256 <= max_smem) return 16u;
+  if (smem16 + 256 <= max_smem)
+    return 16u;
   return 0u;
 }
 
@@ -2311,8 +2594,7 @@ template <typename T, unsigned int kQk, unsigned int kVDim>
 inline std::size_t qkv_bwd_smem_bytes(std::size_t ne) {
   const std::size_t ld = ne | std::size_t{1};
   const std::size_t p1 = ne * static_cast<std::size_t>(kVDim + 1u);
-  const std::size_t p2 =
-      static_cast<std::size_t>(kVDim) * ld + 8u * static_cast<std::size_t>(kVDim + 1u);
+  const std::size_t p2 = static_cast<std::size_t>(kVDim) * ld + 8u * static_cast<std::size_t>(kVDim + 1u);
   const std::size_t p3 = 2u * ne * static_cast<std::size_t>(kQk);
   return (ne * ld + std::max(p1, std::max(p2, p3))) * sizeof(T);
 }
@@ -2338,7 +2620,8 @@ inline bool can_use_attn_fwd_smem(CudaContext& ctx, std::size_t ne, std::size_t 
                                        qkv_fwd_smem_bytes<T, 48u, 48u>(ne));
     }
   }
-  if (ne == 0 || ne > 128 || qk_dim == 0 || qk_dim > 16 || v_dim == 0 || v_dim > 128) return false;
+  if (ne == 0 || ne > 128 || qk_dim == 0 || qk_dim > 16 || v_dim == 0 || v_dim > 128)
+    return false;
   const std::size_t LD = ne | std::size_t{1};
   if (ne <= 64 && qk_dim == 8 && v_dim == 16) {
     const std::size_t smem = (ne * 8 + 8 * LD + ne * 17 + ne * LD) * sizeof(T);
@@ -2362,7 +2645,8 @@ inline bool can_use_attn_fwd_smem(CudaContext& ctx, std::size_t ne, std::size_t 
     }
     return false;
   }
-  if (ne > 96 || v_dim > 32) return false;
+  if (ne > 96 || v_dim > 32)
+    return false;
   const std::size_t smem = (2 * ne * qk_dim + ne * v_dim + ne * LD) * sizeof(T);
   return configure_vg_smem<101, T>(ctx, valgrad_attn_fwd_smem_kernel<T>, smem);
 }
@@ -2391,40 +2675,40 @@ inline void launch_attn_fwd_smem(CudaContext& ctx,
   if (qk_dim == 64 && v_dim == 64) {
     valgrad_attn_fwd_smem_v64_kernel<T, 64u, true, 64u, 64u>
         <<<static_cast<unsigned int>(B_c * H), 256, qkv_fwd_smem_bytes<T, 64u, 64u>(ne), ctx.stream()>>>(
-        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
-        static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
-        static_cast<unsigned int>(v_stride), b_u_all, static_cast<unsigned int>(bias_ld),
-        static_cast<unsigned int>(bias_col0), bias_head_major, out, accum_out, probs_out);
+            B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
+            static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
+            static_cast<unsigned int>(v_stride), b_u_all, static_cast<unsigned int>(bias_ld),
+            static_cast<unsigned int>(bias_col0), bias_head_major, out, accum_out, probs_out);
     FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   if (qk_dim == 32 && v_dim == 32) {
     valgrad_attn_fwd_smem_v64_kernel<T, 32u, true, 32u, 32u>
         <<<static_cast<unsigned int>(B_c * H), 256, qkv_fwd_smem_bytes<T, 32u, 32u>(ne), ctx.stream()>>>(
-        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
-        static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
-        static_cast<unsigned int>(v_stride), b_u_all, static_cast<unsigned int>(bias_ld),
-        static_cast<unsigned int>(bias_col0), bias_head_major, out, accum_out, probs_out);
+            B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
+            static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
+            static_cast<unsigned int>(v_stride), b_u_all, static_cast<unsigned int>(bias_ld),
+            static_cast<unsigned int>(bias_col0), bias_head_major, out, accum_out, probs_out);
     FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   if (qk_dim == 48 && v_dim == 48) {
     valgrad_attn_fwd_smem_v64_kernel<T, 48u, true, 48u, 48u>
         <<<static_cast<unsigned int>(B_c * H), 256, qkv_fwd_smem_bytes<T, 48u, 48u>(ne), ctx.stream()>>>(
-        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
-        static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
-        static_cast<unsigned int>(v_stride), b_u_all, static_cast<unsigned int>(bias_ld),
-        static_cast<unsigned int>(bias_col0), bias_head_major, out, accum_out, probs_out);
+            B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
+            static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
+            static_cast<unsigned int>(v_stride), b_u_all, static_cast<unsigned int>(bias_ld),
+            static_cast<unsigned int>(bias_col0), bias_head_major, out, accum_out, probs_out);
     FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   if (ne <= 64 && qk_dim == 8 && v_dim == 16) {
     const std::size_t smem = (ne * 8 + 8 * LD + ne * 17 + ne * LD) * sizeof(T);
     valgrad_attn_fwd_smem_q8v16_kernel<T><<<static_cast<unsigned int>(B_c * H), 256, smem, ctx.stream()>>>(
-        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
-        static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
-        static_cast<unsigned int>(v_stride), b_u_all, static_cast<unsigned int>(bias_ld),
-        static_cast<unsigned int>(bias_col0), bias_head_major, out, accum_out, probs_out);
+        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V, static_cast<unsigned int>(q_stride),
+        static_cast<unsigned int>(k_stride), static_cast<unsigned int>(v_stride), b_u_all,
+        static_cast<unsigned int>(bias_ld), static_cast<unsigned int>(bias_col0), bias_head_major, out, accum_out,
+        probs_out);
     FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
@@ -2437,30 +2721,36 @@ inline void launch_attn_fwd_smem(CudaContext& ctx,
       const std::size_t smem = (ne * LD + std::max<std::size_t>(ne * 8 + 8 * LD, ne * (kVT + 1))) * sizeof(T);
       valgrad_attn_fwd_smem_v64_kernel<T, kVT, kSm><<<static_cast<unsigned int>(B_c * H), 256, smem, ctx.stream()>>>(
           B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
-          static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
-          static_cast<unsigned int>(v_stride), b_u_all, static_cast<unsigned int>(bias_ld),
-          static_cast<unsigned int>(bias_col0), bias_head_major, out, accum_out, probs_out);
+          static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride), static_cast<unsigned int>(v_stride),
+          b_u_all, static_cast<unsigned int>(bias_ld), static_cast<unsigned int>(bias_col0), bias_head_major, out,
+          accum_out, probs_out);
       FERMINET_CUDA_LAUNCH_CHECK();
     };
     if (vt == 64u) {
-      if (small) run_fwd(std::integral_constant<unsigned int, 64u>{}, std::true_type{});
-      else run_fwd(std::integral_constant<unsigned int, 64u>{}, std::false_type{});
+      if (small)
+        run_fwd(std::integral_constant<unsigned int, 64u>{}, std::true_type{});
+      else
+        run_fwd(std::integral_constant<unsigned int, 64u>{}, std::false_type{});
     } else if (vt == 32u) {
-      if (small) run_fwd(std::integral_constant<unsigned int, 32u>{}, std::true_type{});
-      else run_fwd(std::integral_constant<unsigned int, 32u>{}, std::false_type{});
+      if (small)
+        run_fwd(std::integral_constant<unsigned int, 32u>{}, std::true_type{});
+      else
+        run_fwd(std::integral_constant<unsigned int, 32u>{}, std::false_type{});
     } else {
-      if (small) run_fwd(std::integral_constant<unsigned int, 16u>{}, std::true_type{});
-      else run_fwd(std::integral_constant<unsigned int, 16u>{}, std::false_type{});
+      if (small)
+        run_fwd(std::integral_constant<unsigned int, 16u>{}, std::true_type{});
+      else
+        run_fwd(std::integral_constant<unsigned int, 16u>{}, std::false_type{});
     }
     return;
   }
   const std::size_t smem = (2 * ne * qk_dim + ne * v_dim + ne * LD) * sizeof(T);
   valgrad_attn_fwd_smem_kernel<T><<<static_cast<unsigned int>(B_c * H), 256, smem, ctx.stream()>>>(
-      B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H),
-      static_cast<unsigned int>(qk_dim), static_cast<unsigned int>(v_dim), Q, K, V,
-      static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
-      static_cast<unsigned int>(v_stride), b_u_all, static_cast<unsigned int>(bias_ld),
-      static_cast<unsigned int>(bias_col0), bias_head_major, out, accum_out, probs_out);
+      B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), static_cast<unsigned int>(qk_dim),
+      static_cast<unsigned int>(v_dim), Q, K, V, static_cast<unsigned int>(q_stride),
+      static_cast<unsigned int>(k_stride), static_cast<unsigned int>(v_stride), b_u_all,
+      static_cast<unsigned int>(bias_ld), static_cast<unsigned int>(bias_col0), bias_head_major, out, accum_out,
+      probs_out);
   FERMINET_CUDA_LAUNCH_CHECK();
 }
 
@@ -2471,10 +2761,12 @@ inline int pick_attn_bwd_q8v64_mode(CudaContext& ctx, std::size_t ne) {
   const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
   const std::size_t full_buf = std::max<std::size_t>(ne * 65, 64 * LD + 8 * 65);
   const std::size_t smem_full = (ne * LD + full_buf) * sizeof(T);
-  if (smem_full + 256 <= max_smem) return 2;  // kFullVT = true
+  if (smem_full + 256 <= max_smem)
+    return 2;  // kFullVT = true
   const std::size_t low_buf = std::max<std::size_t>(ne * 17, 16 * LD + 8 * 17);
   const std::size_t smem_low = (ne * LD + low_buf) * sizeof(T);
-  if (smem_low + 256 <= max_smem) return 1;  // kFullVT = false
+  if (smem_low + 256 <= max_smem)
+    return 1;  // kFullVT = false
   return 0;
 }
 
@@ -2494,7 +2786,8 @@ inline bool can_use_attn_bwd_smem(CudaContext& ctx, std::size_t ne, std::size_t 
                                        qkv_bwd_smem_bytes<T, 48u, 48u>(ne));
     }
   }
-  if (ne == 0 || ne > 128 || qk_dim == 0 || qk_dim > 16 || v_dim == 0 || v_dim > 128) return false;
+  if (ne == 0 || ne > 128 || qk_dim == 0 || qk_dim > 16 || v_dim == 0 || v_dim > 128)
+    return false;
   const std::size_t LD = ne | std::size_t{1};
   if (ne <= 64 && qk_dim == 8 && v_dim == 16) {
     const std::size_t smem = (ne * LD + 16 * LD + ne * 17) * sizeof(T);
@@ -2514,7 +2807,8 @@ inline bool can_use_attn_bwd_smem(CudaContext& ctx, std::size_t ne, std::size_t 
     }
     return false;
   }
-  if (ne > 96 || v_dim > 32) return false;
+  if (ne > 96 || v_dim > 32)
+    return false;
   const std::size_t buf_elems = std::max(2 * ne * v_dim, 2 * ne * qk_dim);
   const std::size_t smem = (ne * LD + buf_elems) * sizeof(T);
   return configure_vg_smem<102, T>(ctx, valgrad_attn_bwd_smem_kernel<T>, smem);
@@ -2551,46 +2845,45 @@ inline void launch_attn_bwd_smem(CudaContext& ctx,
   if (qk_dim == 64 && v_dim == 64) {
     valgrad_attn_bwd_smem_v64_kernel<T, true, true, 64u, 64u>
         <<<static_cast<unsigned int>(B_c * H), 256, qkv_bwd_smem_bytes<T, 64u, 64u>(ne), ctx.stream()>>>(
-        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
-        static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
-        static_cast<unsigned int>(v_stride), P_probs, dOut, dq_scale, dQ_out, dK_out, dV_out,
-        static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
-        static_cast<unsigned int>(dv_stride), d_b_u_all, static_cast<unsigned int>(bias_ld),
-        static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
+            B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
+            static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
+            static_cast<unsigned int>(v_stride), P_probs, dOut, dq_scale, dQ_out, dK_out, dV_out,
+            static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
+            static_cast<unsigned int>(dv_stride), d_b_u_all, static_cast<unsigned int>(bias_ld),
+            static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
     FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   if (qk_dim == 32 && v_dim == 32) {
     valgrad_attn_bwd_smem_v64_kernel<T, true, true, 32u, 32u>
         <<<static_cast<unsigned int>(B_c * H), 256, qkv_bwd_smem_bytes<T, 32u, 32u>(ne), ctx.stream()>>>(
-        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
-        static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
-        static_cast<unsigned int>(v_stride), P_probs, dOut, dq_scale, dQ_out, dK_out, dV_out,
-        static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
-        static_cast<unsigned int>(dv_stride), d_b_u_all, static_cast<unsigned int>(bias_ld),
-        static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
+            B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
+            static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
+            static_cast<unsigned int>(v_stride), P_probs, dOut, dq_scale, dQ_out, dK_out, dV_out,
+            static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
+            static_cast<unsigned int>(dv_stride), d_b_u_all, static_cast<unsigned int>(bias_ld),
+            static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
     FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   if (qk_dim == 48 && v_dim == 48) {
     valgrad_attn_bwd_smem_v64_kernel<T, true, true, 48u, 48u>
         <<<static_cast<unsigned int>(B_c * H), 256, qkv_bwd_smem_bytes<T, 48u, 48u>(ne), ctx.stream()>>>(
-        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
-        static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
-        static_cast<unsigned int>(v_stride), P_probs, dOut, dq_scale, dQ_out, dK_out, dV_out,
-        static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
-        static_cast<unsigned int>(dv_stride), d_b_u_all, static_cast<unsigned int>(bias_ld),
-        static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
+            B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
+            static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
+            static_cast<unsigned int>(v_stride), P_probs, dOut, dq_scale, dQ_out, dK_out, dV_out,
+            static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
+            static_cast<unsigned int>(dv_stride), d_b_u_all, static_cast<unsigned int>(bias_ld),
+            static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
     FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   if (ne <= 64 && qk_dim == 8 && v_dim == 16) {
     const std::size_t smem = (ne * LD + 16 * LD + ne * 17) * sizeof(T);
     valgrad_attn_bwd_smem_q8v16_kernel<T><<<static_cast<unsigned int>(B_c * H), 256, smem, ctx.stream()>>>(
-        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
-        static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
-        static_cast<unsigned int>(v_stride), P_probs, dOut, dq_scale, dQ_out, dK_out, dV_out,
-        static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
+        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V, static_cast<unsigned int>(q_stride),
+        static_cast<unsigned int>(k_stride), static_cast<unsigned int>(v_stride), P_probs, dOut, dq_scale, dQ_out,
+        dK_out, dV_out, static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
         static_cast<unsigned int>(dv_stride), d_b_u_all, static_cast<unsigned int>(bias_ld),
         static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
     FERMINET_CUDA_LAUNCH_CHECK();
@@ -2602,35 +2895,36 @@ inline void launch_attn_bwd_smem(CudaContext& ctx,
     auto run_bwd = [&](auto full_tag, auto sm_tag) {
       constexpr bool kFull = decltype(full_tag)::value;
       constexpr bool kSm = decltype(sm_tag)::value;
-      const std::size_t smem = kFull
-          ? (ne * LD + std::max<std::size_t>(ne * 65, 64 * LD + 8 * 65)) * sizeof(T)
-          : (ne * LD + std::max<std::size_t>(ne * 17, 16 * LD + 8 * 17)) * sizeof(T);
+      const std::size_t smem = kFull ? (ne * LD + std::max<std::size_t>(ne * 65, 64 * LD + 8 * 65)) * sizeof(T)
+                                     : (ne * LD + std::max<std::size_t>(ne * 17, 16 * LD + 8 * 17)) * sizeof(T);
       valgrad_attn_bwd_smem_v64_kernel<T, kFull, kSm><<<static_cast<unsigned int>(B_c * H), 256, smem, ctx.stream()>>>(
           B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
-          static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
-          static_cast<unsigned int>(v_stride), P_probs, dOut, dq_scale, dQ_out, dK_out, dV_out,
-          static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
-          static_cast<unsigned int>(dv_stride), d_b_u_all, static_cast<unsigned int>(bias_ld),
-          static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
+          static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride), static_cast<unsigned int>(v_stride),
+          P_probs, dOut, dq_scale, dQ_out, dK_out, dV_out, static_cast<unsigned int>(dq_stride),
+          static_cast<unsigned int>(dk_stride), static_cast<unsigned int>(dv_stride), d_b_u_all,
+          static_cast<unsigned int>(bias_ld), static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
       FERMINET_CUDA_LAUNCH_CHECK();
     };
     if (mode == 2) {
-      if (small) run_bwd(std::true_type{}, std::true_type{});
-      else run_bwd(std::true_type{}, std::false_type{});
+      if (small)
+        run_bwd(std::true_type{}, std::true_type{});
+      else
+        run_bwd(std::true_type{}, std::false_type{});
     } else {
-      if (small) run_bwd(std::false_type{}, std::true_type{});
-      else run_bwd(std::false_type{}, std::false_type{});
+      if (small)
+        run_bwd(std::false_type{}, std::true_type{});
+      else
+        run_bwd(std::false_type{}, std::false_type{});
     }
     return;
   }
   const std::size_t buf_elems = std::max(2 * ne * v_dim, 2 * ne * qk_dim);
   const std::size_t smem = (ne * LD + buf_elems) * sizeof(T);
   valgrad_attn_bwd_smem_kernel<T><<<static_cast<unsigned int>(B_c * H), 256, smem, ctx.stream()>>>(
-      B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H),
-      static_cast<unsigned int>(qk_dim), static_cast<unsigned int>(v_dim), Q, K, V,
-      static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
-      static_cast<unsigned int>(v_stride), P_probs, dOut, dq_scale, dQ_out, dK_out, dV_out,
-      static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
+      B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), static_cast<unsigned int>(qk_dim),
+      static_cast<unsigned int>(v_dim), Q, K, V, static_cast<unsigned int>(q_stride),
+      static_cast<unsigned int>(k_stride), static_cast<unsigned int>(v_stride), P_probs, dOut, dq_scale, dQ_out, dK_out,
+      dV_out, static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
       static_cast<unsigned int>(dv_stride), d_b_u_all, static_cast<unsigned int>(bias_ld),
       static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
   FERMINET_CUDA_LAUNCH_CHECK();
@@ -2645,14 +2939,14 @@ inline void launch_attn_bwd_smem(CudaContext& ctx,
 // =============================================================================
 
 template <typename T>
-__global__ __launch_bounds__(128) void valgrad_block_slogdet_invT_dgetri_kernel(
-    std::size_t M_mats,
-    unsigned int N,
-    T* __restrict__ full_A_inout,
-    double* __restrict__ signs_out,
-    double* __restrict__ logdets_out) {
+__global__ __launch_bounds__(128) void valgrad_block_slogdet_invT_dgetri_kernel(std::size_t M_mats,
+                                                                                unsigned int N,
+                                                                                T* __restrict__ full_A_inout,
+                                                                                double* __restrict__ signs_out,
+                                                                                double* __restrict__ logdets_out) {
   const std::size_t m = static_cast<std::size_t>(blockIdx.x);
-  if (m >= M_mats) return;
+  if (m >= M_mats)
+    return;
 
   const unsigned int tid = static_cast<unsigned int>(threadIdx.x);  // 0..127
   const unsigned int wid = tid >> 5;                                // 0..3
@@ -2665,12 +2959,12 @@ __global__ __launch_bounds__(128) void valgrad_block_slogdet_invT_dgetri_kernel(
   constexpr unsigned int kPanelLD = 9u;
 
   extern __shared__ unsigned char smem_raw[];
-  int* s_piv = reinterpret_cast<int*>(smem_raw);                    // [128]
-  int* s_inv_piv = s_piv + 128;                                     // [128]
-  int* s_meta = s_inv_piv + 128;                                    // [0]=piv_r,[1]=sgn,[2]=sing
-  T* s_inv_diag = reinterpret_cast<T*>(smem_raw + 1056);            // [1]
-  T* lu = reinterpret_cast<T*>(smem_raw + 1152);                    // [N * LD]
-  T* s_panel = lu + N * LD;                                         // [N * 9]
+  int* s_piv = reinterpret_cast<int*>(smem_raw);          // [128]
+  int* s_inv_piv = s_piv + 128;                           // [128]
+  int* s_meta = s_inv_piv + 128;                          // [0]=piv_r,[1]=sgn,[2]=sing
+  T* s_inv_diag = reinterpret_cast<T*>(smem_raw + 1056);  // [1]
+  T* lu = reinterpret_cast<T*>(smem_raw + 1152);          // [N * LD]
+  T* s_panel = lu + N * LD;                               // [N * 9]
 
   T* mat = full_A_inout + m * static_cast<std::size_t>(nn);
   bool bad_input = false;
@@ -2679,11 +2973,13 @@ __global__ __launch_bounds__(128) void valgrad_block_slogdet_invT_dgetri_kernel(
     T* dst = lu + r * LD;
     for (unsigned int c = lane; c < N; c += 32u) {
       const T v = src[c];
-      if (!isfinite(v)) bad_input = true;
+      if (!isfinite(v))
+        bad_input = true;
       dst[c] = v;
     }
   }
-  if (tid < N) s_piv[tid] = static_cast<int>(tid);
+  if (tid < N)
+    s_piv[tid] = static_cast<int>(tid);
   if (tid == 0u) {
     s_meta[1] = 1;
     s_meta[2] = 0;
@@ -2693,7 +2989,8 @@ __global__ __launch_bounds__(128) void valgrad_block_slogdet_invT_dgetri_kernel(
       signs_out[m] = 0.0;
       logdets_out[m] = -INFINITY;
     }
-    for (unsigned int idx = tid; idx < nn; idx += 128u) mat[idx] = T(0);
+    for (unsigned int idx = tid; idx < nn; idx += 128u)
+      mat[idx] = T(0);
     return;
   }
 
@@ -2741,7 +3038,8 @@ __global__ __launch_bounds__(128) void valgrad_block_slogdet_invT_dgetri_kernel(
               s_piv[best_r] = tp;
             }
             const T diag = lu[static_cast<unsigned int>(best_r) * LD + k];
-            if (diag < T(0)) s_meta[1] = -s_meta[1];
+            if (diag < T(0))
+              s_meta[1] = -s_meta[1];
             s_inv_diag[0] = T(1) / diag;
           }
         }
@@ -2753,7 +3051,8 @@ __global__ __launch_bounds__(128) void valgrad_block_slogdet_invT_dgetri_kernel(
           signs_out[m] = 0.0;
           logdets_out[m] = -INFINITY;
         }
-        for (unsigned int idx = tid; idx < nn; idx += 128u) mat[idx] = T(0);
+        for (unsigned int idx = tid; idx < nn; idx += 128u)
+          mat[idx] = T(0);
         return;
       }
 
@@ -2865,21 +3164,31 @@ __global__ __launch_bounds__(128) void valgrad_block_slogdet_invT_dgetri_kernel(
             const T u2 = hc2 ? uj[c2] : T(0);
             const T u3 = hc3 ? uj[c3] : T(0);
 
-            a00 = vg_fma(-l0, u0, a00); a01 = vg_fma(-l0, u1, a01);
-            a02 = vg_fma(-l0, u2, a02); a03 = vg_fma(-l0, u3, a03);
-            a10 = vg_fma(-l1, u0, a10); a11 = vg_fma(-l1, u1, a11);
-            a12 = vg_fma(-l1, u2, a12); a13 = vg_fma(-l1, u3, a13);
+            a00 = vg_fma(-l0, u0, a00);
+            a01 = vg_fma(-l0, u1, a01);
+            a02 = vg_fma(-l0, u2, a02);
+            a03 = vg_fma(-l0, u3, a03);
+            a10 = vg_fma(-l1, u0, a10);
+            a11 = vg_fma(-l1, u1, a11);
+            a12 = vg_fma(-l1, u2, a12);
+            a13 = vg_fma(-l1, u3, a13);
           }
 
           lu[r0 * LD + c0] = a00;
-          if (hc1) lu[r0 * LD + c1] = a01;
-          if (hc2) lu[r0 * LD + c2] = a02;
-          if (hc3) lu[r0 * LD + c3] = a03;
+          if (hc1)
+            lu[r0 * LD + c1] = a01;
+          if (hc2)
+            lu[r0 * LD + c2] = a02;
+          if (hc3)
+            lu[r0 * LD + c3] = a03;
           if (hr1) {
             lu[r1 * LD + c0] = a10;
-            if (hc1) lu[r1 * LD + c1] = a11;
-            if (hc2) lu[r1 * LD + c2] = a12;
-            if (hc3) lu[r1 * LD + c3] = a13;
+            if (hc1)
+              lu[r1 * LD + c1] = a11;
+            if (hc2)
+              lu[r1 * LD + c2] = a12;
+            if (hc3)
+              lu[r1 * LD + c3] = a13;
           }
         }
       }
@@ -2984,7 +3293,8 @@ __global__ __launch_bounds__(128) void valgrad_block_slogdet_invT_dgetri_kernel(
       for (unsigned int r = j0 + ty; r < N; r += 16u) {
         const bool strict_l = (r > col);
         s_panel[(r - j0) * kPanelLD + tx] = strict_l ? lu[r * LD + col] : T(0);
-        if (strict_l) lu[r * LD + col] = T(0);
+        if (strict_l)
+          lu[r * LD + col] = T(0);
       }
     }
     __syncthreads();
@@ -3007,7 +3317,8 @@ __global__ __launch_bounds__(128) void valgrad_block_slogdet_invT_dgetri_kernel(
           a1 = vg_fma(-lr1[k], sk, a1);
         }
         lu[r0 * LD + col] = a0;
-        if (hr1) lu[r1 * LD + col] = a1;
+        if (hr1)
+          lu[r1 * LD + col] = a1;
       }
       __syncthreads();
     }
@@ -3054,8 +3365,13 @@ __global__ __launch_bounds__(128) void valgrad_block_slogdet_invT_dgetri_kernel(
         x0 = vg_fma(-x6, s_panel[6u * kPanelLD + 0u], x0);
         x0 = vg_fma(-x7, s_panel[7u * kPanelLD + 0u], x0);
 
-        xr[0] = x0; xr[1] = x1; xr[2] = x2; xr[3] = x3;
-        xr[4] = x4; xr[5] = x5; xr[6] = x6;
+        xr[0] = x0;
+        xr[1] = x1;
+        xr[2] = x2;
+        xr[3] = x3;
+        xr[4] = x4;
+        xr[5] = x5;
+        xr[6] = x6;
       } else {
         for (int q = static_cast<int>(nb) - 2; q >= 0; --q) {
           T acc = xr[q];
@@ -3084,19 +3400,19 @@ __global__ __launch_bounds__(128) void valgrad_block_slogdet_invT_dgetri_kernel(
 // Ultra-Fast Sub-Warp (`N <= 16`, 8 matrices/CTA!) & Warp (`16 < N <= 32`, 4 matrices/CTA)
 // In-Place LU + DGETRI with parallel warp `log` reduction (ZERO serial FP64 `log`!).
 template <typename T, unsigned int kLanes>
-__global__ __launch_bounds__(128) void valgrad_warp_slogdet_invT_inplace_kernel(
-    std::size_t M_mats,
-    unsigned int N,
-    T* __restrict__ full_A_inout,
-    double* __restrict__ signs_out,
-    double* __restrict__ logdets_out) {
+__global__ __launch_bounds__(128) void valgrad_warp_slogdet_invT_inplace_kernel(std::size_t M_mats,
+                                                                                unsigned int N,
+                                                                                T* __restrict__ full_A_inout,
+                                                                                double* __restrict__ signs_out,
+                                                                                double* __restrict__ logdets_out) {
   constexpr unsigned int kSubPerCta = 128u / kLanes;
   const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
   const unsigned int sid = tid / kLanes;
   const unsigned int sl = tid & (kLanes - 1u);
   const unsigned int sub_mask = (kLanes == 32u) ? kFullMask : (((tid & 31u) < 16u) ? 0x0000ffffu : 0xffff0000u);
   const std::size_t m = static_cast<std::size_t>(blockIdx.x) * kSubPerCta + sid;
-  if (m >= M_mats) return;
+  if (m >= M_mats)
+    return;
 
   const unsigned int nn = N * N;
   const unsigned int LD = N | 1u;
@@ -3115,17 +3431,20 @@ __global__ __launch_bounds__(128) void valgrad_warp_slogdet_invT_inplace_kernel(
   for (unsigned int r = 0u; r < N; ++r) {
     if (sl < N) {
       const T v = mat[r * N + sl];
-      if (!isfinite(v)) bad_input = true;
+      if (!isfinite(v))
+        bad_input = true;
       lu[r * LD + sl] = v;
     }
   }
-  if (sl < N) s_piv[sl] = static_cast<int>(sl);
+  if (sl < N)
+    s_piv[sl] = static_cast<int>(sl);
   if (__any_sync(sub_mask, bad_input)) {
     if (sl == 0u) {
       signs_out[m] = 0.0;
       logdets_out[m] = -INFINITY;
     }
-    for (unsigned int idx = sl; idx < nn; idx += kLanes) mat[idx] = T(0);
+    for (unsigned int idx = sl; idx < nn; idx += kLanes)
+      mat[idx] = T(0);
     return;
   }
 
@@ -3150,7 +3469,8 @@ __global__ __launch_bounds__(128) void valgrad_warp_slogdet_invT_inplace_kernel(
         signs_out[m] = 0.0;
         logdets_out[m] = -INFINITY;
       }
-      for (unsigned int idx = sl; idx < nn; idx += kLanes) mat[idx] = T(0);
+      for (unsigned int idx = sl; idx < nn; idx += kLanes)
+        mat[idx] = T(0);
       return;
     }
     const unsigned int p_row = static_cast<unsigned int>(best_r);
@@ -3169,7 +3489,8 @@ __global__ __launch_bounds__(128) void valgrad_warp_slogdet_invT_inplace_kernel(
       __syncwarp(sub_mask);
     }
     const T diag = lu[k * LD + k];
-    if (diag < T(0)) sgn = -sgn;
+    if (diag < T(0))
+      sgn = -sgn;
     const T inv_d = T(1) / diag;
 
     if (sl > k && sl < N) {
@@ -3198,10 +3519,12 @@ __global__ __launch_bounds__(128) void valgrad_warp_slogdet_invT_inplace_kernel(
     signs_out[m] = static_cast<double>(sgn);
     logdets_out[m] = ld_loc;
   }
-  if (sl < N) s_inv_piv[s_piv[sl]] = static_cast<int>(sl);
+  if (sl < N)
+    s_inv_piv[s_piv[sl]] = static_cast<int>(sl);
 
   // Phase 2: In-Place `U <- U^{-1}`
-  if (sl < N) lu[sl * LD + sl] = T(1) / lu[sl * LD + sl];
+  if (sl < N)
+    lu[sl * LD + sl] = T(1) / lu[sl * LD + sl];
   __syncwarp(sub_mask);
   for (unsigned int j = 1u; j < N; ++j) {
     T new_v = T(0);
@@ -3214,7 +3537,8 @@ __global__ __launch_bounds__(128) void valgrad_warp_slogdet_invT_inplace_kernel(
       new_v = -lu[j * LD + j] * sum;
     }
     __syncwarp(sub_mask);
-    if (sl < j) lu[sl * LD + j] = new_v;
+    if (sl < j)
+      lu[sl * LD + j] = new_v;
     __syncwarp(sub_mask);
   }
 
@@ -3233,7 +3557,8 @@ __global__ __launch_bounds__(128) void valgrad_warp_slogdet_invT_inplace_kernel(
       }
     }
     __syncwarp(sub_mask);
-    if (sl < N) lu[sl * LD + j] = acc;
+    if (sl < N)
+      lu[sl * LD + j] = acc;
     __syncwarp(sub_mask);
   }
 
@@ -3248,7 +3573,8 @@ __global__ __launch_bounds__(128) void valgrad_warp_slogdet_invT_inplace_kernel(
 
 template <typename T>
 inline bool can_use_block_slogdet_invT_inplace(CudaContext& ctx, std::size_t ne) {
-  if (ne == 0 || ne > 128) return false;
+  if (ne == 0 || ne > 128)
+    return false;
   const std::size_t LD = ne | std::size_t{1};
   if (ne <= 16) {
     const std::size_t smem = 1024 + 8 * (ne * LD + 16) * sizeof(T);
@@ -3287,9 +3613,8 @@ inline void launch_block_slogdet_invT_inplace(CudaContext& ctx,
     return;
   }
   const std::size_t smem = 1152 + (ne * LD + ne * 9) * sizeof(T);
-  valgrad_block_slogdet_invT_dgetri_kernel<T>
-      <<<static_cast<unsigned int>(M_mats), 128, smem, ctx.stream()>>>(
-          M_mats, static_cast<unsigned int>(ne), full_A_inout, signs_k, logdets_k);
+  valgrad_block_slogdet_invT_dgetri_kernel<T><<<static_cast<unsigned int>(M_mats), 128, smem, ctx.stream()>>>(
+      M_mats, static_cast<unsigned int>(ne), full_A_inout, signs_k, logdets_k);
   FERMINET_CUDA_LAUNCH_CHECK();
 }
 
@@ -3311,7 +3636,8 @@ __global__ __launch_bounds__(128) void compute_logsumexp_weights_kernel(
     unsigned int state_idx,
     const T* __restrict__ det_log_weights = nullptr) {
   const std::size_t b = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
-  if (b >= B_c) return;
+  if (b >= B_c)
+    return;
   const unsigned int lane = static_cast<unsigned int>(threadIdx.x & 31);
 
   const unsigned int k_base = state_idx * K_det;
@@ -3330,11 +3656,11 @@ __global__ __launch_bounds__(128) void compute_logsumexp_weights_kernel(
   double loc_max = -INFINITY;
   for (unsigned int k = lane; k < K_det; k += 32u) {
     const double raw_ld = logdets_k[k0 + k];
-    const double eff_ld =
-        (det_log_weights != nullptr && isfinite(raw_ld))
-            ? (raw_ld + (static_cast<double>(det_log_weights[k_base + k]) - w_bar))
-            : raw_ld;
-    if (eff_ld > loc_max) loc_max = eff_ld;
+    const double eff_ld = (det_log_weights != nullptr && isfinite(raw_ld))
+                              ? (raw_ld + (static_cast<double>(det_log_weights[k_base + k]) - w_bar))
+                              : raw_ld;
+    if (eff_ld > loc_max)
+      loc_max = eff_ld;
   }
   const double max_ld = vg_warp_max<double>(loc_max);
 
@@ -3343,10 +3669,9 @@ __global__ __launch_bounds__(128) void compute_logsumexp_weights_kernel(
     for (unsigned int k = lane; k < K_det; k += 32u) {
       const double raw_ld = logdets_k[k0 + k];
       if (isfinite(raw_ld)) {
-        const double eff_ld =
-            (det_log_weights != nullptr)
-                ? (raw_ld + (static_cast<double>(det_log_weights[k_base + k]) - w_bar))
-                : raw_ld;
+        const double eff_ld = (det_log_weights != nullptr)
+                                  ? (raw_ld + (static_cast<double>(det_log_weights[k_base + k]) - w_bar))
+                                  : raw_ld;
         loc_sum += signs_k[k0 + k] * exp(eff_ld - max_ld);
       }
     }
@@ -3356,10 +3681,13 @@ __global__ __launch_bounds__(128) void compute_logsumexp_weights_kernel(
   if (lane == 0u) {
     const double sgn = (sum_s > 0.0) ? 1.0 : ((sum_s < 0.0) ? -1.0 : 0.0);
     double la = (sum_s == 0.0) ? -INFINITY : (log(fabs(sum_s)) + max_ld);
-    if (j_neural != nullptr) la += static_cast<double>(j_neural[b]);
+    if (j_neural != nullptr)
+      la += static_cast<double>(j_neural[b]);
     la += state_scale;
-    if (sign_out != nullptr) sign_out[b] = static_cast<T>(sgn);
-    if (log_abs_out != nullptr) log_abs_out[b] = static_cast<T>(la);
+    if (sign_out != nullptr)
+      sign_out[b] = static_cast<T>(sgn);
+    if (log_abs_out != nullptr)
+      log_abs_out[b] = static_cast<T>(la);
   }
 
   const double inv_sum = (sum_s != 0.0 && isfinite(max_ld)) ? (1.0 / sum_s) : 0.0;
@@ -3367,10 +3695,9 @@ __global__ __launch_bounds__(128) void compute_logsumexp_weights_kernel(
     const bool active = (k >= k_base && k < k_base + K_det);
     const std::size_t m = row0 + k;
     if (active && inv_sum != 0.0 && isfinite(logdets_k[m])) {
-      const double eff_ld =
-          (det_log_weights != nullptr)
-              ? (logdets_k[m] + (static_cast<double>(det_log_weights[k]) - w_bar))
-              : logdets_k[m];
+      const double eff_ld = (det_log_weights != nullptr)
+                                ? (logdets_k[m] + (static_cast<double>(det_log_weights[k]) - w_bar))
+                                : logdets_k[m];
       wk_out[m] = signs_k[m] * exp(eff_ld - max_ld) * inv_sum;
     } else {
       wk_out[m] = 0.0;
@@ -3394,7 +3721,8 @@ __global__ __launch_bounds__(256) void combine_logsumexp_inplace_scale_kernel(
     unsigned int state_idx,
     const T* __restrict__ det_log_weights = nullptr) {
   const std::size_t m = static_cast<std::size_t>(blockIdx.x);
-  if (m >= B_c * k_tot) return;
+  if (m >= B_c * k_tot)
+    return;
   const std::size_t b = m / k_tot;
   const unsigned int k_idx = static_cast<unsigned int>(m % k_tot);
   const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
@@ -3415,11 +3743,11 @@ __global__ __launch_bounds__(256) void combine_logsumexp_inplace_scale_kernel(
     double loc_max = -INFINITY;
     for (unsigned int k = lane; k < K_det; k += 32u) {
       const double raw_ld = logdets_k[k0 + k];
-      const double eff_ld =
-          (det_log_weights != nullptr && isfinite(raw_ld))
-              ? (raw_ld + (static_cast<double>(det_log_weights[k_base + k]) - w_bar))
-              : raw_ld;
-      if (eff_ld > loc_max) loc_max = eff_ld;
+      const double eff_ld = (det_log_weights != nullptr && isfinite(raw_ld))
+                                ? (raw_ld + (static_cast<double>(det_log_weights[k_base + k]) - w_bar))
+                                : raw_ld;
+      if (eff_ld > loc_max)
+        loc_max = eff_ld;
     }
     const double max_ld = vg_warp_max<double>(loc_max);
 
@@ -3428,10 +3756,9 @@ __global__ __launch_bounds__(256) void combine_logsumexp_inplace_scale_kernel(
       for (unsigned int k = lane; k < K_det; k += 32u) {
         const double raw_ld = logdets_k[k0 + k];
         if (isfinite(raw_ld)) {
-          const double eff_ld =
-              (det_log_weights != nullptr)
-                  ? (raw_ld + (static_cast<double>(det_log_weights[k_base + k]) - w_bar))
-                  : raw_ld;
+          const double eff_ld = (det_log_weights != nullptr)
+                                    ? (raw_ld + (static_cast<double>(det_log_weights[k_base + k]) - w_bar))
+                                    : raw_ld;
           loc_sum += signs_k[k0 + k] * exp(eff_ld - max_ld);
         }
       }
@@ -3442,18 +3769,20 @@ __global__ __launch_bounds__(256) void combine_logsumexp_inplace_scale_kernel(
       if (k_idx == 0u) {
         const double sgn = (sum_s > 0.0) ? 1.0 : ((sum_s < 0.0) ? -1.0 : 0.0);
         double la = (sum_s == 0.0) ? -INFINITY : (log(fabs(sum_s)) + max_ld);
-        if (j_neural != nullptr) la += static_cast<double>(j_neural[b]);
+        if (j_neural != nullptr)
+          la += static_cast<double>(j_neural[b]);
         la += state_scale;
-        if (sign_out != nullptr) sign_out[b] = static_cast<T>(sgn);
-        if (log_abs_out != nullptr) log_abs_out[b] = static_cast<T>(la);
+        if (sign_out != nullptr)
+          sign_out[b] = static_cast<T>(sgn);
+        if (log_abs_out != nullptr)
+          log_abs_out[b] = static_cast<T>(la);
       }
       const bool active = (k_idx >= k_base && k_idx < k_base + K_det);
       const double inv_sum = (sum_s != 0.0 && isfinite(max_ld)) ? (1.0 / sum_s) : 0.0;
       if (active && inv_sum != 0.0 && isfinite(logdets_k[m])) {
-        const double eff_ld =
-            (det_log_weights != nullptr)
-                ? (logdets_k[m] + (static_cast<double>(det_log_weights[k_idx]) - w_bar))
-                : logdets_k[m];
+        const double eff_ld = (det_log_weights != nullptr)
+                                  ? (logdets_k[m] + (static_cast<double>(det_log_weights[k_idx]) - w_bar))
+                                  : logdets_k[m];
         s_wk = signs_k[m] * exp(eff_ld - max_ld) * inv_sum;
       } else {
         s_wk = 0.0;
@@ -3471,7 +3800,8 @@ __global__ __launch_bounds__(256) void combine_logsumexp_inplace_scale_kernel(
       const unsigned int n4 = nn >> 2;
       if (wk == 0.0) {
         const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        for (unsigned int idx = tid; idx < n4; idx += 256u) m4[idx] = z4;
+        for (unsigned int idx = tid; idx < n4; idx += 256u)
+          m4[idx] = z4;
       } else {
         for (unsigned int idx = tid; idx < n4; idx += 256u) {
           float4 v = m4[idx];
@@ -3490,7 +3820,8 @@ __global__ __launch_bounds__(256) void combine_logsumexp_inplace_scale_kernel(
       const unsigned int n2 = nn >> 1;
       if (wk == 0.0) {
         const double2 z2 = make_double2(0.0, 0.0);
-        for (unsigned int idx = tid; idx < n2; idx += 256u) m2[idx] = z2;
+        for (unsigned int idx = tid; idx < n2; idx += 256u)
+          m2[idx] = z2;
       } else {
         for (unsigned int idx = tid; idx < n2; idx += 256u) {
           double2 v = m2[idx];
@@ -3503,7 +3834,8 @@ __global__ __launch_bounds__(256) void combine_logsumexp_inplace_scale_kernel(
     }
   }
   if (wk == 0.0) {
-    for (unsigned int idx = tid; idx < nn; idx += 256u) mat[idx] = T(0);
+    for (unsigned int idx = tid; idx < nn; idx += 256u)
+      mat[idx] = T(0);
   } else {
     for (unsigned int idx = tid; idx < nn; idx += 256u) {
       mat[idx] = static_cast<T>(wk * static_cast<double>(mat[idx]));
@@ -3517,45 +3849,44 @@ __global__ __launch_bounds__(256) void combine_logsumexp_inplace_scale_kernel(
 // =============================================================================
 
 template <typename T, int kTileRows>
-__global__ __launch_bounds__(256) void valgrad_iso_env_lr_fwd_tiled_kernel(
-    std::size_t B_c,
-    unsigned int ne,
-    unsigned int na,
-    unsigned int ns0,
-    unsigned int s1,
-    unsigned int ns1,
-    unsigned int k_tot,
-    unsigned int rank,
-    bool is_null_env,
-    const T* __restrict__ pi0,
-    const T* __restrict__ sig0,
-    const T* __restrict__ pi1,
-    const T* __restrict__ sig1,
-    const T* __restrict__ d_ae,
-    const T* __restrict__ d_r_ae,
-    const T* __restrict__ olr_spin,
-    T* __restrict__ env_lr_v,
-    T* __restrict__ env_lr_coord,
-    T* __restrict__ plr_out) {
+__global__ __launch_bounds__(256) void valgrad_iso_env_lr_fwd_tiled_kernel(std::size_t B_c,
+                                                                           unsigned int ne,
+                                                                           unsigned int na,
+                                                                           unsigned int ns0,
+                                                                           unsigned int s1,
+                                                                           unsigned int ns1,
+                                                                           unsigned int k_tot,
+                                                                           unsigned int rank,
+                                                                           bool is_null_env,
+                                                                           const T* __restrict__ pi0,
+                                                                           const T* __restrict__ sig0,
+                                                                           const T* __restrict__ pi1,
+                                                                           const T* __restrict__ sig1,
+                                                                           const T* __restrict__ d_ae,
+                                                                           const T* __restrict__ d_r_ae,
+                                                                           const T* __restrict__ olr_spin,
+                                                                           T* __restrict__ env_lr_v,
+                                                                           T* __restrict__ env_lr_coord,
+                                                                           T* __restrict__ plr_out) {
   constexpr unsigned int kTR = static_cast<unsigned int>(kTileRows);
   const unsigned int mr = k_tot * rank;
   const unsigned int col = blockIdx.x * 256u + threadIdx.x;
   const std::size_t n_tiles0 = (B_c * ns0 + kTR - 1u) / kTR;
   const std::size_t n_tiles1 = (ns1 > 0u) ? ((B_c * ns1 + kTR - 1u) / kTR) : 0;
   const std::size_t ty = static_cast<std::size_t>(blockIdx.y);
-  if (ty >= n_tiles0 + n_tiles1) return;
+  if (ty >= n_tiles0 + n_tiles1)
+    return;
 
   const bool ch1 = (ty >= n_tiles0);
   const std::size_t local_t = ch1 ? (ty - n_tiles0) : ty;
   const std::size_t ns = ch1 ? ns1 : ns0;
   const std::size_t row_off = ch1 ? (B_c * ns0) : 0;
   const std::size_t row0 = local_t * kTR;
-  const unsigned int n_rows = static_cast<unsigned int>(
-      (B_c * ns - row0 < kTR) ? (B_c * ns - row0) : kTR);
+  const unsigned int n_rows = static_cast<unsigned int>((B_c * ns - row0 < kTR) ? (B_c * ns - row0) : kTR);
 
   extern __shared__ unsigned char smem_raw[];
-  T* s_r = reinterpret_cast<T*>(smem_raw);       // [kTR * na]
-  T* s_dr = s_r + kTR * na;                      // [kTR * na * 3]
+  T* s_r = reinterpret_cast<T*>(smem_raw);  // [kTR * na]
+  T* s_dr = s_r + kTR * na;                 // [kTR * na * 3]
 
   const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
   if (!is_null_env && na > 0u) {
@@ -3583,7 +3914,8 @@ __global__ __launch_bounds__(256) void valgrad_iso_env_lr_fwd_tiled_kernel(
     __syncthreads();
   }
 
-  if (col >= mr) return;
+  if (col >= mr)
+    return;
 
   const T* pi = ch1 ? pi1 : pi0;
   const T* sig = ch1 ? sig1 : sig0;
@@ -3604,7 +3936,8 @@ __global__ __launch_bounds__(256) void valgrad_iso_env_lr_fwd_tiled_kernel(
 
   if (!is_null_env && na > 0u) {
 #pragma unroll
-    for (int u = 0; u < kTileRows; ++u) ev[u] = T(0);
+    for (int u = 0; u < kTileRows; ++u)
+      ev[u] = T(0);
     if (n_rows == kTR) {
       for (unsigned int I = 0u; I < na; ++I) {
         const std::size_t pm = static_cast<std::size_t>(I) * mr + col;
@@ -3653,7 +3986,8 @@ __global__ __launch_bounds__(256) void valgrad_iso_env_lr_fwd_tiled_kernel(
       const unsigned int ig = (ch1 ? s1 : 0u) + static_cast<unsigned int>(r_ch % ns);
       const T lv = olr_spin[src_row * mr + col];
       if (!is_null_env && na > 0u) {
-        if (env_lr_v != nullptr) vg_stcs(env_lr_v + src_row * mr + col, ev[u]);
+        if (env_lr_v != nullptr)
+          vg_stcs(env_lr_v + src_row * mr + col, ev[u]);
         if (env_lr_coord != nullptr) {
           T* ec = env_lr_coord + src_row * 3 * mr;
           vg_stcs(ec + col, d0[u]);
@@ -3667,51 +4001,50 @@ __global__ __launch_bounds__(256) void valgrad_iso_env_lr_fwd_tiled_kernel(
 }
 
 template <typename T, int kTileRows>
-__global__ __launch_bounds__(256) void valgrad_iso_env_1e_and_lowrank_A_tiled_kernel(
-    std::size_t B_c,
-    unsigned int ne,
-    unsigned int na,
-    unsigned int ns0,
-    unsigned int s1,
-    unsigned int ns1,
-    unsigned int k_tot,
-    unsigned int rank,
-    bool is_null_env,
-    T* __restrict__ o1_spin,
-    const T* __restrict__ bias0,
-    const T* __restrict__ bias1,
-    const T* __restrict__ pi0,
-    const T* __restrict__ sig0,
-    const T* __restrict__ pi1,
-    const T* __restrict__ sig1,
-    const T* __restrict__ d_ae,
-    const T* __restrict__ d_r_ae,
-    const T* __restrict__ plr_in,
-    const T* __restrict__ v_mat,
-    T* __restrict__ env1_v,
-    T* __restrict__ env1_coord,
-    T* __restrict__ full_A_out) {
+__global__ __launch_bounds__(256) void valgrad_iso_env_1e_and_lowrank_A_tiled_kernel(std::size_t B_c,
+                                                                                     unsigned int ne,
+                                                                                     unsigned int na,
+                                                                                     unsigned int ns0,
+                                                                                     unsigned int s1,
+                                                                                     unsigned int ns1,
+                                                                                     unsigned int k_tot,
+                                                                                     unsigned int rank,
+                                                                                     bool is_null_env,
+                                                                                     T* __restrict__ o1_spin,
+                                                                                     const T* __restrict__ bias0,
+                                                                                     const T* __restrict__ bias1,
+                                                                                     const T* __restrict__ pi0,
+                                                                                     const T* __restrict__ sig0,
+                                                                                     const T* __restrict__ pi1,
+                                                                                     const T* __restrict__ sig1,
+                                                                                     const T* __restrict__ d_ae,
+                                                                                     const T* __restrict__ d_r_ae,
+                                                                                     const T* __restrict__ plr_in,
+                                                                                     const T* __restrict__ v_mat,
+                                                                                     T* __restrict__ env1_v,
+                                                                                     T* __restrict__ env1_coord,
+                                                                                     T* __restrict__ full_A_out) {
   constexpr unsigned int kTR = static_cast<unsigned int>(kTileRows);
   const unsigned int m1 = k_tot * ne;
   const unsigned int col = blockIdx.x * 256u + threadIdx.x;
   const std::size_t n_tiles0 = (B_c * ns0 + kTR - 1u) / kTR;
   const std::size_t n_tiles1 = (ns1 > 0u) ? ((B_c * ns1 + kTR - 1u) / kTR) : 0;
   const std::size_t ty = static_cast<std::size_t>(blockIdx.y);
-  if (ty >= n_tiles0 + n_tiles1) return;
+  if (ty >= n_tiles0 + n_tiles1)
+    return;
 
   const bool ch1 = (ty >= n_tiles0);
   const std::size_t local_t = ch1 ? (ty - n_tiles0) : ty;
   const std::size_t ns = ch1 ? ns1 : ns0;
   const std::size_t row_off = ch1 ? (B_c * ns0) : 0;
   const std::size_t row0 = local_t * kTR;
-  const unsigned int n_rows = static_cast<unsigned int>(
-      (B_c * ns - row0 < kTR) ? (B_c * ns - row0) : kTR);
+  const unsigned int n_rows = static_cast<unsigned int>((B_c * ns - row0 < kTR) ? (B_c * ns - row0) : kTR);
 
   const unsigned int kr = k_tot * rank;
   extern __shared__ unsigned char smem_raw[];
-  T* s_r = reinterpret_cast<T*>(smem_raw);       // [kTR * na]
-  T* s_dr = s_r + kTR * na;                      // [kTR * na * 3]
-  T* s_plr = s_dr + 3u * kTR * na;               // [kTR * k_tot * rank]
+  T* s_r = reinterpret_cast<T*>(smem_raw);  // [kTR * na]
+  T* s_dr = s_r + kTR * na;                 // [kTR * na * 3]
+  T* s_plr = s_dr + 3u * kTR * na;          // [kTR * k_tot * rank]
 
   const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
   if (!is_null_env && na > 0u) {
@@ -3749,7 +4082,8 @@ __global__ __launch_bounds__(256) void valgrad_iso_env_1e_and_lowrank_A_tiled_ke
   }
   __syncthreads();
 
-  if (col >= m1) return;
+  if (col >= m1)
+    return;
 
   const T* bias = ch1 ? bias1 : bias0;
   const T* pi = ch1 ? pi1 : pi0;
@@ -3772,7 +4106,8 @@ __global__ __launch_bounds__(256) void valgrad_iso_env_1e_and_lowrank_A_tiled_ke
 
   if (!is_null_env && na > 0u) {
 #pragma unroll
-    for (int u = 0; u < kTileRows; ++u) ev[u] = T(0);
+    for (int u = 0; u < kTileRows; ++u)
+      ev[u] = T(0);
     if (n_rows == kTR) {
       for (unsigned int I = 0u; I < na; ++I) {
         const std::size_t pm = static_cast<std::size_t>(I) * m1 + col;
@@ -3824,7 +4159,8 @@ __global__ __launch_bounds__(256) void valgrad_iso_env_1e_and_lowrank_A_tiled_ke
         o1_spin[src_row * m1 + col] = lv;
       }
       if (!is_null_env && na > 0u) {
-        if (env1_v != nullptr) vg_stcs(env1_v + src_row * m1 + col, ev[u]);
+        if (env1_v != nullptr)
+          vg_stcs(env1_v + src_row * m1 + col, ev[u]);
         if (env1_coord != nullptr) {
           T* ec = env1_coord + src_row * 3 * m1;
           vg_stcs(ec + col, d0[u]);
@@ -3894,21 +4230,19 @@ inline void launch_iso_env_lr_fwd(CudaContext& ctx,
   if (vg_env_tile_rows<T>() == 2 && t2 <= 65535) {
     const dim3 grid(static_cast<unsigned int>((mr + 255) / 256), static_cast<unsigned int>(t2));
     valgrad_iso_env_lr_fwd_tiled_kernel<T, 2><<<grid, 256, (8 * na) * sizeof(T), ctx.stream()>>>(
-        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(na),
-        static_cast<unsigned int>(ns0), static_cast<unsigned int>(s1),
-        static_cast<unsigned int>(ns1), static_cast<unsigned int>(k_tot),
-        static_cast<unsigned int>(rank), is_null_env, pi0, sig0, pi1, sig1, d_ae, d_r_ae, olr_spin,
-        env_lr_v, env_lr_coord, plr_out);
+        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(na), static_cast<unsigned int>(ns0),
+        static_cast<unsigned int>(s1), static_cast<unsigned int>(ns1), static_cast<unsigned int>(k_tot),
+        static_cast<unsigned int>(rank), is_null_env, pi0, sig0, pi1, sig1, d_ae, d_r_ae, olr_spin, env_lr_v,
+        env_lr_coord, plr_out);
     FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     const std::size_t t4 = (B_c * ns0 + 3) / 4 + ((ns1 > 0) ? ((B_c * ns1 + 3) / 4) : 0);
     const dim3 grid(static_cast<unsigned int>((mr + 255) / 256), static_cast<unsigned int>(t4));
     valgrad_iso_env_lr_fwd_tiled_kernel<T, 4><<<grid, 256, (16 * na) * sizeof(T), ctx.stream()>>>(
-        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(na),
-        static_cast<unsigned int>(ns0), static_cast<unsigned int>(s1),
-        static_cast<unsigned int>(ns1), static_cast<unsigned int>(k_tot),
-        static_cast<unsigned int>(rank), is_null_env, pi0, sig0, pi1, sig1, d_ae, d_r_ae, olr_spin,
-        env_lr_v, env_lr_coord, plr_out);
+        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(na), static_cast<unsigned int>(ns0),
+        static_cast<unsigned int>(s1), static_cast<unsigned int>(ns1), static_cast<unsigned int>(k_tot),
+        static_cast<unsigned int>(rank), is_null_env, pi0, sig0, pi1, sig1, d_ae, d_r_ae, olr_spin, env_lr_v,
+        env_lr_coord, plr_out);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
@@ -3944,22 +4278,20 @@ inline void launch_iso_env_1e_and_lowrank_A(CudaContext& ctx,
     const dim3 grid(static_cast<unsigned int>((m1 + 255) / 256), static_cast<unsigned int>(t2));
     valgrad_iso_env_1e_and_lowrank_A_tiled_kernel<T, 2>
         <<<grid, 256, (8 * na + 2 * k_tot * rank) * sizeof(T), ctx.stream()>>>(
-            B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(na),
-            static_cast<unsigned int>(ns0), static_cast<unsigned int>(s1),
-            static_cast<unsigned int>(ns1), static_cast<unsigned int>(k_tot),
-            static_cast<unsigned int>(rank), is_null_env, o1_spin, bias0, bias1, pi0, sig0, pi1,
-            sig1, d_ae, d_r_ae, plr_in, v_mat, env1_v, env1_coord, full_A_out);
+            B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(na), static_cast<unsigned int>(ns0),
+            static_cast<unsigned int>(s1), static_cast<unsigned int>(ns1), static_cast<unsigned int>(k_tot),
+            static_cast<unsigned int>(rank), is_null_env, o1_spin, bias0, bias1, pi0, sig0, pi1, sig1, d_ae, d_r_ae,
+            plr_in, v_mat, env1_v, env1_coord, full_A_out);
     FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     const std::size_t t4 = (B_c * ns0 + 3) / 4 + ((ns1 > 0) ? ((B_c * ns1 + 3) / 4) : 0);
     const dim3 grid(static_cast<unsigned int>((m1 + 255) / 256), static_cast<unsigned int>(t4));
     valgrad_iso_env_1e_and_lowrank_A_tiled_kernel<T, 4>
         <<<grid, 256, (16 * na + 4 * k_tot * rank) * sizeof(T), ctx.stream()>>>(
-            B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(na),
-            static_cast<unsigned int>(ns0), static_cast<unsigned int>(s1),
-            static_cast<unsigned int>(ns1), static_cast<unsigned int>(k_tot),
-            static_cast<unsigned int>(rank), is_null_env, o1_spin, bias0, bias1, pi0, sig0, pi1,
-            sig1, d_ae, d_r_ae, plr_in, v_mat, env1_v, env1_coord, full_A_out);
+            B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(na), static_cast<unsigned int>(ns0),
+            static_cast<unsigned int>(s1), static_cast<unsigned int>(ns1), static_cast<unsigned int>(k_tot),
+            static_cast<unsigned int>(rank), is_null_env, o1_spin, bias0, bias1, pi0, sig0, pi1, sig1, d_ae, d_r_ae,
+            plr_in, v_mat, env1_v, env1_coord, full_A_out);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
@@ -3967,17 +4299,17 @@ inline void launch_iso_env_1e_and_lowrank_A(CudaContext& ctx,
 // Fast 128-Thread 2-Row x 4-Col Register-Tiled SMEM `dP = (wk * dA) @ V^T` (`rank % 4 == 0`):
 // 4x fewer global reads of `dA`, 2x fewer SMEM reads of `s_V`, coalesced `float4`/`double2` stores!
 template <typename T>
-__global__ __launch_bounds__(128) void valgrad_lowrank_dP_smem_r4_kernel(
-    std::size_t M_mats,
-    unsigned int k_tot,
-    unsigned int ne,
-    unsigned int rank,
-    const T* __restrict__ dA,
-    const double* __restrict__ wk_k,
-    const T* __restrict__ v_mat,
-    T* __restrict__ dP_out) {
+__global__ __launch_bounds__(128) void valgrad_lowrank_dP_smem_r4_kernel(std::size_t M_mats,
+                                                                         unsigned int k_tot,
+                                                                         unsigned int ne,
+                                                                         unsigned int rank,
+                                                                         const T* __restrict__ dA,
+                                                                         const double* __restrict__ wk_k,
+                                                                         const T* __restrict__ v_mat,
+                                                                         T* __restrict__ dP_out) {
   const std::size_t m = static_cast<std::size_t>(blockIdx.x);
-  if (m >= M_mats) return;
+  if (m >= M_mats)
+    return;
   const unsigned int k = static_cast<unsigned int>(m % k_tot);
   const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
   const unsigned int LD_v = ne | 1u;
@@ -3986,7 +4318,8 @@ __global__ __launch_bounds__(128) void valgrad_lowrank_dP_smem_r4_kernel(
   const double wk_d = (wk_k != nullptr) ? wk_k[m] : 1.0;
   if (wk_k != nullptr && wk_d == 0.0) {
     const unsigned int nr = ne * rank;
-    for (unsigned int idx = tid; idx < nr; idx += 128u) dP_m[idx] = T(0);
+    for (unsigned int idx = tid; idx < nr; idx += 128u)
+      dP_m[idx] = T(0);
     return;
   }
 
@@ -4022,10 +4355,14 @@ __global__ __launch_bounds__(128) void valgrad_lowrank_dP_smem_r4_kernel(
       const T da0 = a0[j];
       const T da1 = a1[j];
       const T vj0 = v0[j], vj1 = v1[j], vj2 = v2[j], vj3 = v3[j];
-      c00 = vg_fma(da0, vj0, c00); c01 = vg_fma(da0, vj1, c01);
-      c02 = vg_fma(da0, vj2, c02); c03 = vg_fma(da0, vj3, c03);
-      c10 = vg_fma(da1, vj0, c10); c11 = vg_fma(da1, vj1, c11);
-      c12 = vg_fma(da1, vj2, c12); c13 = vg_fma(da1, vj3, c13);
+      c00 = vg_fma(da0, vj0, c00);
+      c01 = vg_fma(da0, vj1, c01);
+      c02 = vg_fma(da0, vj2, c02);
+      c03 = vg_fma(da0, vj3, c03);
+      c10 = vg_fma(da1, vj0, c10);
+      c11 = vg_fma(da1, vj1, c11);
+      c12 = vg_fma(da1, vj2, c12);
+      c13 = vg_fma(da1, vj3, c13);
     }
     if (wk_k != nullptr) {
       c00 = static_cast<T>(wk_d * static_cast<double>(c00));
@@ -4042,14 +4379,20 @@ __global__ __launch_bounds__(128) void valgrad_lowrank_dP_smem_r4_kernel(
       if ((reinterpret_cast<std::uintptr_t>(dst0) & 15u) == 0u) {
         *reinterpret_cast<float4*>(dst0) = make_float4(c00, c01, c02, c03);
       } else {
-        dst0[0] = c00; dst0[1] = c01; dst0[2] = c02; dst0[3] = c03;
+        dst0[0] = c00;
+        dst0[1] = c01;
+        dst0[2] = c02;
+        dst0[3] = c03;
       }
       if (h1) {
         T* dst1 = dP_m + (i0 + 1u) * rank + r0;
         if ((reinterpret_cast<std::uintptr_t>(dst1) & 15u) == 0u) {
           *reinterpret_cast<float4*>(dst1) = make_float4(c10, c11, c12, c13);
         } else {
-          dst1[0] = c10; dst1[1] = c11; dst1[2] = c12; dst1[3] = c13;
+          dst1[0] = c10;
+          dst1[1] = c11;
+          dst1[2] = c12;
+          dst1[3] = c13;
         }
       }
     } else {
@@ -4057,7 +4400,10 @@ __global__ __launch_bounds__(128) void valgrad_lowrank_dP_smem_r4_kernel(
         reinterpret_cast<double2*>(dst0)[0] = make_double2(c00, c01);
         reinterpret_cast<double2*>(dst0)[1] = make_double2(c02, c03);
       } else {
-        dst0[0] = c00; dst0[1] = c01; dst0[2] = c02; dst0[3] = c03;
+        dst0[0] = c00;
+        dst0[1] = c01;
+        dst0[2] = c02;
+        dst0[3] = c03;
       }
       if (h1) {
         T* dst1 = dP_m + (i0 + 1u) * rank + r0;
@@ -4065,7 +4411,10 @@ __global__ __launch_bounds__(128) void valgrad_lowrank_dP_smem_r4_kernel(
           reinterpret_cast<double2*>(dst1)[0] = make_double2(c10, c11);
           reinterpret_cast<double2*>(dst1)[1] = make_double2(c12, c13);
         } else {
-          dst1[0] = c10; dst1[1] = c11; dst1[2] = c12; dst1[3] = c13;
+          dst1[0] = c10;
+          dst1[1] = c11;
+          dst1[2] = c12;
+          dst1[3] = c13;
         }
       }
     }
@@ -4074,17 +4423,17 @@ __global__ __launch_bounds__(128) void valgrad_lowrank_dP_smem_r4_kernel(
 
 // Fast 32-Bit 4-Row Register-Tiled SMEM `dP = (wk * dA) @ V^T` (4x reuse of `s_V[r][j]`!).
 template <typename T>
-__global__ __launch_bounds__(256) void valgrad_lowrank_dP_smem_kernel(
-    std::size_t M_mats,
-    unsigned int k_tot,
-    unsigned int ne,
-    unsigned int rank,
-    const T* __restrict__ dA,
-    const double* __restrict__ wk_k,
-    const T* __restrict__ v_mat,
-    T* __restrict__ dP_out) {
+__global__ __launch_bounds__(256) void valgrad_lowrank_dP_smem_kernel(std::size_t M_mats,
+                                                                      unsigned int k_tot,
+                                                                      unsigned int ne,
+                                                                      unsigned int rank,
+                                                                      const T* __restrict__ dA,
+                                                                      const double* __restrict__ wk_k,
+                                                                      const T* __restrict__ v_mat,
+                                                                      T* __restrict__ dP_out) {
   const std::size_t m = static_cast<std::size_t>(blockIdx.x);
-  if (m >= M_mats) return;
+  if (m >= M_mats)
+    return;
   const unsigned int k = static_cast<unsigned int>(m % k_tot);
   const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
 
@@ -4092,7 +4441,8 @@ __global__ __launch_bounds__(256) void valgrad_lowrank_dP_smem_kernel(
   const double wk_d = (wk_k != nullptr) ? wk_k[m] : 1.0;
   if (wk_k != nullptr && wk_d == 0.0) {
     const unsigned int nr = ne * rank;
-    for (unsigned int idx = tid; idx < nr; idx += 256u) dP_m[idx] = T(0);
+    for (unsigned int idx = tid; idx < nr; idx += 256u)
+      dP_m[idx] = T(0);
     return;
   }
 
@@ -4136,9 +4486,12 @@ __global__ __launch_bounds__(256) void valgrad_lowrank_dP_smem_kernel(
       c3 = static_cast<T>(wk_d * static_cast<double>(c3));
     }
     dP_m[i0 * rank + r] = c0;
-    if (h1) dP_m[(i0 + 1u) * rank + r] = c1;
-    if (h2) dP_m[(i0 + 2u) * rank + r] = c2;
-    if (h3) dP_m[(i0 + 3u) * rank + r] = c3;
+    if (h1)
+      dP_m[(i0 + 1u) * rank + r] = c1;
+    if (h2)
+      dP_m[(i0 + 2u) * rank + r] = c2;
+    if (h3)
+      dP_m[(i0 + 3u) * rank + r] = c3;
   }
 }
 
@@ -4157,20 +4510,18 @@ inline bool launch_lowrank_dP_smem(CudaContext& ctx,
     const std::size_t LD_v = ne | std::size_t{1};
     const std::size_t smem = rank * LD_v * sizeof(T);
     if (smem <= def_smem) {
-      valgrad_lowrank_dP_smem_r4_kernel<T>
-          <<<static_cast<unsigned int>(M_mats), 128, smem, ctx.stream()>>>(
-              M_mats, static_cast<unsigned int>(k_tot), static_cast<unsigned int>(ne),
-              static_cast<unsigned int>(rank), dA, wk_k, v_mat, dP_out);
+      valgrad_lowrank_dP_smem_r4_kernel<T><<<static_cast<unsigned int>(M_mats), 128, smem, ctx.stream()>>>(
+          M_mats, static_cast<unsigned int>(k_tot), static_cast<unsigned int>(ne), static_cast<unsigned int>(rank), dA,
+          wk_k, v_mat, dP_out);
       FERMINET_CUDA_LAUNCH_CHECK();
       return true;
     }
   }
   const std::size_t smem = rank * ne * sizeof(T);
   if (smem <= def_smem) {
-    valgrad_lowrank_dP_smem_kernel<T>
-        <<<static_cast<unsigned int>(M_mats), 256, smem, ctx.stream()>>>(
-            M_mats, static_cast<unsigned int>(k_tot), static_cast<unsigned int>(ne),
-            static_cast<unsigned int>(rank), dA, wk_k, v_mat, dP_out);
+    valgrad_lowrank_dP_smem_kernel<T><<<static_cast<unsigned int>(M_mats), 256, smem, ctx.stream()>>>(
+        M_mats, static_cast<unsigned int>(k_tot), static_cast<unsigned int>(ne), static_cast<unsigned int>(rank), dA,
+        wk_k, v_mat, dP_out);
     FERMINET_CUDA_LAUNCH_CHECK();
     return true;
   }
@@ -4180,24 +4531,24 @@ inline bool launch_lowrank_dP_smem(CudaContext& ctx,
 // Fused Orbital + Cached Isotropic Envelope Backward (SAFE FOR `dX_spin_out == env_v` IN-PLACE!).
 // Applies optional per-determinant weight `wk_k[b * k_tot + k]` on the fly (eliminates `5c`!).
 template <typename T, int kThreads>
-__global__ __launch_bounds__(kThreads) void valgrad_cached_iso_orb_bwd_kernel(
-    std::size_t B_c,
-    unsigned int ne,
-    unsigned int ns0,
-    unsigned int s1,
-    unsigned int ns1,
-    unsigned int k_tot,
-    unsigned int M,
-    bool is_null_env,
-    const T* __restrict__ dM_b_k_ne_M,
-    const double* __restrict__ wk_k,
-    const T* __restrict__ o_spin,
-    const T* env_v,
-    const T* __restrict__ env_coord,
-    T* dX_spin_out,
-    T* __restrict__ d_grad_c) {
+__global__ __launch_bounds__(kThreads) void valgrad_cached_iso_orb_bwd_kernel(std::size_t B_c,
+                                                                              unsigned int ne,
+                                                                              unsigned int ns0,
+                                                                              unsigned int s1,
+                                                                              unsigned int ns1,
+                                                                              unsigned int k_tot,
+                                                                              unsigned int M,
+                                                                              bool is_null_env,
+                                                                              const T* __restrict__ dM_b_k_ne_M,
+                                                                              const double* __restrict__ wk_k,
+                                                                              const T* __restrict__ o_spin,
+                                                                              const T* env_v,
+                                                                              const T* __restrict__ env_coord,
+                                                                              T* dX_spin_out,
+                                                                              T* __restrict__ d_grad_c) {
   const std::size_t bi = static_cast<std::size_t>(blockIdx.x);
-  if (bi >= B_c * ne) return;
+  if (bi >= B_c * ne)
+    return;
   const std::size_t b = bi / ne;
   const unsigned int ig = static_cast<unsigned int>(bi % ne);
   const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
@@ -4231,8 +4582,7 @@ __global__ __launch_bounds__(kThreads) void valgrad_cached_iso_orb_bwd_kernel(
       const float4* ec24 = (ec_row != nullptr) ? reinterpret_cast<const float4*>(ec_row + 2u * cols) : nullptr;
       float4* dx4 = reinterpret_cast<float4*>(dx_row);
       for (unsigned int c4 = tid; c4 < cols4; c4 += static_cast<unsigned int>(kThreads)) {
-        float4 dy =
-            reinterpret_cast<const float4*>(dM_b_k_ne_M + ((b * k_tot + k) * ne + ig) * M)[j4];
+        float4 dy = reinterpret_cast<const float4*>(dM_b_k_ne_M + ((b * k_tot + k) * ne + ig) * M)[j4];
         if (wk_b != nullptr) {
           const double wd = vg_ldg(wk_b + k);
           dy.x = static_cast<float>(wd * static_cast<double>(dy.x));
@@ -4270,7 +4620,8 @@ __global__ __launch_bounds__(kThreads) void valgrad_cached_iso_orb_bwd_kernel(
       const unsigned int dj = static_cast<unsigned int>(kThreads) % M;
       for (unsigned int col = tid; col < cols; col += static_cast<unsigned int>(kThreads)) {
         T dy = dM_b_k_ne_M[((b * k_tot + k) * ne + ig) * M + j];
-        if (wk_b != nullptr) dy = static_cast<T>(vg_ldg(wk_b + k) * static_cast<double>(dy));
+        if (wk_b != nullptr)
+          dy = static_cast<T>(vg_ldg(wk_b + k) * static_cast<double>(dy));
         if (is_null_env || ev_row == nullptr) {
           dx_row[col] = dy;
         } else {
@@ -4307,8 +4658,7 @@ __global__ __launch_bounds__(kThreads) void valgrad_cached_iso_orb_bwd_kernel(
       const double2* ec22 = (ec_row != nullptr) ? reinterpret_cast<const double2*>(ec_row + 2u * cols) : nullptr;
       double2* dx2 = reinterpret_cast<double2*>(dx_row);
       for (unsigned int c2 = tid; c2 < cols2; c2 += static_cast<unsigned int>(kThreads)) {
-        double2 dy =
-            reinterpret_cast<const double2*>(dM_b_k_ne_M + ((b * k_tot + k) * ne + ig) * M)[j2];
+        double2 dy = reinterpret_cast<const double2*>(dM_b_k_ne_M + ((b * k_tot + k) * ne + ig) * M)[j2];
         if (wk_b != nullptr) {
           const double wd = vg_ldg(wk_b + k);
           dy.x *= wd;
@@ -4344,7 +4694,8 @@ __global__ __launch_bounds__(kThreads) void valgrad_cached_iso_orb_bwd_kernel(
       const unsigned int dj = static_cast<unsigned int>(kThreads) % M;
       for (unsigned int col = tid; col < cols; col += static_cast<unsigned int>(kThreads)) {
         T dy = dM_b_k_ne_M[((b * k_tot + k) * ne + ig) * M + j];
-        if (wk_b != nullptr) dy *= vg_ldg(wk_b + k);
+        if (wk_b != nullptr)
+          dy *= vg_ldg(wk_b + k);
         if (is_null_env || ev_row == nullptr) {
           dx_row[col] = dy;
         } else {
@@ -4367,7 +4718,8 @@ __global__ __launch_bounds__(kThreads) void valgrad_cached_iso_orb_bwd_kernel(
     }
   }
 
-  if (is_null_env || ec_row == nullptr) return;
+  if (is_null_env || ec_row == nullptr)
+    return;
 
   g0 = vg_warp_sum<T>(g0);
   g1 = vg_warp_sum<T>(g1);
@@ -4383,7 +4735,8 @@ __global__ __launch_bounds__(kThreads) void valgrad_cached_iso_orb_bwd_kernel(
   if (tid < 3u) {
     T tot = T(0);
 #pragma unroll
-    for (int w = 0; w < kWarps; ++w) tot += s_g[tid][w];
+    for (int w = 0; w < kWarps; ++w)
+      tot += s_g[tid][w];
     d_grad_c[bi * 3 + tid] += tot;
   }
 }
@@ -4403,7 +4756,8 @@ __global__ void interleave_spins_ga_bwd_kernel(std::size_t B_c,
                                                T* __restrict__ da_out) {
   const unsigned int tot_c = d_g + d_a;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= B_c * ne * tot_c) return;
+  if (idx >= B_c * ne * tot_c)
+    return;
   const unsigned int c = static_cast<unsigned int>(idx % tot_c);
   const std::size_t bi = idx / tot_c;
   const std::size_t b = bi / ne;
@@ -4412,8 +4766,10 @@ __global__ void interleave_spins_ga_bwd_kernel(std::size_t B_c,
   const std::size_t src_row = ch1 ? (B_c * ns0 + b * ns1 + (ig - s1)) : (b * ns0 + ig);
   if (c < d_g) {
     const T v = dg_spin[src_row * d_g + c];
-    if (accum_g) dg_out[bi * d_g + c] += v;
-    else dg_out[bi * d_g + c] = v;
+    if (accum_g)
+      dg_out[bi * d_g + c] += v;
+    else
+      dg_out[bi * d_g + c] = v;
   } else {
     const unsigned int ac = c - d_g;
     da_out[bi * d_a + ac] = da_spin[src_row * d_a + ac];
@@ -4426,16 +4782,16 @@ __global__ void interleave_spins_ga_bwd_kernel(std::size_t B_c,
 
 // Zero-`sqrtf` SMEM `pctx` builder (replaces 64x redundant `unpack_upair_dev` `sqrtf` calls!).
 template <typename T>
-__global__ __launch_bounds__(256) void valgrad_build_nj_pctx_upair_smem_kernel(
-    std::size_t B_c,
-    unsigned int ne,
-    unsigned int n_upairs,
-    unsigned int d_u,
-    const T* __restrict__ pair_f_u,
-    const T* __restrict__ u_ctx,
-    T* __restrict__ pctx_u_out) {
+__global__ __launch_bounds__(256) void valgrad_build_nj_pctx_upair_smem_kernel(std::size_t B_c,
+                                                                               unsigned int ne,
+                                                                               unsigned int n_upairs,
+                                                                               unsigned int d_u,
+                                                                               const T* __restrict__ pair_f_u,
+                                                                               const T* __restrict__ u_ctx,
+                                                                               T* __restrict__ pctx_u_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.y);
-  if (b >= B_c) return;
+  if (b >= B_c)
+    return;
   const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
   const unsigned int nu = ne * d_u;
   const unsigned int pair_in = static_cast<unsigned int>(kPairFeatDim) + 2u * d_u;
@@ -4443,7 +4799,8 @@ __global__ __launch_bounds__(256) void valgrad_build_nj_pctx_upair_smem_kernel(
   extern __shared__ unsigned char smem_raw[];
   T* s_u = reinterpret_cast<T*>(smem_raw);
   const T* u_b = u_ctx + b * nu;
-  for (unsigned int idx = tid; idx < nu; idx += 256u) s_u[idx] = u_b[idx];
+  for (unsigned int idx = tid; idx < nu; idx += 256u)
+    s_u[idx] = u_b[idx];
   __syncthreads();
 
   const unsigned int pb = static_cast<unsigned int>(blockIdx.x);
@@ -4451,16 +4808,17 @@ __global__ __launch_bounds__(256) void valgrad_build_nj_pctx_upair_smem_kernel(
   const std::size_t base_up = b * static_cast<std::size_t>(n_upairs);
 
   if (d_u <= 16u) {
-    const unsigned int hw = tid >> 4;     // 0..15
+    const unsigned int hw = tid >> 4;  // 0..15
     const unsigned int lane16 = tid & 15u;
     const unsigned int group_id = pb * 16u + hw;
     const unsigned int group_stride = n_pb * 16u;
     for (unsigned int iter = 0u;; ++iter) {
       const unsigned int base_i = iter * group_stride;
-      if (base_i + 1u >= ne) break;
-      const unsigned int i =
-          (iter & 1u) ? (base_i + (group_stride - 1u - group_id)) : (base_i + group_id);
-      if (i + 1u >= ne) continue;
+      if (base_i + 1u >= ne)
+        break;
+      const unsigned int i = (iter & 1u) ? (base_i + (group_stride - 1u - group_id)) : (base_i + group_id);
+      if (i + 1u >= ne)
+        continue;
       const unsigned int row0 = upair_row_start_u32(i, ne);
       const T ui = (lane16 < d_u) ? s_u[i * d_u + lane16] : T(0);
       for (unsigned int j = i + 1u; j < ne; ++j) {
@@ -4484,10 +4842,11 @@ __global__ __launch_bounds__(256) void valgrad_build_nj_pctx_upair_smem_kernel(
     const unsigned int group_stride = n_pb * 8u;
     for (unsigned int iter = 0u;; ++iter) {
       const unsigned int base_i = iter * group_stride;
-      if (base_i + 1u >= ne) break;
-      const unsigned int i =
-          (iter & 1u) ? (base_i + (group_stride - 1u - group_id)) : (base_i + group_id);
-      if (i + 1u >= ne) continue;
+      if (base_i + 1u >= ne)
+        break;
+      const unsigned int i = (iter & 1u) ? (base_i + (group_stride - 1u - group_id)) : (base_i + group_id);
+      if (i + 1u >= ne)
+        continue;
       const unsigned int row0 = upair_row_start_u32(i, ne);
       for (unsigned int j = i + 1u; j < ne; ++j) {
         const std::size_t up_tot = base_up + static_cast<std::size_t>(row0 + (j - i - 1u));
@@ -4508,24 +4867,24 @@ __global__ __launch_bounds__(256) void valgrad_build_nj_pctx_upair_smem_kernel(
 
 // Zero-Spill (`STACK: 0`) Specialized Mega-Fused NJ `act + W2 + sum + bwd` for `d_h == 48`!
 template <typename T>
-__global__ __launch_bounds__(256) void nj_fused_act_w2_sum_bwd_upair_h48_kernel(
-    std::size_t B_c,
-    unsigned int ne,
-    unsigned int n_upairs,
-    T scale,
-    net::PairDamping<T> damping,
-    const T* __restrict__ d_R,
-    const T* __restrict__ b1,
-    const T* __restrict__ w2,
-    T* __restrict__ nj_h_u_inout,
-    T* __restrict__ j_neural_out,
-    T* __restrict__ nj_du_coeff_out) {
+__global__ __launch_bounds__(256) void nj_fused_act_w2_sum_bwd_upair_h48_kernel(std::size_t B_c,
+                                                                                unsigned int ne,
+                                                                                unsigned int n_upairs,
+                                                                                T scale,
+                                                                                net::PairDamping<T> damping,
+                                                                                const T* __restrict__ d_R,
+                                                                                const T* __restrict__ b1,
+                                                                                const T* __restrict__ w2,
+                                                                                T* __restrict__ nj_h_u_inout,
+                                                                                T* __restrict__ j_neural_out,
+                                                                                T* __restrict__ nj_du_coeff_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.y);
-  if (b >= B_c || n_upairs == 0u) return;
+  if (b >= B_c || n_upairs == 0u)
+    return;
 
   const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
-  const unsigned int hw = tid >> 4;          // 0..15
-  const unsigned int lane16 = tid & 15u;     // 0..15
+  const unsigned int hw = tid >> 4;       // 0..15
+  const unsigned int lane16 = tid & 15u;  // 0..15
   const unsigned int hw_mask = (tid & 16u) ? 0xffff0000u : 0x0000ffffu;
   const int hw_root = static_cast<int>(tid & ~15u);
 
@@ -4535,7 +4894,8 @@ __global__ __launch_bounds__(256) void nj_fused_act_w2_sum_bwd_upair_h48_kernel(
   __shared__ double s_warp_j[8];
 
   const T* R_b = d_R + b * D;
-  for (unsigned int d = tid; d < D; d += 256u) s_R[d] = R_b[d];
+  for (unsigned int d = tid; d < D; d += 256u)
+    s_R[d] = R_b[d];
   __syncthreads();
 
   const T b0 = vg_ldg(b1 + lane16);
@@ -4554,10 +4914,11 @@ __global__ __launch_bounds__(256) void nj_fused_act_w2_sum_bwd_upair_h48_kernel(
   double j_sum = 0.0;
   for (unsigned int iter = 0u;; ++iter) {
     const unsigned int base_i = iter * group_stride;
-    if (base_i + 1u >= ne) break;
-    const unsigned int i =
-        (iter & 1u) ? (base_i + (group_stride - 1u - group_id)) : (base_i + group_id);
-    if (i + 1u >= ne) continue;
+    if (base_i + 1u >= ne)
+      break;
+    const unsigned int i = (iter & 1u) ? (base_i + (group_stride - 1u - group_id)) : (base_i + group_id);
+    if (i + 1u >= ne)
+      continue;
     const unsigned int row0 = upair_row_start_u32(i, ne);
     const T rix = s_R[i * 3u + 0u];
     const T riy = s_R[i * 3u + 1u];
@@ -4594,12 +4955,14 @@ __global__ __launch_bounds__(256) void nj_fused_act_w2_sum_bwd_upair_h48_kernel(
 
   if (j_neural_out != nullptr) {
     j_sum = vg_warp_sum<double>(j_sum);
-    if ((tid & 31u) == 0u) s_warp_j[tid >> 5] = j_sum;
+    if ((tid & 31u) == 0u)
+      s_warp_j[tid >> 5] = j_sum;
     __syncthreads();
     if (tid == 0u) {
       double tot = 0.0;
 #pragma unroll
-      for (int w = 0; w < 8; ++w) tot += s_warp_j[w];
+      for (int w = 0; w < 8; ++w)
+        tot += s_warp_j[w];
       if (n_pb == 1u) {
         j_neural_out[b] = static_cast<T>(tot);
       } else {
@@ -4611,21 +4974,21 @@ __global__ __launch_bounds__(256) void nj_fused_act_w2_sum_bwd_upair_h48_kernel(
 
 // 256-Thread Zero-`sqrtf` Generic Mega-Fused NJ `act + W2 + sum + bwd`!
 template <typename T>
-__global__ __launch_bounds__(256) void nj_fused_act_w2_sum_bwd_upair_kernel(
-    std::size_t B_c,
-    unsigned int ne,
-    unsigned int n_upairs,
-    unsigned int d_h,
-    T scale,
-    net::PairDamping<T> damping,
-    const T* __restrict__ d_R,
-    const T* __restrict__ b1,
-    const T* __restrict__ w2,
-    T* __restrict__ nj_h_u_inout,
-    T* __restrict__ j_neural_out,
-    T* __restrict__ nj_du_coeff_out) {
+__global__ __launch_bounds__(256) void nj_fused_act_w2_sum_bwd_upair_kernel(std::size_t B_c,
+                                                                            unsigned int ne,
+                                                                            unsigned int n_upairs,
+                                                                            unsigned int d_h,
+                                                                            T scale,
+                                                                            net::PairDamping<T> damping,
+                                                                            const T* __restrict__ d_R,
+                                                                            const T* __restrict__ b1,
+                                                                            const T* __restrict__ w2,
+                                                                            T* __restrict__ nj_h_u_inout,
+                                                                            T* __restrict__ j_neural_out,
+                                                                            T* __restrict__ nj_du_coeff_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.y);
-  if (b >= B_c || n_upairs == 0u) return;
+  if (b >= B_c || n_upairs == 0u)
+    return;
 
   const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
   const unsigned int hw = tid >> 4;
@@ -4645,7 +5008,8 @@ __global__ __launch_bounds__(256) void nj_fused_act_w2_sum_bwd_upair_kernel(
     s_w2[c] = w2[c];
   }
   const T* R_b = d_R + b * D;
-  for (unsigned int d = tid; d < D; d += 256u) s_R[d] = R_b[d];
+  for (unsigned int d = tid; d < D; d += 256u)
+    s_R[d] = R_b[d];
   __syncthreads();
 
   const unsigned int pb = static_cast<unsigned int>(blockIdx.x);
@@ -4657,10 +5021,11 @@ __global__ __launch_bounds__(256) void nj_fused_act_w2_sum_bwd_upair_kernel(
   double j_sum = 0.0;
   for (unsigned int iter = 0u;; ++iter) {
     const unsigned int base_i = iter * group_stride;
-    if (base_i + 1u >= ne) break;
-    const unsigned int i =
-        (iter & 1u) ? (base_i + (group_stride - 1u - group_id)) : (base_i + group_id);
-    if (i + 1u >= ne) continue;
+    if (base_i + 1u >= ne)
+      break;
+    const unsigned int i = (iter & 1u) ? (base_i + (group_stride - 1u - group_id)) : (base_i + group_id);
+    if (i + 1u >= ne)
+      continue;
     const unsigned int row0 = upair_row_start_u32(i, ne);
     const T rix = s_R[i * 3u + 0u];
     const T riy = s_R[i * 3u + 1u];
@@ -4698,12 +5063,14 @@ __global__ __launch_bounds__(256) void nj_fused_act_w2_sum_bwd_upair_kernel(
 
   if (j_neural_out != nullptr) {
     j_sum = vg_warp_sum<double>(j_sum);
-    if ((tid & 31u) == 0u) s_warp_j[tid >> 5] = j_sum;
+    if ((tid & 31u) == 0u)
+      s_warp_j[tid >> 5] = j_sum;
     __syncthreads();
     if (tid == 0u) {
       double tot = 0.0;
 #pragma unroll
-      for (int w = 0; w < 8; ++w) tot += s_warp_j[w];
+      for (int w = 0; w < 8; ++w)
+        tot += s_warp_j[w];
       if (n_pb == 1u) {
         j_neural_out[b] = static_cast<T>(tot);
       } else {
@@ -4730,32 +5097,31 @@ inline void launch_nj_fused_act_w2_sum_bwd_upair(CudaContext& ctx,
                                                  T* nj_du_coeff_out) {
   if (d_h == 48) {
     const std::size_t smem = (3 * ne) * sizeof(T);
-    nj_fused_act_w2_sum_bwd_upair_h48_kernel<T><<<grid, 256, smem, ctx.stream()>>>(
-        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(n_upairs), scale, damping, d_R,
-        b1, w2, nj_h_u_inout, j_neural_out, nj_du_coeff_out);
+    nj_fused_act_w2_sum_bwd_upair_h48_kernel<T>
+        <<<grid, 256, smem, ctx.stream()>>>(B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(n_upairs),
+                                            scale, damping, d_R, b1, w2, nj_h_u_inout, j_neural_out, nj_du_coeff_out);
     FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     const std::size_t smem = (2 * d_h + 3 * ne) * sizeof(T);
     nj_fused_act_w2_sum_bwd_upair_kernel<T><<<grid, 256, smem, ctx.stream()>>>(
-        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(n_upairs),
-        static_cast<unsigned int>(d_h), scale, damping, d_R, b1, w2, nj_h_u_inout, j_neural_out,
-        nj_du_coeff_out);
+        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(n_upairs), static_cast<unsigned int>(d_h), scale,
+        damping, d_R, b1, w2, nj_h_u_inout, j_neural_out, nj_du_coeff_out);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
 // Contention-Free Row-Strided SMEM `dpctx_u -> du` (ZERO `sqrtf`, ZERO same-`i` atomic serialization!).
 template <typename T>
-__global__ __launch_bounds__(256) void nj_dpctx_upair_to_du_smem_kernel(
-    std::size_t B_c,
-    unsigned int ne,
-    unsigned int n_upairs,
-    unsigned int d_u,
-    const T* __restrict__ u_ctx,
-    const T* __restrict__ dpctx_u,
-    T* __restrict__ du_out) {
+__global__ __launch_bounds__(256) void nj_dpctx_upair_to_du_smem_kernel(std::size_t B_c,
+                                                                        unsigned int ne,
+                                                                        unsigned int n_upairs,
+                                                                        unsigned int d_u,
+                                                                        const T* __restrict__ u_ctx,
+                                                                        const T* __restrict__ dpctx_u,
+                                                                        T* __restrict__ du_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x);
-  if (b >= B_c) return;
+  if (b >= B_c)
+    return;
   const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
   const unsigned int nu = ne * d_u;
   const unsigned int pair_in = static_cast<unsigned int>(kPairFeatDim) + 2u * d_u;
@@ -4778,9 +5144,11 @@ __global__ __launch_bounds__(256) void nj_dpctx_upair_to_du_smem_kernel(
     if (c < d_u) {
       for (unsigned int iter = 0u;; ++iter) {
         const unsigned int base_i = iter * 16u;
-        if (base_i + 1u >= ne) break;
+        if (base_i + 1u >= ne)
+          break;
         const unsigned int i = (iter & 1u) ? (base_i + (15u - g)) : (base_i + g);
-        if (i + 1u >= ne) continue;
+        if (i + 1u >= ne)
+          continue;
         const unsigned int row0 = upair_row_start_u32(i, ne);
         const T ui = s_u[i * d_u + c];
         T acc_i = T(0);
@@ -4801,9 +5169,11 @@ __global__ __launch_bounds__(256) void nj_dpctx_upair_to_du_smem_kernel(
     const unsigned int lane = tid & 31u;
     for (unsigned int iter = 0u;; ++iter) {
       const unsigned int base_i = iter * 8u;
-      if (base_i + 1u >= ne) break;
+      if (base_i + 1u >= ne)
+        break;
       const unsigned int i = (iter & 1u) ? (base_i + (7u - wid)) : (base_i + wid);
-      if (i + 1u >= ne) continue;
+      if (i + 1u >= ne)
+        continue;
       const unsigned int row0 = upair_row_start_u32(i, ne);
       for (unsigned int c = lane; c < d_u; c += 32u) {
         const T ui = s_u[i * d_u + c];
@@ -4824,7 +5194,8 @@ __global__ __launch_bounds__(256) void nj_dpctx_upair_to_du_smem_kernel(
   __syncthreads();
 
   T* dst = du_out + b * nu;
-  for (unsigned int idx = tid; idx < nu; idx += 256u) dst[idx] = s_du[idx];
+  for (unsigned int idx = tid; idx < nu; idx += 256u)
+    dst[idx] = s_du[idx];
 }
 
 // =============================================================================
@@ -4832,29 +5203,29 @@ __global__ __launch_bounds__(256) void nj_dpctx_upair_to_du_smem_kernel(
 // =============================================================================
 
 template <typename T>
-__global__ __launch_bounds__(256) void valgrad_accum_coord_vjp_obc_smem_kernel(
-    std::size_t B_c,
-    unsigned int ne,
-    unsigned int na,
-    unsigned int n_upairs,
-    detail::GpuFeatureParams fp,
-    const T* __restrict__ d_R,
-    const T* __restrict__ d_spins,
-    const T* __restrict__ d_ae,
-    const T* __restrict__ d_r_ae,
-    const T* __restrict__ d_feat,
-    const T* __restrict__ pair_d1_u,
-    const T* __restrict__ d_pair_f_u,
-    unsigned int dpf_ld,
-    const T* __restrict__ nj_du_coeff,
-    bool add_simple_ee,
-    int n_alpha,
-    const T* __restrict__ p_ee_par,
-    const T* __restrict__ p_ee_anti,
-    T* __restrict__ d_log_abs_inout,
-    T* __restrict__ d_grad_c_inout) {
+__global__ __launch_bounds__(256) void valgrad_accum_coord_vjp_obc_smem_kernel(std::size_t B_c,
+                                                                               unsigned int ne,
+                                                                               unsigned int na,
+                                                                               unsigned int n_upairs,
+                                                                               detail::GpuFeatureParams fp,
+                                                                               const T* __restrict__ d_R,
+                                                                               const T* __restrict__ d_spins,
+                                                                               const T* __restrict__ d_ae,
+                                                                               const T* __restrict__ d_r_ae,
+                                                                               const T* __restrict__ d_feat,
+                                                                               const T* __restrict__ pair_d1_u,
+                                                                               const T* __restrict__ d_pair_f_u,
+                                                                               unsigned int dpf_ld,
+                                                                               const T* __restrict__ nj_du_coeff,
+                                                                               bool add_simple_ee,
+                                                                               int n_alpha,
+                                                                               const T* __restrict__ p_ee_par,
+                                                                               const T* __restrict__ p_ee_anti,
+                                                                               T* __restrict__ d_log_abs_inout,
+                                                                               T* __restrict__ d_grad_c_inout) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x);
-  if (b >= B_c) return;
+  if (b >= B_c)
+    return;
 
   const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
   const unsigned int D = 3u * ne;
@@ -4870,7 +5241,8 @@ __global__ __launch_bounds__(256) void valgrad_accum_coord_vjp_obc_smem_kernel(
     s_R[d] = R_b[d];
     s_grad[d] = T(0);
   }
-  for (unsigned int i = tid; i < ne; i += 256u) s_spins[i] = d_spins[i];
+  for (unsigned int i = tid; i < ne; i += 256u)
+    s_spins[i] = d_spins[i];
   __syncthreads();
 
   const T a_par = (add_simple_ee && p_ee_par != nullptr) ? vg_fabs(*p_ee_par) : T(0);
@@ -4894,9 +5266,11 @@ __global__ __launch_bounds__(256) void valgrad_accum_coord_vjp_obc_smem_kernel(
 
     for (unsigned int iter = 0u;; ++iter) {
       const unsigned int base_i = iter * 16u;
-      if (base_i + 1u >= ne) break;
+      if (base_i + 1u >= ne)
+        break;
       const unsigned int i = (iter & 1u) ? (base_i + (15u - hw)) : (base_i + hw);
-      if (i + 1u >= ne) continue;
+      if (i + 1u >= ne)
+        continue;
       const unsigned int row0 = upair_row_start_u32(i, ne);
       const T rix = s_R[i * 3u + 0u];
       const T riy = s_R[i * 3u + 1u];
@@ -4911,13 +5285,13 @@ __global__ __launch_bounds__(256) void valgrad_accum_coord_vjp_obc_smem_kernel(
         if (has_rbf_grad) {
           const bool same = (sp_i * s_spins[j] > T(0));
           const unsigned int off = same ? 0u : static_cast<unsigned int>(kNumRbfPerSpin);
-          const T prod = d_pair_f_u[row * dpf_ld + off + lane16] *
-                         pair_d1_u[row * kNumRbfPerSpin + lane16];
+          const T prod = d_pair_f_u[row * dpf_ld + off + lane16] * pair_d1_u[row * kNumRbfPerSpin + lane16];
           du_coeff = vg_halfwarp_sum<T>(prod, hw_mask);
         }
 
         if (lane16 == 0u) {
-          if (nj_du_coeff != nullptr) du_coeff += nj_du_coeff[row];
+          if (nj_du_coeff != nullptr)
+            du_coeff += nj_du_coeff[row];
           const T dx = rix - s_R[j * 3u + 0u];
           const T dy = riy - s_R[j * 3u + 1u];
           const T dz = riz - s_R[j * 3u + 2u];
@@ -5002,10 +5376,9 @@ __global__ __launch_bounds__(256) void valgrad_accum_coord_vjp_obc_smem_kernel(
           const T df5 = df_a[5];
           const T df6 = df_a[6];
           const T df7 = df_a[7];
-          const T z_s =
-              (I < static_cast<unsigned int>(fp.z_scale_len) && fp.d_z_scale != nullptr)
-                  ? static_cast<T>(fp.d_z_scale[I])
-                  : T(1);
+          const T z_s = (I < static_cast<unsigned int>(fp.z_scale_len) && fp.d_z_scale != nullptr)
+                            ? static_cast<T>(fp.d_z_scale[I])
+                            : T(1);
           const T g_z = z_s / (T(1) + z_s * r);
           const T dot_z = df5 * u0 + df6 * u1 + df7 * u2;
           const T rad_z = g_z * (df4 - g_z * dot_z);
@@ -5022,16 +5395,19 @@ __global__ __launch_bounds__(256) void valgrad_accum_coord_vjp_obc_smem_kernel(
   }
 
   T* g_dst = d_grad_c_inout + b * D;
-  for (unsigned int d = tid; d < D; d += 256u) g_dst[d] += s_grad[d];
+  for (unsigned int d = tid; d < D; d += 256u)
+    g_dst[d] += s_grad[d];
 
   if (add_simple_ee && d_log_abs_inout != nullptr) {
     jee_loc = vg_warp_sum<double>(jee_loc);
-    if ((tid & 31u) == 0u) s_jee[tid >> 5] = jee_loc;
+    if ((tid & 31u) == 0u)
+      s_jee[tid >> 5] = jee_loc;
     __syncthreads();
     if (tid == 0u) {
       double tot = 0.0;
 #pragma unroll
-      for (int w = 0; w < 8; ++w) tot += s_jee[w];
+      for (int w = 0; w < 8; ++w)
+        tot += s_jee[w];
       d_log_abs_inout[b] = static_cast<T>(static_cast<double>(d_log_abs_inout[b]) + tot);
     }
   }

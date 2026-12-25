@@ -65,16 +65,10 @@ const char* so_screening_name(SoScreeningKind k) noexcept;
 // =============================================================================
 
 /// Exact hydrogenic Dirac bound-state energy `E_Dirac - c^2` (in Ha) for `0 < Z < c`.
-double exact_dirac_1e_energy(double z,
-                             int n = 1,
-                             int kappa_dirac = -1,
-                             double speed_of_light = kSpeedOfLight);
+double exact_dirac_1e_energy(double z, int n = 1, int kappa_dirac = -1, double speed_of_light = kSpeedOfLight);
 
 /// Exact hydrogenic bare-Coulomb ZORA bound-state energy `E_Dirac / (1 + E_Dirac / (2 c^2))` (in Ha).
-double exact_zora_1e_energy(double z,
-                            int n = 1,
-                            int kappa_dirac = -1,
-                            double speed_of_light = kSpeedOfLight);
+double exact_zora_1e_energy(double z, int n = 1, int kappa_dirac = -1, double speed_of_light = kSpeedOfLight);
 
 struct AtomicYukawaAtomParams {
   double charge = 0.0;
@@ -111,25 +105,18 @@ class ZoraEvaluator {
   const std::vector<AtomicYukawaAtomParams>& yukawa_params() const noexcept { return yukawa_; }
 
   /// Evaluate per-electron `V_model(r_i)` (`[N_e]`, optional) and `nabla_i V_model(r_i)` (`[3 * N_e]`, optional).
-  void eval_model_potential_and_grad(core::ConstMatrixView R_ne3,
-                                     double* v_ne_out,
-                                     double* grad_v_3ne_out) const;
+  void eval_model_potential_and_grad(core::ConstMatrixView R_ne3, double* v_ne_out, double* grad_v_3ne_out) const;
 
   /// Evaluate `K(r_i) = c^2 / (2 c^2 - V_model(r_i))` (`[N_e]`) and `nabla_i K(r_i)` (`[3 * N_e]`).
   /// Note: `kappa(r_i) = 2 * K(r_i)` and `nabla_i kappa(r_i) = 2 * nabla_i K(r_i)`.
-  void eval_k_and_grad(core::ConstMatrixView R_ne3,
-                       double* k_ne_out,
-                       double* grad_k_3ne_out) const;
+  void eval_k_and_grad(core::ConstMatrixView R_ne3, double* k_ne_out, double* grad_k_3ne_out) const;
 
   /// Populate isotropic diagonal Cholesky `L_i = sqrt(max(K_i, 1e-300)) * I_3` (`[N_e, 9]`) and
   /// `u_i = -nabla_i K_i / sqrt(max(K_i, 1e-300))` (`[N_e, 3]`) for 1-pass `eval_jet` ZORA kinetic energy!
-  void eval_metric_chol_and_u(core::ConstMatrixView R_ne3,
-                              double* metric_chol_LT_out,
-                              double* u_vec_out) const;
+  void eval_metric_chol_and_u(core::ConstMatrixView R_ne3, double* metric_chol_LT_out, double* u_vec_out) const;
 
   /// Evaluate ZORA spin-orbit vector field `w_i` (`[N_e, 3]`), honoring `so_screening` (`none` or `boettger`).
-  void eval_spin_orbit_field(core::ConstMatrixView R_ne3,
-                             double* w_3ne_out) const;
+  void eval_spin_orbit_field(core::ConstMatrixView R_ne3, double* w_3ne_out) const;
 
   /// Evaluate Scaled ZORA `zora_d_ibp = sum_i [c^2 / (2 c^2 - V_model(r_i))^2] * |nabla_i ln Psi|^2 >= 0`
   /// at zero extra wavefunction evaluations from Euclidean `grad_log_abs` and optional `grad_phase`.
@@ -167,9 +154,7 @@ ScaledZoraSummary scaled_zora_energy_linearized(const double* energy_series,
 // =============================================================================
 
 /// Weak ZORA/Dirac singularity exponent `s_A(l) = sqrt(l(l+1) + 1 - Z_A^2/c^2) - (l + 1) <= 0`.
-double nuclear_singularity_exponent(double charge,
-                                    double speed_of_light = kSpeedOfLight,
-                                    int angular_momentum = 0);
+double nuclear_singularity_exponent(double charge, double speed_of_light = kSpeedOfLight, int angular_momentum = 0);
 
 struct NuclearSingularitySpec {
   bool enabled = false;
@@ -192,9 +177,7 @@ struct NuclearSingularitySpec {
                         double* grad_accum_3ne,
                         double& lap_accum) const noexcept;
 
-  double eval_single_electron_delta(std::size_t elec_idx,
-                                    const double* r_new,
-                                    const double* r_old) const noexcept;
+  double eval_single_electron_delta(std::size_t elec_idx, const double* r_new, const double* r_old) const noexcept;
 };
 
 /// Parameter-free wrapper multiplying any `Wavefunction` (or `SpinorCapableWavefunction`) by
@@ -211,9 +194,7 @@ class NuclearSingularityWavefunction final : public SpinorCapableWavefunction {
   std::size_t num_states() const noexcept override { return base_->num_states(); }
   bool is_complex() const noexcept override { return base_->is_complex(); }
   std::size_t num_params() const noexcept override { return base_->num_params(); }
-  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override {
-    return base_->param_blocks();
-  }
+  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override { return base_->param_blocks(); }
   void get_params(double* out) const override { base_->get_params(out); }
   void set_params(const double* in) override { base_->set_params(in); }
 
@@ -230,8 +211,7 @@ class NuclearSingularityWavefunction final : public SpinorCapableWavefunction {
                          KfacBlockAccumulator* kfac_acc = nullptr) const override;
 
   bool supports_single_electron() const noexcept override { return base_->supports_single_electron(); }
-  std::unique_ptr<SingleElectronState> init_single_electron(core::ConstMatrixView R,
-                                                            core::Arena& arena) const override;
+  std::unique_ptr<SingleElectronState> init_single_electron(core::ConstMatrixView R, core::Arena& arena) const override;
   PsiVal ratio_single_electron(const SingleElectronState& state,
                                std::size_t elec_idx,
                                const double* new_pos,
@@ -248,9 +228,7 @@ class NuclearSingularityWavefunction final : public SpinorCapableWavefunction {
   std::size_t effective_determinants() const noexcept override;
   const std::vector<double>& current_spins() const noexcept override;
   void set_current_spins(const double* spins, std::size_t n) override;
-  PsiVal eval_log_psi_with_spins(core::ConstMatrixView R,
-                                 const double* spins,
-                                 core::Arena& arena) const override;
+  PsiVal eval_log_psi_with_spins(core::ConstMatrixView R, const double* spins, core::Arena& arena) const override;
   JetEvalResult eval_jet_with_spins(core::ConstMatrixView R,
                                     const double* spins,
                                     double* grad_log_abs_out,
@@ -306,11 +284,10 @@ struct ZoraThomsonAtomParams {
   double r_sat_p = 4.0;
 };
 
-std::vector<ZoraThomsonAtomParams> compute_zora_thomson_cusp_params(
-    const SystemSpec& sys,
-    double speed_of_light = kSpeedOfLight,
-    double singularity_radius = 0.0,
-    double cusp_scale = 1.0);
+std::vector<ZoraThomsonAtomParams> compute_zora_thomson_cusp_params(const SystemSpec& sys,
+                                                                    double speed_of_light = kSpeedOfLight,
+                                                                    double singularity_radius = 0.0,
+                                                                    double cusp_scale = 1.0);
 
 // =============================================================================
 // 4. ZORA-SOC 1e Energy, `spin_orbit` Observable, Scalar BP & 2e BP-SO (`SSO+SOO`)
@@ -352,13 +329,12 @@ std::complex<double> eval_zora_so_walker_energy(const SpinorCapableWavefunction&
                                                 PsiVal* psi_out = nullptr);
 
 /// Evaluate `spin_orbit` observable `(e_so, sz, lz, jz)` about `center` (`{0,0,0}` default).
-SpinOrbitObservableResult eval_zora_spin_orbit_observable(
-    const SpinorCapableWavefunction& wf,
-    const ZoraEvaluator& zora,
-    core::ConstMatrixView R_ne3,
-    const double* spins_override,
-    const std::array<double, 3>& center,
-    core::Arena& arena);
+SpinOrbitObservableResult eval_zora_spin_orbit_observable(const SpinorCapableWavefunction& wf,
+                                                          const ZoraEvaluator& zora,
+                                                          core::ConstMatrixView R_ne3,
+                                                          const double* spins_override,
+                                                          const std::array<double, 3>& center,
+                                                          core::Arena& arena);
 
 /// Evaluate 1st-order scalar Breit-Pauli `(mv, d1, d2, ssc, oo, total)` via Gaussian-switched IBP.
 BreitPauliScalarResult eval_breit_pauli_scalar(const Wavefunction& wf,
@@ -393,9 +369,9 @@ double eval_spinor_marginalized_s2(const SpinorCapableWavefunction& wf,
 // =============================================================================
 
 struct SOECPPrimitive {
-  int l = -1;       ///< `-1` = local channel; `>= 0` = AREP (`is_so=false`) or SOREP (`is_so=true`)
+  int l = -1;  ///< `-1` = local channel; `>= 0` = AREP (`is_so=false`) or SOREP (`is_so=true`)
   bool is_so = false;
-  int n = 2;        ///< Power in `coeff * r^(n - 2) * exp(-alpha * r^2)`
+  int n = 2;  ///< Power in `coeff * r^(n - 2) * exp(-alpha * r^2)`
   double alpha = 1.0;
   double coeff = 0.0;
 };
@@ -415,7 +391,7 @@ struct SOECPAtomSpec {
 SOECPAtomSpec parse_so_ecp_spec(const std::string& text, const std::string& target_symbol = "");
 
 struct SOECPOptions {
-  int quad_points = 26;       ///< `12` (icosahedron) or Lebedev `6, 14, 26, 38, 50, 74, 86, 110`
+  int quad_points = 26;  ///< `12` (icosahedron) or Lebedev `6, 14, 26, 38, 50, 74, 86, 110`
   bool random_rotation = true;
   double cutoff_tol = 1e-10;
   bool marginalize_spins = false;
@@ -486,8 +462,7 @@ struct SpinorGhfSpec {
   bool valid() const noexcept {
     const std::size_t nao = basis.num_ao();
     const std::size_t ne = system.num_electrons();
-    return nao > 0 && ne > 0 &&
-           mo_coeff_re.rank() == 2 && mo_coeff_re.dim(0) == 2 * nao && mo_coeff_re.dim(1) == ne;
+    return nao > 0 && ne > 0 && mo_coeff_re.rank() == 2 && mo_coeff_re.dim(0) == 2 * nao && mo_coeff_re.dim(1) == ne;
   }
 };
 

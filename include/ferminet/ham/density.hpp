@@ -17,8 +17,8 @@ namespace ferminet::ham {
 /// (`ferminet/density.py` + `ferminet/observables.py::DensityState`).
 struct DensityState {
   std::size_t step = 0;
-  core::Tensor<double> positions;      ///< `[num_walkers, 3]` auxiliary `r'` positions
-  std::vector<double> probabilities;   ///< `[num_walkers]` cached `p_HF(r')`
+  core::Tensor<double> positions;     ///< `[num_walkers, 3]` auxiliary `r'` positions
+  std::vector<double> probabilities;  ///< `[num_walkers]` cached `p_HF(r')`
   double move_width = 0.1;
   double last_pmove = 0.0;
 };
@@ -34,8 +34,7 @@ class DensityMatrixEvaluator {
   }
   std::size_t num_mo_alpha() const noexcept {
     const auto& sp = scf_wf_.spec();
-    if ((scf_wf_.system().nspins[0] == 0 || sp.mo_coeff_alpha.empty()) &&
-        !sp.mo_coeff_beta.empty()) {
+    if ((scf_wf_.system().nspins[0] == 0 || sp.mo_coeff_alpha.empty()) && !sp.mo_coeff_beta.empty()) {
       return sp.mo_coeff_beta.dim(1);
     }
     return sp.mo_coeff_alpha.empty() ? sp.mo_coeff_beta.dim(1) : sp.mo_coeff_alpha.dim(1);

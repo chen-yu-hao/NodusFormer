@@ -40,30 +40,20 @@ class GpuSymmetryProjectedWavefunction final : public GpuWavefunction<T> {
   std::size_t determinants() const noexcept override { return inner_->determinants(); }
 
   std::size_t num_params() const noexcept override { return inner_->num_params(); }
-  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override {
-    return inner_->param_blocks();
-  }
+  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override { return inner_->param_blocks(); }
 
   T* d_params() noexcept override { return inner_->d_params(); }
   const T* d_params() const noexcept override { return inner_->d_params(); }
 
-  void upload_params(CudaContext& ctx, const double* h_params) override {
-    inner_->upload_params(ctx, h_params);
-  }
-  void download_params(CudaContext& ctx, double* h_params) const override {
-    inner_->download_params(ctx, h_params);
-  }
+  void upload_params(CudaContext& ctx, const double* h_params) override { inner_->upload_params(ctx, h_params); }
+  void download_params(CudaContext& ctx, double* h_params) const override { inner_->download_params(ctx, h_params); }
 
   const GpuWavefunction<T>& inner() const noexcept { return *inner_; }
   GpuWavefunction<T>& inner() noexcept { return *inner_; }
   const std::vector<net::SymmetryTerm>& terms() const noexcept { return terms_; }
   const std::array<double, 3>& origin() const noexcept { return origin_; }
 
-  void eval_log_psi_batch(CudaContext& ctx,
-                          std::size_t B,
-                          const T* d_R,
-                          T* d_sign,
-                          T* d_log_abs) const override;
+  void eval_log_psi_batch(CudaContext& ctx, std::size_t B, const T* d_R, T* d_sign, T* d_log_abs) const override;
 
   void eval_jet_batch(CudaContext& ctx,
                       std::size_t B,
@@ -90,8 +80,7 @@ class GpuSymmetryProjectedWavefunction final : public GpuWavefunction<T> {
                                       const T* d_target_alpha,
                                       const T* d_target_beta,
                                       T* d_grad_params_out) const override {
-    return inner_->eval_orbitals_mse_grad_batch(ctx, B, d_R, d_target_alpha, d_target_beta,
-                                                d_grad_params_out);
+    return inner_->eval_orbitals_mse_grad_batch(ctx, B, d_R, d_target_alpha, d_target_beta, d_grad_params_out);
   }
 
  private:
@@ -175,9 +164,9 @@ class GpuSymmetryObservable {
 
  private:
   net::SymmetryObservableEvaluator cpu_obs_;
-  DeviceBuffer<double> d_unique_mats_;   ///< `[U * 9]`
-  DeviceBuffer<int> d_op_offsets_;       ///< `[n_ops + 1]` CSR offsets
-  DeviceBuffer<int> d_op_mat_indices_;   ///< `[nnz]` indices into `d_unique_mats_`
+  DeviceBuffer<double> d_unique_mats_;  ///< `[U * 9]`
+  DeviceBuffer<int> d_op_offsets_;      ///< `[n_ops + 1]` CSR offsets
+  DeviceBuffer<int> d_op_mat_indices_;  ///< `[nnz]` indices into `d_unique_mats_`
 };
 
 // =============================================================================
@@ -189,9 +178,7 @@ class GpuSymmetryObservable {
 template <typename T>
 class GpuS2Evaluator {
  public:
-  explicit GpuS2Evaluator(const SystemSpec& sys,
-                          double log_ratio_clip = 30.0,
-                          std::size_t max_swap_batch = 16384);
+  explicit GpuS2Evaluator(const SystemSpec& sys, double log_ratio_clip = 30.0, std::size_t max_swap_batch = 16384);
 
   /// Evaluate `S^2_loc` (`[B]`, optional `d_s2_out`), optionally add `spin_energy_weight * S^2_loc`
   /// into `d_add_to_energy` (`[B]`), and return batch mean `<S^2>`.

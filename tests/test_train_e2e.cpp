@@ -20,20 +20,21 @@ namespace {
 
 int g_fail = 0;
 
-#define CHECK(cond, ...)                                                 \
-  do {                                                                   \
-    if (!(cond)) {                                                       \
-      std::printf("  [FAIL] %s:%d: %s | ", __FILE__, __LINE__, #cond);   \
-      std::printf(__VA_ARGS__);                                          \
-      std::printf("\n");                                                 \
-      ++g_fail;                                                          \
-    }                                                                    \
+#define CHECK(cond, ...)                                               \
+  do {                                                                 \
+    if (!(cond)) {                                                     \
+      std::printf("  [FAIL] %s:%d: %s | ", __FILE__, __LINE__, #cond); \
+      std::printf(__VA_ARGS__);                                        \
+      std::printf("\n");                                               \
+      ++g_fail;                                                        \
+    }                                                                  \
   } while (0)
 
 double tail_mean(const std::vector<train::TrainStepStats>& h, std::size_t n) {
   n = std::min(n, h.size());
   double s = 0.0;
-  for (std::size_t i = h.size() - n; i < h.size(); ++i) s += h[i].energy;
+  for (std::size_t i = h.size() - n; i < h.size(); ++i)
+    s += h[i].energy;
   return s / static_cast<double>(n);
 }
 
@@ -68,7 +69,9 @@ train::TrainerOptions quiet_opts(std::uint64_t seed = 7) {
 }
 
 using Clock = std::chrono::steady_clock;
-double secs(Clock::time_point t0) { return std::chrono::duration<double>(Clock::now() - t0).count(); }
+double secs(Clock::time_point t0) {
+  return std::chrono::duration<double>(Clock::now() - t0).count();
+}
 
 // -----------------------------------------------------------------------------
 void test_he_spring() {
@@ -85,8 +88,8 @@ void test_he_spring() {
   const auto h = tr.run(400);
   const double e = tail_mean(h, 100);
   const double err_mha = (e - (-2.903724)) * 1e3;
-  std::printf("  He SPRING: <E>_last100 = %.6f Ha (err %.2f mHa) in %.1f s, %.1f ms/step\n", e, err_mha,
-              secs(t0), 1e3 * secs(t0) / 400.0);
+  std::printf("  He SPRING: <E>_last100 = %.6f Ha (err %.2f mHa) in %.1f s, %.1f ms/step\n", e, err_mha, secs(t0),
+              1e3 * secs(t0) / 400.0);
   CHECK(std::abs(err_mha) < 2.0, "He energy %.6f off by %.2f mHa", e, err_mha);
 }
 
@@ -168,7 +171,8 @@ void test_checkpoint_continuity() {
   std::vector<double> pb(b.wavefunction().num_params());
   b.wavefunction().get_params(pb.data());
   double max_dp = 0.0;
-  for (std::size_t i = 0; i < pa.size(); ++i) max_dp = std::max(max_dp, std::abs(pa[i] - pb[i]));
+  for (std::size_t i = 0; i < pa.size(); ++i)
+    max_dp = std::max(max_dp, std::abs(pa[i] - pb[i]));
   CHECK(max_dp == 0.0, "restored params differ by %.3e", max_dp);
   CHECK(b.current_step() == 5, "t_init = %lld (expected 5)", static_cast<long long>(b.current_step()));
   const auto next_b = b.step();
@@ -191,8 +195,7 @@ void test_checkpoint_continuity() {
   const auto cross_e0 = cross.evaluate_energy();
   CHECK(std::isfinite(cross_e0.first), "cross-restore evaluate_energy non-finite");
   const auto cross_s = cross.step();
-  CHECK(cross_s.finite && cross.current_step() == 6,
-        "cross-restore warmup step failed (step=%lld, E=%.6f)",
+  CHECK(cross_s.finite && cross.current_step() == 6, "cross-restore warmup step failed (step=%lld, E=%.6f)",
         static_cast<long long>(cross.current_step()), cross_s.energy);
 
   // Verify `reset_if_nan` refreshes healthy snapshots beyond step 0 (does not rewind to step 0!):
@@ -216,7 +219,8 @@ void test_checkpoint_continuity() {
   double diff_step0 = 0.0;
   bool all_fin = true;
   for (std::size_t i = 0; i < p_rec.size(); ++i) {
-    if (!std::isfinite(p_rec[i])) all_fin = false;
+    if (!std::isfinite(p_rec[i]))
+      all_fin = false;
     diff_step0 = std::max(diff_step0, std::abs(p_rec[i] - p_step0[i]));
   }
   CHECK(all_fin, "reset_if_nan failed to restore finite params");
@@ -334,7 +338,6 @@ void test_psiformer_modern_sampler() {
   CHECK(std::isfinite(h.back().energy) && h.back().pmove > 0.1, "psiformer smoke");
 }
 
-
 void test_hf_pretrain() {
   std::printf("=== 10. C++ STO-3G Hartree-Fock + orbital-MSE pretraining (Li) ===\n");
   auto c = small_config("li", 512, "spring");
@@ -359,8 +362,8 @@ void test_hf_pretrain() {
   train::Trainer raw(c0, quiet_opts(71));
   raw.burn_in(100);
   const auto er = raw.evaluate_energy();
-  std::printf("  E after pretrain (no VMC) = %.5f Ha (var %.3e) vs untrained %.5f Ha (var %.3e)\n",
-              e0.first, e0.second, er.first, er.second);
+  std::printf("  E after pretrain (no VMC) = %.5f Ha (var %.3e) vs untrained %.5f Ha (var %.3e)\n", e0.first, e0.second,
+              er.first, er.second);
   CHECK(e0.first < er.first - 0.5, "pretraining did not lower energy: %.5f vs %.5f", e0.first, er.first);
 }
 
@@ -386,21 +389,18 @@ void test_nodusformer_e2e() {
 
   // Verify JSON serialization round-trip preserves NodusFormer fields
   const auto c_rt = opt::FermiNetConfig::from_json(c.to_json());
-  CHECK(c_rt.network.network_type == "nodusformer" &&
-            c_rt.network.nodusformer.embed_dim == 32 &&
-            c_rt.network.nodusformer.lowrank_rank == 4 &&
-            c_rt.network.nodusformer.dense_steps == std::vector<int>{1},
+  CHECK(c_rt.network.network_type == "nodusformer" && c_rt.network.nodusformer.embed_dim == 32 &&
+            c_rt.network.nodusformer.lowrank_rank == 4 && c_rt.network.nodusformer.dense_steps == std::vector<int>{1},
         "NodusFormer JSON round-trip mismatch");
 
   train::Trainer tr(c_rt, quiet_opts(81));
   tr.initialize();
   const auto ph = tr.pretrain();
-  CHECK(!ph.losses.empty() && ph.losses.back() < ph.losses.front(),
-        "NodusFormer CPU pretrain loss did not decrease");
+  CHECK(!ph.losses.empty() && ph.losses.back() < ph.losses.front(), "NodusFormer CPU pretrain loss did not decrease");
   tr.burn_in(20);
   const auto hk = tr.run(5);
-  std::printf("  NodusFormer/KFAC: E = %.5f Ha, pmove = %.3f (pretrain %.3e -> %.3e)\n",
-              hk.back().energy, hk.back().pmove, ph.losses.front(), ph.losses.back());
+  std::printf("  NodusFormer/KFAC: E = %.5f Ha, pmove = %.3f (pretrain %.3e -> %.3e)\n", hk.back().energy,
+              hk.back().pmove, ph.losses.front(), ph.losses.back());
   CHECK(std::isfinite(hk.back().energy), "NodusFormer KFAC non-finite");
 
   auto cs = c_rt;
@@ -437,8 +437,8 @@ void test_nodusformer_e2e() {
   train::Trainer tr_r4(cr4, quiet_opts(84));
   tr_r4.initialize();
   const auto hr4 = tr_r4.run(5);
-  std::printf("  NodusFormer/RES: H=1 E = %.5f Ha | H=4 (restored) E = %.5f Ha\n",
-              hr1.back().energy, hr4.back().energy);
+  std::printf("  NodusFormer/RES: H=1 E = %.5f Ha | H=4 (restored) E = %.5f Ha\n", hr1.back().energy,
+              hr4.back().energy);
   CHECK(std::isfinite(hr4.back().energy), "NodusFormer RES (H=4) non-finite");
   std::filesystem::remove_all(cr1.log.save_path);
 }
@@ -486,12 +486,14 @@ void test_res_checkpoint_equivalence() {
       std::vector<double> f2(B, 0.0);
       eval.eval_d2_log_psi(theta.data(), d1, v2.data(), f2.data(), nullptr);
       double f2_bar = 0.0;
-      for (double v : f2) f2_bar += v / static_cast<double>(B);
+      for (double v : f2)
+        f2_bar += v / static_cast<double>(B);
       std::vector<double> g_ref(P, 0.0);
       for (std::size_t b = 0; b < B; ++b) {
         const double wb = (f2[b] - f2_bar) / static_cast<double>(B);
         const double* Ob = O_all.matrix_view().row_ptr(b);
-        for (std::size_t j = 0; j < P; ++j) g_ref[j] += wb * Ob[j];
+        for (std::size_t j = 0; j < P; ++j)
+          g_ref[j] += wb * Ob[j];
       }
       double max_err = 0.0, ref_inf = 0.0;
       for (std::size_t j = 0; j < P; ++j) {
@@ -499,15 +501,15 @@ void test_res_checkpoint_equivalence() {
         ref_inf = std::max(ref_inf, std::abs(g_ref[j]));
       }
       const double rel_err = max_err / std::max(ref_inf, 1.0e-12);
-      std::printf("  [%s VJP %s] B=%zu P=%zu rel_err=%.2e\n",
-                  label, self_curv ? "Self2pt" : "Polar4pt", B, P, rel_err);
-      CHECK(ref_inf > 1.0e-8 && rel_err < 2.0e-4, "%s (%s) VJP mismatch rel_err=%.3e",
-            label, self_curv ? "Self2pt" : "Polar4pt", rel_err);
+      std::printf("  [%s VJP %s] B=%zu P=%zu rel_err=%.2e\n", label, self_curv ? "Self2pt" : "Polar4pt", B, P, rel_err);
+      CHECK(ref_inf > 1.0e-8 && rel_err < 2.0e-4, "%s (%s) VJP mismatch rel_err=%.3e", label,
+            self_curv ? "Self2pt" : "Polar4pt", rel_err);
 
       std::vector<double> theta_after(P, 0.0);
       wf.get_params(theta_after.data());
       double restore_err = 0.0;
-      for (std::size_t j = 0; j < P; ++j) restore_err = std::max(restore_err, std::abs(theta_after[j] - theta[j]));
+      for (std::size_t j = 0; j < P; ++j)
+        restore_err = std::max(restore_err, std::abs(theta_after[j] - theta[j]));
       CHECK(restore_err == 0.0, "%s eval_full_batch_d2_vjp altered wf params by %.3e", label, restore_err);
     }
   };
@@ -538,12 +540,10 @@ void test_res_checkpoint_equivalence() {
   }
 
   // 12b. Strict uninterrupted vs checkpoint-resumed `Trainer` equivalence for RES (H=1 and H=4):
-  auto run_res_ckpt_equiv = [](std::size_t ring_slots, std::int64_t n1, std::int64_t n2,
-                               int eig_every, std::uint64_t seed) {
+  auto run_res_ckpt_equiv = [](std::size_t ring_slots, std::int64_t n1, std::int64_t n2, int eig_every,
+                               std::uint64_t seed) {
     const std::string dir =
-        (std::filesystem::temp_directory_path() /
-         ("ferminet_e2e_res_ckpt_H" + std::to_string(ring_slots)))
-            .string();
+        (std::filesystem::temp_directory_path() / ("ferminet_e2e_res_ckpt_H" + std::to_string(ring_slots))).string();
     std::filesystem::remove_all(dir);
 
     auto c = small_config("he", 32, "res");
@@ -554,7 +554,8 @@ void test_res_checkpoint_equivalence() {
     c.mcmc.adapt_frequency = 100;  // keep fixed move width during short equivalence window
     opt::presets::apply_res_preset(c, /*ring_slots=*/ring_slots, /*subsample_size=*/8,
                                    /*rnc_order=*/2, /*ck_ekfac=*/true);
-    c.optim.res.cov_ema_decay = 1.0e-30;  // strictly in (0, 1] with 1 + 1e-30 == 1 in FP64 -> exact single-step marginal
+    c.optim.res.cov_ema_decay =
+        1.0e-30;  // strictly in (0, 1] with 1 + 1e-30 == 1 in FP64 -> exact single-step marginal
     c.optim.res.cov_update_every = 1;
     c.optim.res.eig_update_every = eig_every;
     c.optim.res.cov_warmup_steps = 0;
@@ -589,8 +590,8 @@ void test_res_checkpoint_equivalence() {
     c_res.log.restore_path = dir;
     train::Trainer tr_p2(c_res, opts);
     tr_p2.initialize();
-    CHECK(tr_p2.current_step() == n1, "RES H=%zu restored step=%lld (expected %lld)",
-          ring_slots, static_cast<long long>(tr_p2.current_step()), static_cast<long long>(n1));
+    CHECK(tr_p2.current_step() == n1, "RES H=%zu restored step=%lld (expected %lld)", ring_slots,
+          static_cast<long long>(tr_p2.current_step()), static_cast<long long>(n1));
     std::vector<double> p_restored(tr_p2.wavefunction().num_params());
     tr_p2.wavefunction().get_params(p_restored.data());
     double max_restore_dp = 0.0;
@@ -601,16 +602,15 @@ void test_res_checkpoint_equivalence() {
 
     const auto h_p2 = tr_p2.run(n2);
     CHECK(tr_p2.current_step() == tr_unint.current_step() && tr_p2.current_step() == n1 + n2,
-          "RES H=%zu final step mismatch: resumed=%lld vs uninterrupted=%lld",
-          ring_slots, static_cast<long long>(tr_p2.current_step()),
-          static_cast<long long>(tr_unint.current_step()));
+          "RES H=%zu final step mismatch: resumed=%lld vs uninterrupted=%lld", ring_slots,
+          static_cast<long long>(tr_p2.current_step()), static_cast<long long>(tr_unint.current_step()));
 
     double max_e_diff = 0.0, max_sn_diff = 0.0, max_d2_diff = 0.0;
     for (std::int64_t k = 0; k < n2; ++k) {
       const auto& ref = h_unint[static_cast<std::size_t>(n1 + k)];
       const auto& res = h_p2[static_cast<std::size_t>(k)];
-      CHECK(res.step == ref.step && res.finite, "RES H=%zu step=%lld mismatch or non-finite",
-            ring_slots, static_cast<long long>(ref.step));
+      CHECK(res.step == ref.step && res.finite, "RES H=%zu step=%lld mismatch or non-finite", ring_slots,
+            static_cast<long long>(ref.step));
       max_e_diff = std::max(max_e_diff, std::abs(res.energy - ref.energy));
       max_sn_diff = std::max(max_sn_diff, std::abs(res.opt.step_norm - ref.opt.step_norm));
       max_d2_diff = std::max(max_d2_diff, std::abs(res.opt.rnc.d2_norm_sq - ref.opt.rnc.d2_norm_sq));
@@ -625,11 +625,11 @@ void test_res_checkpoint_equivalence() {
       max_p_diff = std::max(max_p_diff, std::abs(p_unint[j] - p_resumed[j]));
     }
     std::printf("  [Trainer RES H=%zu N1=%lld+N2=%lld] max_dP=%.2e | max_dE=%.2e | max_dStepNorm=%.2e | max_dD2=%.2e\n",
-                ring_slots, static_cast<long long>(n1), static_cast<long long>(n2),
-                max_p_diff, max_e_diff, max_sn_diff, max_d2_diff);
+                ring_slots, static_cast<long long>(n1), static_cast<long long>(n2), max_p_diff, max_e_diff, max_sn_diff,
+                max_d2_diff);
     CHECK(max_p_diff < 1.0e-10 && max_e_diff < 1.0e-10 && max_sn_diff < 1.0e-10 && max_d2_diff < 1.0e-10,
-          "RES H=%zu uninterrupted vs resumed mismatch (dP=%.3e, dE=%.3e, dSN=%.3e, dD2=%.3e)",
-          ring_slots, max_p_diff, max_e_diff, max_sn_diff, max_d2_diff);
+          "RES H=%zu uninterrupted vs resumed mismatch (dP=%.3e, dE=%.3e, dSN=%.3e, dD2=%.3e)", ring_slots, max_p_diff,
+          max_e_diff, max_sn_diff, max_d2_diff);
     std::filesystem::remove_all(dir);
   };
 
@@ -759,8 +759,8 @@ void test_audit_remediation_e2e() {
       train::Trainer tr(make_spinor_cfg(ok_opt), opts);
       tr.initialize();
       auto hist = tr.run(2);
-      CHECK(hist.size() == 2 && hist[0].finite && hist[1].finite,
-            "P1.1e: spinor + %s completes 2 finite steps", ok_opt.c_str());
+      CHECK(hist.size() == 2 && hist[0].finite && hist[1].finite, "P1.1e: spinor + %s completes 2 finite steps",
+            ok_opt.c_str());
     }
 
     // Non-spinor SMC + kfac & ekspring:
@@ -782,8 +782,8 @@ void test_audit_remediation_e2e() {
       train::Trainer tr(cfg, opts);
       tr.initialize();
       auto hist = tr.run(2);
-      CHECK(hist.size() == 2 && hist[0].finite && hist[1].finite,
-            "P1.1e: SMC + %s completes 2 finite steps", smc_opt.c_str());
+      CHECK(hist.size() == 2 && hist[0].finite && hist[1].finite, "P1.1e: SMC + %s completes 2 finite steps",
+            smc_opt.c_str());
     }
   }
 }
@@ -795,15 +795,23 @@ int main(int argc, char** argv) {
   std::printf("ferminet_cpp end-to-end training tests (threads = %d)\n", core::max_threads());
   const std::string only = (argc > 1) ? argv[1] : "";
   const std::vector<std::pair<std::string, std::function<void()>>> tests = {
-      {"he_spring", test_he_spring}, {"he_kfac", test_he_kfac},       {"li", test_li_spring},
-      {"c_ccecp", test_c_ccecp},     {"ckpt", test_checkpoint_continuity},
-      {"excited", test_excited_ensemble}, {"wqmc", test_wqmc},       {"anchors", test_anchors},
-      {"psiformer", test_psiformer_modern_sampler}, {"pretrain", test_hf_pretrain},
-      {"nodusformer", test_nodusformer_e2e}, {"res_ckpt", test_res_checkpoint_equivalence},
+      {"he_spring", test_he_spring},
+      {"he_kfac", test_he_kfac},
+      {"li", test_li_spring},
+      {"c_ccecp", test_c_ccecp},
+      {"ckpt", test_checkpoint_continuity},
+      {"excited", test_excited_ensemble},
+      {"wqmc", test_wqmc},
+      {"anchors", test_anchors},
+      {"psiformer", test_psiformer_modern_sampler},
+      {"pretrain", test_hf_pretrain},
+      {"nodusformer", test_nodusformer_e2e},
+      {"res_ckpt", test_res_checkpoint_equivalence},
       {"audit_1b", test_audit_remediation_e2e}};
   const auto t0 = Clock::now();
   for (const auto& [name, fn] : tests) {
-    if (!only.empty() && only != name) continue;
+    if (!only.empty() && only != name)
+      continue;
     try {
       fn();
     } catch (const std::exception& e) {
@@ -811,7 +819,7 @@ int main(int argc, char** argv) {
       ++g_fail;
     }
   }
-  std::printf("==== %s (%d failures, %.1f s) ====\n", g_fail == 0 ? "ALL E2E TESTS PASSED" : "E2E FAILURES",
-              g_fail, secs(t0));
+  std::printf("==== %s (%d failures, %.1f s) ====\n", g_fail == 0 ? "ALL E2E TESTS PASSED" : "E2E FAILURES", g_fail,
+              secs(t0));
   return g_fail == 0 ? 0 : 1;
 }

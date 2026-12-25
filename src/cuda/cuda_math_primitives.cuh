@@ -30,7 +30,8 @@ __device__ __forceinline__ T warp_max(T val) noexcept {
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) {
     const T other = __shfl_xor_sync(kFullWarpMask, val, offset);
-    if (other > val) val = other;
+    if (other > val)
+      val = other;
   }
   return val;
 }
@@ -52,7 +53,8 @@ __device__ __forceinline__ T block_sum(T val, T* smem_warps) noexcept {
   T out = (tid < nwarps) ? smem_warps[tid] : T(0);
   if (wid == 0u) {
     out = warp_sum(out);
-    if (lane == 0u) smem_warps[0] = out;
+    if (lane == 0u)
+      smem_warps[0] = out;
   }
   __syncthreads();
   return smem_warps[0];
@@ -63,22 +65,19 @@ __device__ __forceinline__ T block_sum(T val, T* smem_warps) noexcept {
 // =============================================================================
 
 template <typename T, bool CoreRbf>
-__device__ __forceinline__ void eval_rbf_single(
-    int k, T u, T& val, T* d1_out = nullptr, T* d2_out = nullptr) noexcept {
+__device__ __forceinline__ void eval_rbf_single(int k, T u, T& val, T* d1_out = nullptr, T* d2_out = nullptr) noexcept {
   ferminet::net::eval_rbf_single_hd<T, CoreRbf>(k, u, val, d1_out, d2_out);
 }
 
 /// Smooth `s(r) = log1p(r) / r` with 1st/2nd radial derivatives (Taylor series for `r < 1e-4`).
-__device__ __forceinline__ void eval_rescale_1e(
-    double r, double& s, double& ds, double& d2s) noexcept {
+__device__ __forceinline__ void eval_rescale_1e(double r, double& s, double& ds, double& d2s) noexcept {
   if (r < 1.0e-4) {
     const double r2 = r * r;
     const double r3 = r2 * r;
     const double r4 = r2 * r2;
     const double r5 = r4 * r;
     const double r6 = r3 * r3;
-    s = 1.0 - 0.5 * r + (1.0 / 3.0) * r2 - 0.25 * r3 + 0.2 * r4 - (1.0 / 6.0) * r5 +
-        (1.0 / 7.0) * r6;
+    s = 1.0 - 0.5 * r + (1.0 / 3.0) * r2 - 0.25 * r3 + 0.2 * r4 - (1.0 / 6.0) * r5 + (1.0 / 7.0) * r6;
     ds = -0.5 + (2.0 / 3.0) * r - 0.75 * r2 + 0.8 * r3 - (5.0 / 6.0) * r4 + (6.0 / 7.0) * r5;
     d2s = (2.0 / 3.0) - 1.5 * r + 2.4 * r2 - (10.0 / 3.0) * r3 + (30.0 / 7.0) * r4;
   } else {
@@ -92,8 +91,7 @@ __device__ __forceinline__ void eval_rescale_1e(
 }
 
 /// Primal ZORA 1e features for one `(electron, atom)` pair: `[log1p(z*r), u_x*g, u_y*g, u_z*g]`.
-__device__ __forceinline__ void eval_zora_1e(
-    double z, double r, const double u_val[3], double out_4[4]) noexcept {
+__device__ __forceinline__ void eval_zora_1e(double z, double r, const double u_val[3], double out_4[4]) noexcept {
   const double zr = z * r;
   const double g = z / (1.0 + zr);
   out_4[0] = log1p(zr);
@@ -134,8 +132,7 @@ __device__ __forceinline__ void eval_zora_1e_5p(double z,
     feat_5x4[1][1 + a] = gu0 * g + u_val[a] * gg0;
     feat_5x4[2][1 + a] = gu1 * g + u_val[a] * gg1;
     feat_5x4[3][1 + a] = gu2 * g + u_val[a] * gg2;
-    feat_5x4[4][1 + a] =
-        u_lap[a] * g + u_val[a] * lap_g + 2.0 * (gu0 * gg0 + gu1 * gg1 + gu2 * gg2);
+    feat_5x4[4][1 + a] = u_lap[a] * g + u_val[a] * lap_g + 2.0 * (gu0 * gg0 + gu1 * gg1 + gu2 * gg2);
   }
 }
 

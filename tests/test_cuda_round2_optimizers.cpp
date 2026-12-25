@@ -34,12 +34,12 @@ namespace fopt = ferminet::opt;
 
 int g_fail = 0;
 
-#define CHECK(cond, msg)                                                                   \
-  do {                                                                                     \
-    if (!(cond)) {                                                                         \
-      std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));               \
-      ++g_fail;                                                                            \
-    }                                                                                      \
+#define CHECK(cond, msg)                                                     \
+  do {                                                                       \
+    if (!(cond)) {                                                           \
+      std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); \
+      ++g_fail;                                                              \
+    }                                                                        \
   } while (0)
 
 int pick_gpu_id() {
@@ -222,17 +222,20 @@ void test_r1_history_and_gauge_lock(int gpu_id) {
   std::mt19937_64 rng(20260401ULL);
   std::normal_distribution<double> nd(0.0, 1.0);
 
-  auto make_step_data = [&](std::vector<double>& h_O, std::vector<double>& h_g,
-                            std::vector<double>& h_A, std::vector<double>& h_G,
-                            std::vector<double>& h_D) {
+  auto make_step_data = [&](std::vector<double>& h_O, std::vector<double>& h_g, std::vector<double>& h_A,
+                            std::vector<double>& h_G, std::vector<double>& h_D) {
     h_O.resize(r * P);
     h_g.resize(P);
-    for (double& x : h_O) x = nd(rng);
-    for (double& x : h_g) x = 0.2 * nd(rng);
+    for (double& x : h_O)
+      x = nd(rng);
+    for (double& x : h_g)
+      x = 0.2 * nd(rng);
     // Symmetric SPD covariances `A [7, 7]` and `G [4, 4]` + positive diagonal `D [8]`:
     std::vector<double> rawA(B_kfac * 7), rawG(B_kfac * 4);
-    for (double& x : rawA) x = nd(rng);
-    for (double& x : rawG) x = nd(rng);
+    for (double& x : rawA)
+      x = nd(rng);
+    for (double& x : rawG)
+      x = nd(rng);
     h_A.assign(7 * 7, 0.0);
     h_G.assign(4 * 4, 0.0);
     for (std::size_t b = 0; b < B_kfac; ++b) {
@@ -243,8 +246,10 @@ void test_r1_history_and_gauge_lock(int gpu_id) {
         for (std::size_t j = 0; j < 4; ++j)
           h_G[i * 4 + j] += rawG[b * 4 + i] * rawG[b * 4 + j] / static_cast<double>(B_kfac);
     }
-    for (std::size_t i = 0; i < 7; ++i) h_A[i * 7 + i] += 0.1;
-    for (std::size_t i = 0; i < 4; ++i) h_G[i * 4 + i] += 0.1;
+    for (std::size_t i = 0; i < 7; ++i)
+      h_A[i * 7 + i] += 0.1;
+    for (std::size_t i = 0; i < 4; ++i)
+      h_G[i * 4 + i] += 0.1;
     h_D.assign(8, 0.0);
     for (std::size_t i = 0; i < 8; ++i) {
       const double v = nd(rng);
@@ -279,7 +284,8 @@ void test_r1_history_and_gauge_lock(int gpu_id) {
   // 2b. Exact H=1, gauge=0 parity vs baseline (history_len=0, gauge=0):
   {
     std::vector<double> p0(P);
-    for (double& x : p0) x = 0.3 * nd(rng);
+    for (double& x : p0)
+      x = 0.3 * nd(rng);
 
     DeviceBuffer<double> d_p_base, d_p_h1, d_O, d_g, d_A, d_G, d_D;
     d_p_base.upload(p0.data(), P, ctx.stream());
@@ -304,10 +310,10 @@ void test_r1_history_and_gauge_lock(int gpu_id) {
       kin[1].d_diag = d_D.data();
       kin[1].batch_scale = 1.0;
 
-      const auto st0 = opt_base.step_from_subsample(ctx, d_p_base.data(), d_g.data(),
-                                                    d_O.matrix_view(r, P), kin, B_kfac, -2.5, 0.1);
-      const auto st1 = opt_h1.step_from_subsample(ctx, d_p_h1.data(), d_g.data(),
-                                                  d_O.matrix_view(r, P), kin, B_kfac, -2.5, 0.1);
+      const auto st0 =
+          opt_base.step_from_subsample(ctx, d_p_base.data(), d_g.data(), d_O.matrix_view(r, P), kin, B_kfac, -2.5, 0.1);
+      const auto st1 =
+          opt_h1.step_from_subsample(ctx, d_p_h1.data(), d_g.data(), d_O.matrix_view(r, P), kin, B_kfac, -2.5, 0.1);
       CHECK(st1.r2_history_slots == 1, "H=1 reports r2_history_slots == 1");
       CHECK(std::abs(st0.step_norm - st1.step_norm) < 1e-11, "H=1 step_norm exact parity vs baseline");
     }
@@ -317,7 +323,8 @@ void test_r1_history_and_gauge_lock(int gpu_id) {
     d_p_h1.download(out_h1.data(), P, ctx.stream());
     ctx.synchronize();
     double max_diff = 0.0;
-    for (std::size_t j = 0; j < P; ++j) max_diff = std::max(max_diff, std::abs(out_base[j] - out_h1[j]));
+    for (std::size_t j = 0; j < P; ++j)
+      max_diff = std::max(max_diff, std::abs(out_base[j] - out_h1[j]));
     CHECK(max_diff < 1e-11, "H=1, gauge=0 parameter parity vs baseline < 1e-11");
   }
 
@@ -339,11 +346,14 @@ void test_r1_history_and_gauge_lock(int gpu_id) {
       d_D.upload(h_D.data(), h_D.size(), ctx.stream());
 
       std::vector<GpuKfacBlockInput<double>> kin(2);
-      kin[0].d_A = d_A.data(); kin[0].d_G = d_G.data(); kin[0].batch_scale = 1.0;
-      kin[1].d_diag = d_D.data(); kin[1].batch_scale = 1.0;
+      kin[0].d_A = d_A.data();
+      kin[0].d_G = d_G.data();
+      kin[0].batch_scale = 1.0;
+      kin[1].d_diag = d_D.data();
+      kin[1].batch_scale = 1.0;
 
-      const auto st = opt_h4.step_from_subsample(ctx, d_p.data(), d_g.data(),
-                                                 d_O.matrix_view(r, P), kin, B_kfac, -2.5, 0.1);
+      const auto st =
+          opt_h4.step_from_subsample(ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, B_kfac, -2.5, 0.1);
       CHECK(!st.nan_rolled_back && std::isfinite(st.step_norm), "H=4 step finite");
       seen_slots.push_back(st.r2_history_slots);
     }
@@ -363,7 +373,8 @@ void test_r1_history_and_gauge_lock(int gpu_id) {
     make_step_data(h_O, h_g, h_A, h_G, h_D);
     // Add strong non-zero mean score `mu_true` to every row of `O` and align gradient along `mu_true`:
     std::vector<double> mu_true(P, 0.0);
-    for (std::size_t j = 0; j < P; ++j) mu_true[j] = ((j % 2 == 0) ? 1.5 : -1.0);
+    for (std::size_t j = 0; j < P; ++j)
+      mu_true[j] = ((j % 2 == 0) ? 1.5 : -1.0);
     for (std::size_t i = 0; i < r; ++i) {
       for (std::size_t j = 0; j < P; ++j) {
         h_O[i * P + j] = 0.05 * h_O[i * P + j] + mu_true[j];
@@ -372,9 +383,11 @@ void test_r1_history_and_gauge_lock(int gpu_id) {
     // Compute exact subsample mean `mu_O`:
     std::vector<double> mu_O(P, 0.0);
     for (std::size_t i = 0; i < r; ++i)
-      for (std::size_t j = 0; j < P; ++j) mu_O[j] += h_O[i * P + j] / static_cast<double>(r);
+      for (std::size_t j = 0; j < P; ++j)
+        mu_O[j] += h_O[i * P + j] / static_cast<double>(r);
     // Gradient = `mu_O` + orthogonal perturbation:
-    for (std::size_t j = 0; j < P; ++j) h_g[j] = mu_O[j] + 0.1 * h_g[j];
+    for (std::size_t j = 0; j < P; ++j)
+      h_g[j] = mu_O[j] + 0.1 * h_g[j];
 
     std::vector<double> p0(P, 0.0);
     DeviceBuffer<double> d_p0, d_p1, d_O, d_g, d_A, d_G, d_D;
@@ -387,8 +400,11 @@ void test_r1_history_and_gauge_lock(int gpu_id) {
     d_D.upload(h_D.data(), h_D.size(), ctx.stream());
 
     std::vector<GpuKfacBlockInput<double>> kin(2);
-    kin[0].d_A = d_A.data(); kin[0].d_G = d_G.data(); kin[0].batch_scale = 1.0;
-    kin[1].d_diag = d_D.data(); kin[1].batch_scale = 1.0;
+    kin[0].d_A = d_A.data();
+    kin[0].d_G = d_G.data();
+    kin[0].batch_scale = 1.0;
+    kin[1].d_diag = d_D.data();
+    kin[1].batch_scale = 1.0;
 
     auto c0 = make_ek_cfg(0, 0.0, 10);
     c0.norm_anneal.nc_init = 10.0;  // Disable trust-region clipping so raw gauge projection is clear
@@ -412,8 +428,7 @@ void test_r1_history_and_gauge_lock(int gpu_id) {
       dot1 += mu_O[j] * out1[j];
     }
     CHECK(std::abs(dot0) > 1e-4, "unlocked step has non-trivial mean-score component");
-    CHECK(std::abs(dot1) < 0.05 * std::abs(dot0),
-          "rank-1 gauge lock suppresses |<mu_O, delta_theta>| by >20x");
+    CHECK(std::abs(dot1) < 0.05 * std::abs(dot0), "rank-1 gauge lock suppresses |<mu_O, delta_theta>| by >20x");
   }
 
   // 2e. History + Gauge Lock + PS-Clip + Geodesic Guard compatibility:
@@ -436,7 +451,8 @@ void test_r1_history_and_gauge_lock(int gpu_id) {
     std::vector<double> h_O_fixed(r * P), h_g, h_A, h_G, h_D;
     make_step_data(h_O_fixed, h_g, h_A, h_G, h_D);
     // Inject 1 huge outlier row into h_O_fixed[0]:
-    for (std::size_t j = 0; j < P; ++j) h_O_fixed[j] *= 25.0;
+    for (std::size_t j = 0; j < P; ++j)
+      h_O_fixed[j] *= 25.0;
     std::vector<double> h_el_sub(r, -2.5);
     h_el_sub[0] = -150.0;  // outlier energy
 
@@ -448,35 +464,37 @@ void test_r1_history_and_gauge_lock(int gpu_id) {
     d_el_sub.upload(h_el_sub.data(), r, ctx.stream());
 
     std::vector<GpuKfacBlockInput<double>> kin(2);
-    kin[0].d_A = d_A.data(); kin[0].d_G = d_G.data(); kin[0].batch_scale = 1.0;
-    kin[1].d_diag = d_D.data(); kin[1].batch_scale = 1.0;
+    kin[0].d_A = d_A.data();
+    kin[0].d_G = d_G.data();
+    kin[0].batch_scale = 1.0;
+    kin[1].d_diag = d_D.data();
+    kin[1].batch_scale = 1.0;
 
     GpuLogPsiAtParamsFn<double> sub_lp_fn = [&](CudaContext& c, const double* d_par, double* d_lp_out) {
       std::vector<double> hp(P);
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), d_par, P * sizeof(double),
-                                          cudaMemcpyDeviceToHost, c.stream()));
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), d_par, P * sizeof(double), cudaMemcpyDeviceToHost, c.stream()));
       c.synchronize();
       double p2 = 0.0;
-      for (double v : hp) p2 += v * v;
+      for (double v : hp)
+        p2 += v * v;
       std::vector<double> h_lp(r, 0.0);
       for (std::size_t i = 0; i < r; ++i) {
         double dot = 0.0;
-        for (std::size_t j = 0; j < P; ++j) dot += h_O_fixed[i * P + j] * hp[j];
+        for (std::size_t j = 0; j < P; ++j)
+          dot += h_O_fixed[i * P + j] * hp[j];
         h_lp[i] = dot + 0.005 * p2;
       }
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_lp_out, h_lp.data(), r * sizeof(double),
-                                          cudaMemcpyHostToDevice, c.stream()));
+      FERMINET_CUDA_CHECK(
+          cudaMemcpyAsync(d_lp_out, h_lp.data(), r * sizeof(double), cudaMemcpyHostToDevice, c.stream()));
     };
 
     EkSpringStepHooks<double> hooks{};
     hooks.d_sub_local_energy = d_el_sub.data();
 
     for (int s = 0; s < 3; ++s) {
-      const auto st = opt_g.step_from_subsample(ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P),
-                                                kin, B_kfac, -2.5, 0.1, false, {}, 0, {},
-                                                sub_lp_fn, hooks);
-      CHECK(!st.nan_rolled_back && std::isfinite(st.step_norm),
-            "History+Gauge+PS-Clip+Geodesic step finite");
+      const auto st = opt_g.step_from_subsample(ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, B_kfac, -2.5,
+                                                0.1, false, {}, 0, {}, sub_lp_fn, hooks);
+      CHECK(!st.nan_rolled_back && std::isfinite(st.step_norm), "History+Gauge+PS-Clip+Geodesic step finite");
       CHECK(st.ps_clip_ess_ratio < 0.99, "PS-Clip downweights outlier row inside #R1 path");
       if (s >= 1) {
         CHECK(st.rnc.ess > 0.5 && std::isfinite(st.rnc.defect),
@@ -515,8 +533,7 @@ void test_r2_pt_tempering(int gpu_id) {
 
     auto lp_fn = [](CudaContext& c, std::size_t n, const double* d_R, double* d_s, double* d_la) {
       std::vector<double> h_R(n * 3);
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_R.data(), d_R, n * 3 * sizeof(double),
-                                          cudaMemcpyDeviceToHost, c.stream()));
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_R.data(), d_R, n * 3 * sizeof(double), cudaMemcpyDeviceToHost, c.stream()));
       c.synchronize();
       std::vector<double> h_s(n, 1.0), h_la(n, 0.0);
       for (std::size_t b = 0; b < n; ++b) {
@@ -527,11 +544,9 @@ void test_r2_pt_tempering(int gpu_id) {
       FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_la, h_la.data(), n * sizeof(double), cudaMemcpyHostToDevice, c.stream()));
     };
 
-    auto vg_fn = [](CudaContext& c, std::size_t n, const double* d_R, double* d_s, double* d_la,
-                    double* d_g) {
+    auto vg_fn = [](CudaContext& c, std::size_t n, const double* d_R, double* d_s, double* d_la, double* d_g) {
       std::vector<double> h_R(n * 3);
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_R.data(), d_R, n * 3 * sizeof(double),
-                                          cudaMemcpyDeviceToHost, c.stream()));
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_R.data(), d_R, n * 3 * sizeof(double), cudaMemcpyDeviceToHost, c.stream()));
       c.synchronize();
       std::vector<double> h_s(n, 1.0), h_la(n, 0.0), h_g(n * 3, 0.0);
       for (std::size_t b = 0; b < n; ++b) {
@@ -546,8 +561,8 @@ void test_r2_pt_tempering(int gpu_id) {
       FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_g, h_g.data(), n * 3 * sizeof(double), cudaMemcpyHostToDevice, c.stream()));
     };
 
-    const std::vector<vmc::SamplerKernel> kernels = {
-        vmc::SamplerKernel::kRwmh, vmc::SamplerKernel::kUnrMala, vmc::SamplerKernel::kUnrGhmc};
+    const std::vector<vmc::SamplerKernel> kernels = {vmc::SamplerKernel::kRwmh, vmc::SamplerKernel::kUnrMala,
+                                                     vmc::SamplerKernel::kUnrGhmc};
     for (vmc::SamplerKernel k : kernels) {
       vmc::SamplerConfig scfg{};
       scfg.kernel = k;
@@ -562,7 +577,8 @@ void test_r2_pt_tempering(int gpu_id) {
       std::mt19937_64 rng(4242ULL + static_cast<std::uint64_t>(k));
       std::normal_distribution<double> nd(0.0, 1.0);
       std::vector<double> h_R(B * 3);
-      for (double& v : h_R) v = nd(rng);
+      for (double& v : h_R)
+        v = nd(rng);
       DeviceBuffer<double> d_R;
       d_R.upload(h_R.data(), B * 3, ctx.stream());
 
@@ -571,8 +587,7 @@ void test_r2_pt_tempering(int gpu_id) {
       int n_acc = 0;
       for (int sw = 0; sw < 40; ++sw) {
         sampler.step(ctx, B, d_R.data(), st, lp_fn, {}, 777ULL, static_cast<std::uint64_t>(sw),
-                     /*should_adapt=*/false, /*reuse_cached_psi=*/(sw > 0), vg_fn, {}, 2.0,
-                     d_alphas.data());
+                     /*should_adapt=*/false, /*reuse_cached_psi=*/(sw > 0), vg_fn, {}, 2.0, d_alphas.data());
         if (sw >= 25) {
           d_R.download(h_R.data(), B * 3, ctx.stream());
           ctx.synchronize();
@@ -580,8 +595,7 @@ void test_r2_pt_tempering(int gpu_id) {
             double s2 = 0.0;
             for (std::size_t m = 0; m < M; ++m) {
               const std::size_t b = ell * M + m;
-              s2 += h_R[3 * b] * h_R[3 * b] + h_R[3 * b + 1] * h_R[3 * b + 1] +
-                    h_R[3 * b + 2] * h_R[3 * b + 2];
+              s2 += h_R[3 * b] * h_R[3 * b] + h_R[3 * b + 1] * h_R[3 * b + 1] + h_R[3 * b + 2] * h_R[3 * b + 2];
             }
             r2_acc[ell] += s2 / static_cast<double>(M);
           }
@@ -625,16 +639,15 @@ void test_r2_pt_tempering(int gpu_id) {
     d_mom.upload(h_mom.data(), h_mom.size(), ctx.stream());
 
     // Equal temperatures -> log_acc == 0 -> 100% acceptance!
-    const auto sw_eq = detail::pt_replica_exchange_cuda<double>(
-        ctx, B, D, L, eq_alphas, /*parity=*/0, /*shift_k=*/5, 12345ULL, 1ULL, d_R.data(), d_s.data(),
-        d_la.data(), d_g.data(), d_lp.data(), d_mom.data());
-    CHECK(sw_eq.attempted == 64 && sw_eq.accepted == 64,
-          "equal-temperature PT replica exchange accepts 100% of pairs");
+    const auto sw_eq = detail::pt_replica_exchange_cuda<double>(ctx, B, D, L, eq_alphas, /*parity=*/0, /*shift_k=*/5,
+                                                                12345ULL, 1ULL, d_R.data(), d_s.data(), d_la.data(),
+                                                                d_g.data(), d_lp.data(), d_mom.data());
+    CHECK(sw_eq.attempted == 64 && sw_eq.accepted == 64, "equal-temperature PT replica exchange accepts 100% of pairs");
 
     // Ladder temperatures -> partial acceptance + strict 1-to-1 cache consistency:
-    const auto sw_lad = detail::pt_replica_exchange_cuda<double>(
-        ctx, B, D, L, ladder_alphas, /*parity=*/1, /*shift_k=*/7, 54321ULL, 2ULL, d_R.data(),
-        d_s.data(), d_la.data(), d_g.data(), d_lp.data(), d_mom.data());
+    const auto sw_lad = detail::pt_replica_exchange_cuda<double>(ctx, B, D, L, ladder_alphas, /*parity=*/1,
+                                                                 /*shift_k=*/7, 54321ULL, 2ULL, d_R.data(), d_s.data(),
+                                                                 d_la.data(), d_g.data(), d_lp.data(), d_mom.data());
     CHECK(sw_lad.attempted == 32 && sw_lad.accepted > 5 && sw_lad.accepted < 32,
           "odd-parity ladder swaps achieve balanced partial acceptance");
 
@@ -651,11 +664,15 @@ void test_r2_pt_tempering(int gpu_id) {
     for (std::size_t b = 0; b < B; ++b) {
       const std::size_t orig_b = static_cast<std::size_t>(std::llround(h_R[b * D + 0]));
       const double exp_la = -0.05 * static_cast<double>(orig_b % 32) - 0.001 * static_cast<double>(orig_b);
-      if (std::abs(h_la[b] - exp_la) > 1e-12) cache_consistent = false;
-      if (std::abs(h_lp[b] - h_la[b]) > 1e-12) cache_consistent = false;
-      if (std::abs(h_g[b * D + 0] - (-2.0 * h_R[b * D + 0])) > 1e-12) cache_consistent = false;
+      if (std::abs(h_la[b] - exp_la) > 1e-12)
+        cache_consistent = false;
+      if (std::abs(h_lp[b] - h_la[b]) > 1e-12)
+        cache_consistent = false;
+      if (std::abs(h_g[b * D + 0] - (-2.0 * h_R[b * D + 0])) > 1e-12)
+        cache_consistent = false;
       for (std::size_t d = 0; d < D; ++d) {
-        if (!std::isfinite(h_mom[b * D + d])) mom_finite = false;
+        if (!std::isfinite(h_mom[b * D + d]))
+          mom_finite = false;
       }
     }
     CHECK(cache_consistent, "PT replica exchange preserves exact (R, sign, log_abs, grad_r, log_psi_prev) consistency");
@@ -675,7 +692,8 @@ void test_r2_pt_tempering(int gpu_id) {
     h_la[2 * M + 7] = 2000.0;
     h_la[3 * M + 11] = 2000.0;
     // Also add variance in cold rung energies to verify unbiased mean:
-    for (std::size_t k = 0; k < M; ++k) h_E[k] = -2.90 + 0.01 * (static_cast<double>(k) - 31.5);
+    for (std::size_t k = 0; k < M; ++k)
+      h_E[k] = -2.90 + 0.01 * (static_cast<double>(k) - 31.5);
 
     DeviceBuffer<double> d_la, d_E, d_w, d_wf64;
     d_la.upload(h_la.data(), B, ctx.stream());
@@ -683,9 +701,8 @@ void test_r2_pt_tempering(int gpu_id) {
     d_w.resize(B, false, ctx.stream());
     d_wf64.resize(B, false, ctx.stream());
 
-    const auto ws = detail::compute_pt_stratified_weights_cuda<double>(
-        ctx, B, L, rung_alphas, d_la.data(), d_E.data(), /*pt_logw_clip=*/0.0, d_w.data(),
-        d_wf64.data());
+    const auto ws = detail::compute_pt_stratified_weights_cuda<double>(ctx, B, L, rung_alphas, d_la.data(), d_E.data(),
+                                                                       /*pt_logw_clip=*/0.0, d_w.data(), d_wf64.data());
 
     std::vector<double> h_w(B);
     d_wf64.download(h_w.data(), B, ctx.stream());
@@ -695,10 +712,8 @@ void test_r2_pt_tempering(int gpu_id) {
     CHECK(ws.finite, "PT stratified weights finite under extreme hot collapse");
     CHECK(std::abs(sum_w - 1.0) < 1e-13, "PT stratified weights sum to 1.0");
     // Exact total ESS = M + 1 + 1 + 1 = 67 => ess_norm = 67 / 256 > 0.25 STRICTLY!
-    CHECK(ws.ess_norm >= 1.0 / static_cast<double>(L) - 1e-12,
-          "PT stratified weights strictly guarantee ESS >= B / L");
-    CHECK(std::abs(ws.ess_norm - 67.0 / 256.0) < 1e-9,
-          "PT stratified ESS equals exact analytic (M + 3) / B = 67/256");
+    CHECK(ws.ess_norm >= 1.0 / static_cast<double>(L) - 1e-12, "PT stratified weights strictly guarantee ESS >= B / L");
+    CHECK(std::abs(ws.ess_norm - 67.0 / 256.0) < 1e-9, "PT stratified ESS equals exact analytic (M + 3) / B = 67/256");
     // Cold rung gets 64/67 of total weight (uniform 1/67 per cold walker!):
     CHECK(std::abs(h_w[0] - 1.0 / 67.0) < 1e-12 && std::abs(h_w[M - 1] - 1.0 / 67.0) < 1e-12,
           "cold rung walkers carry exact uniform lambda_0 / M = 1 / (M + 3)");
@@ -708,8 +723,8 @@ void test_r2_pt_tempering(int gpu_id) {
     constexpr std::size_t r = 64;
     constexpr std::size_t r_oos = 32;
     DeviceBuffer<std::size_t> d_sub(r), d_oos(r_oos);
-    detail::pt_stratified_subsample_indices_cuda(ctx, B, L, r, d_wf64.data(), 99999ULL,
-                                                 d_sub.data(), r_oos, d_oos.data());
+    detail::pt_stratified_subsample_indices_cuda(ctx, B, L, r, d_wf64.data(), 99999ULL, d_sub.data(), r_oos,
+                                                 d_oos.data());
     std::vector<std::size_t> h_sub(r), h_oos(r_oos);
     d_sub.download(h_sub.data(), r, ctx.stream());
     d_oos.download(h_oos.data(), r_oos, ctx.stream());
@@ -723,7 +738,8 @@ void test_r2_pt_tempering(int gpu_id) {
       cold_set.insert(h_sub[i]);
     }
     for (std::size_t i = 32; i < r; ++i) {
-      if (h_sub[i] < M || h_sub[i] >= B) hot_range_ok = false;
+      if (h_sub[i] < M || h_sub[i] >= B)
+        hot_range_ok = false;
     }
     CHECK(cold_set.size() == 32, "cold-rung subsample indices are 100% duplicate-free (full rank!)");
     CHECK(hot_range_ok, "hot-rung subsample indices lie in [M, B)");
@@ -733,7 +749,8 @@ void test_r2_pt_tempering(int gpu_id) {
     bool oos_disjoint = true;
     for (std::size_t i = 0; i < 16; ++i) {
       CHECK(h_oos[i] < M, "cold OOS index lies in [0, M)");
-      if (cold_set.count(h_oos[i]) > 0) oos_disjoint = false;
+      if (cold_set.count(h_oos[i]) > 0)
+        oos_disjoint = false;
       oos_cold_set.insert(h_oos[i]);
     }
     CHECK(oos_cold_set.size() == 16 && oos_disjoint,
@@ -789,13 +806,15 @@ void test_r2_pt_tempering(int gpu_id) {
     tr_ref.upload_params(trained_params.data(), trained_params.size());
     tr_ref.burn_in(40);
     const auto [e_born, v_born] = tr_ref.evaluate_energy();
-    std::printf("    He PT-Tempering e_pt = %.5f (var=%.4f, ess=%.3f, swaps=%lld/%lld) vs exact Born e_born = %.5f (var=%.4f)\n",
-                e_pt, v_pt, lt.last_is_ess_norm, static_cast<long long>(lt.pt_total_swaps_accepted),
-                static_cast<long long>(lt.pt_total_swaps_attempted), e_born, v_born);
+    std::printf(
+        "    He PT-Tempering e_pt = %.5f (var=%.4f, ess=%.3f, swaps=%lld/%lld) vs exact Born e_born = %.5f "
+        "(var=%.4f)\n",
+        e_pt, v_pt, lt.last_is_ess_norm, static_cast<long long>(lt.pt_total_swaps_accepted),
+        static_cast<long long>(lt.pt_total_swaps_attempted), e_born, v_born);
     CHECK(std::isfinite(e_pt) && std::isfinite(v_pt) && e_pt < -2.3 && e_pt > -3.1,
           "He PT-Tempering evaluate_energy() returns valid physical Born energy");
-    const double se_comb = std::sqrt(std::max(v_pt, 1e-6) / (256.0 * lt.last_is_ess_norm) +
-                                     std::max(v_born, 1e-6) / 256.0);
+    const double se_comb =
+        std::sqrt(std::max(v_pt, 1e-6) / (256.0 * lt.last_is_ess_norm) + std::max(v_born, 1e-6) / 256.0);
     CHECK(std::abs(e_pt - e_born) < std::max(4.0 * se_comb, 0.15),
           "He PT-Tempering stratified Born energy matches exact unweighted Born within 4*SE");
   }
@@ -870,14 +889,12 @@ void test_r3_two_way_damping_and_snr_tr(int gpu_id) {
     // High OOS distortion spike (kappa_oos = 3.0 > 2.0) -> immediate 0.85x contraction:
     update_snr_trust_region_host(0.80, 3.0, 1.0, r2, st);
     const double nc_oos = eval_snr_trust_region_nc_host(41, 1.0e-3, r2, st);
-    CHECK(std::abs(nc_oos - 0.85 * nc_hi) < 1e-12,
-          "OOS distortion spike contracts nc_t by exact 0.85x");
+    CHECK(std::abs(nc_oos - 0.85 * nc_hi) < 1e-12, "OOS distortion spike contracts nc_t by exact 0.85x");
 
     // Variance spike (r_spike = 2.0 > 1.5) -> immediate 0.85x contraction:
     update_snr_trust_region_host(0.80, 1.0, 2.0, r2, st);
     const double nc_vsp = eval_snr_trust_region_nc_host(42, 1.0e-3, r2, st);
-    CHECK(std::abs(nc_vsp - 0.85 * nc_oos) < 1e-12,
-          "variance spike contracts nc_t by exact 0.85x");
+    CHECK(std::abs(nc_vsp - 0.85 * nc_oos) < 1e-12, "variance spike contracts nc_t by exact 0.85x");
 
     // Final polish window cosine cap -> caps smoothly down to nc_min at step == T:
     const double nc_pol_mid = eval_snr_trust_region_nc_host(90, 1.0e-3, r2, st);
@@ -952,8 +969,7 @@ void test_r3_two_way_damping_and_snr_tr(int gpu_id) {
     }
     CHECK(all_finite, "combined #R1+#R2+#R3+Homotopy all 15 steps finite");
     CHECK(max_slots >= 2, "combined smoke accumulated multi-slot history QGT");
-    CHECK(tr.landscape_telemetry().pt_total_swaps_accepted > 0,
-          "combined smoke accepted PT replica swaps");
+    CHECK(tr.landscape_telemetry().pt_total_swaps_accepted > 0, "combined smoke accepted PT replica swaps");
     const auto [e_fin, v_fin] = tr.evaluate_energy();
     CHECK(std::isfinite(e_fin) && std::isfinite(v_fin), "combined smoke evaluate_energy() finite");
   }
@@ -997,10 +1013,14 @@ void test_r2_audit_fixes(int gpu_id) {
   std::mt19937_64 rng(987654ULL);
   std::normal_distribution<double> nd(0.0, 1.0);
   std::vector<double> h_O(r * P), h_g(P), h_A(49, 0.0), h_G(16, 0.0), h_D(8, 0.5), p0(P, 0.1);
-  for (double& x : h_O) x = nd(rng);
-  for (double& x : h_g) x = 0.05 * nd(rng);
-  for (std::size_t i = 0; i < 7; ++i) h_A[i * 7 + i] = 1.0;
-  for (std::size_t i = 0; i < 4; ++i) h_G[i * 4 + i] = 1.0;
+  for (double& x : h_O)
+    x = nd(rng);
+  for (double& x : h_g)
+    x = 0.05 * nd(rng);
+  for (std::size_t i = 0; i < 7; ++i)
+    h_A[i * 7 + i] = 1.0;
+  for (std::size_t i = 0; i < 4; ++i)
+    h_G[i * 4 + i] = 1.0;
 
   DeviceBuffer<double> d_p, d_O, d_g, d_A, d_G, d_D, d_delta;
   d_p.upload(p0.data(), P, ctx.stream());
@@ -1012,8 +1032,11 @@ void test_r2_audit_fixes(int gpu_id) {
   d_delta.resize(P, true, ctx.stream());
 
   std::vector<GpuKfacBlockInput<double>> kin(2);
-  kin[0].d_A = d_A.data(); kin[0].d_G = d_G.data(); kin[0].batch_scale = 1.0;
-  kin[1].d_diag = d_D.data(); kin[1].batch_scale = 1.0;
+  kin[0].d_A = d_A.data();
+  kin[0].d_G = d_G.data();
+  kin[0].batch_scale = 1.0;
+  kin[1].d_diag = d_D.data();
+  kin[1].batch_scale = 1.0;
 
   // Fix 1: Default DampingMode::Adaptive + two_way_damping=true MUST bypass one-way ratchet!
   {
@@ -1034,35 +1057,36 @@ void test_r2_audit_fixes(int gpu_id) {
 
     GpuEkSpringOptimizer<double> opt(c, blocks, P, &ctx, d_p.data());
     auto run_var = [&](double v) {
-      return opt.step_from_subsample(ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin,
-                                     B_kfac, -2.5, v);
+      return opt.step_from_subsample(ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, B_kfac, -2.5, v);
     };
 
     // Warmup at var=1.0:
     double lam_base = 0.0;
-    for (int i = 0; i < 8; ++i) lam_base = run_var(1.0).damping;
-    CHECK(std::abs(lam_base - 1.0e-3) < 1e-5,
-          "Adaptive + two_way_damping baseline damping == 1e-3");
+    for (int i = 0; i < 8; ++i)
+      lam_base = run_var(1.0).damping;
+    CHECK(std::abs(lam_base - 1.0e-3) < 1e-5, "Adaptive + two_way_damping baseline damping == 1e-3");
 
     // Dip to var=0.2 (would permanently trap old one-way ref_energy_var ratchet at 0.2!), then spike to 20.0:
     // Analytically: v_fast ~ 0.365 -> 2.33, v_slow ~ 0.888 -> 1.08 => r_spike ~ 2.16, lam_spike ~ 1.78e-3.
     // Old buggy double-counted Adaptive ratchet would blow up by sqrt(20/0.2)=10x to ~1.78e-2!
-    for (int i = 0; i < 15; ++i) (void)run_var(0.2);
+    for (int i = 0; i < 15; ++i)
+      (void)run_var(0.2);
     const double lam_spike = run_var(20.0).damping;
     CHECK(lam_spike > 1.5e-3 && lam_spike < 3.0e-3,
           "Adaptive + two_way_damping brakes cleanly (~1.78e-3) without double-counting Adaptive ratchet");
 
     // Return to var=1.0 -> MUST relax back cleanly to ~1e-3 (old ratchet would stay >= sqrt(5)*1e-3 = 2.24e-3!):
     double lam_relaxed = lam_spike;
-    for (int i = 0; i < 120; ++i) lam_relaxed = run_var(1.0).damping;
+    for (int i = 0; i < 120; ++i)
+      lam_relaxed = run_var(1.0).damping;
     CHECK(lam_relaxed < 1.25e-3,
           "Adaptive + two_way_damping relaxes cleanly back to ~1e-3 (zero permanent one-way ratchet!)");
-    CHECK(opt.current_base_damping(1.0) < 1.25e-3,
-          "current_base_damping() also bypasses Adaptive one-way ratchet");
+    CHECK(opt.current_base_damping(1.0) < 1.25e-3, "current_base_damping() also bypasses Adaptive one-way ratchet");
 
     // Steady 100x decay (var=0.01) -> drops cleanly BELOW cfg.damping.damping_min (5e-4) toward 1e-4:
     double lam_prog = lam_relaxed;
-    for (int i = 0; i < 350; ++i) lam_prog = run_var(0.01).damping;
+    for (int i = 0; i < 350; ++i)
+      lam_prog = run_var(0.01).damping;
     CHECK(lam_prog < 3.8e-4 && lam_prog >= 1.0e-4,
           "Adaptive + two_way_damping unlocks sharper damping below cfg.damping.damping_min toward round2.damping_min");
   }
@@ -1074,12 +1098,10 @@ void test_r2_audit_fixes(int gpu_id) {
     c.round2.total_iterations = 200;
     GpuEkSpringOptimizer<double> opt(c, blocks, P, &ctx, d_p.data());
     opt.set_total_iterations(900);
-    CHECK(opt.config().robust.total_iterations == 900 &&
-              opt.config().round2.total_iterations == 200,
+    CHECK(opt.config().robust.total_iterations == 900 && opt.config().round2.total_iterations == 200,
           "set_total_iterations() does not clobber round2.total_iterations");
     opt.set_round2_total_iterations(350);
-    CHECK(opt.config().robust.total_iterations == 900 &&
-              opt.config().round2.total_iterations == 350,
+    CHECK(opt.config().robust.total_iterations == 900 && opt.config().round2.total_iterations == 350,
           "set_round2_total_iterations() does not clobber robust.total_iterations");
 
     fopt::SpringConfig sc{};
@@ -1087,12 +1109,10 @@ void test_r2_audit_fixes(int gpu_id) {
     sc.round2.total_iterations = 200;
     GpuSpringOptimizer<double> sopt(sc, blocks);
     sopt.set_total_iterations(900);
-    CHECK(sopt.config().robust.total_iterations == 900 &&
-              sopt.config().round2.total_iterations == 200,
+    CHECK(sopt.config().robust.total_iterations == 900 && sopt.config().round2.total_iterations == 200,
           "GpuSpringOptimizer::set_total_iterations() preserves round2.total_iterations");
     sopt.set_round2_total_iterations(350);
-    CHECK(sopt.config().robust.total_iterations == 900 &&
-              sopt.config().round2.total_iterations == 350,
+    CHECK(sopt.config().robust.total_iterations == 900 && sopt.config().round2.total_iterations == 350,
           "GpuSpringOptimizer::set_round2_total_iterations() preserves robust.total_iterations");
   }
 
@@ -1122,14 +1142,14 @@ void test_r2_audit_fixes(int gpu_id) {
     // Regression: stepping again immediately after flush_history() / commit_candidate() must NOT
     // access empty `hist_slot_fs_` out of bounds and must cleanly repopulate history slots
     // (note: step t=4 triggers cold-start eig refresh + flush_history(), then t=5,6 grow to 3 slots):
-    const auto st_post1 = opt.step_from_subsample(
-        ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, B_kfac, -2.5, 0.1);
-    const auto st_post2 = opt.step_from_subsample(
-        ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, B_kfac, -2.5, 0.1);
-    const auto st_post3 = opt.step_from_subsample(
-        ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, B_kfac, -2.5, 0.1);
-    CHECK(std::isfinite(st_post1.step_norm) && std::isfinite(st_post2.step_norm) &&
-              std::isfinite(st_post3.step_norm) && opt.history_slot_count() >= 2,
+    const auto st_post1 =
+        opt.step_from_subsample(ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, B_kfac, -2.5, 0.1);
+    const auto st_post2 =
+        opt.step_from_subsample(ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, B_kfac, -2.5, 0.1);
+    const auto st_post3 =
+        opt.step_from_subsample(ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, B_kfac, -2.5, 0.1);
+    CHECK(std::isfinite(st_post1.step_norm) && std::isfinite(st_post2.step_norm) && std::isfinite(st_post3.step_norm) &&
+              opt.history_slot_count() >= 2,
           "post-flush_history steps stay finite and repopulate history ring safely");
   }
 
@@ -1138,19 +1158,31 @@ void test_r2_audit_fixes(int gpu_id) {
     auto bad_h = fopt::presets::make_atom("He");
     bad_h.optim.round2.history_len = -2;
     bool threw_h = false;
-    try { bad_h.validate(); } catch (const std::invalid_argument&) { threw_h = true; }
+    try {
+      bad_h.validate();
+    } catch (const std::invalid_argument&) {
+      threw_h = true;
+    }
     CHECK(threw_h, "validate() rejects standalone negative optim.round2.history_len");
 
     auto bad_pt = fopt::presets::make_atom("He");
     bad_pt.optim.round2.pt_rungs = -1;
     bool threw_pt = false;
-    try { bad_pt.validate(); } catch (const std::invalid_argument&) { threw_pt = true; }
+    try {
+      bad_pt.validate();
+    } catch (const std::invalid_argument&) {
+      threw_pt = true;
+    }
     CHECK(threw_pt, "validate() rejects standalone negative optim.round2.pt_rungs");
 
     auto bad_gw = fopt::presets::make_atom("He");
     bad_gw.optim.round2.gauge_weight = std::numeric_limits<double>::quiet_NaN();
     bool threw_gw = false;
-    try { bad_gw.validate(); } catch (const std::invalid_argument&) { threw_gw = true; }
+    try {
+      bad_gw.validate();
+    } catch (const std::invalid_argument&) {
+      threw_gw = true;
+    }
     CHECK(threw_gw, "validate() rejects standalone NaN optim.round2.gauge_weight");
 
     // zora_so with network.spinor == false must still reject round2:
@@ -1159,7 +1191,11 @@ void test_r2_audit_fixes(int gpu_id) {
     bad_so.optim.optimizer = "spring";
     bad_so.optim.round2.two_way_damping = true;
     bool threw_so = false;
-    try { bad_so.validate(); } catch (const std::invalid_argument&) { threw_so = true; }
+    try {
+      bad_so.validate();
+    } catch (const std::invalid_argument&) {
+      threw_so = true;
+    }
     CHECK(threw_so, "validate() rejects optim.round2 under zora_so spinor Hamiltonian");
   }
 }

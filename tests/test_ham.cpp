@@ -58,18 +58,12 @@ void check_true(bool cond, const char* expr, const char* file, int line, const s
   }
 }
 
-void check_close(double actual,
-                 double expected,
-                 double tol,
-                 const char* label,
-                 const char* file,
-                 int line) {
+void check_close(double actual, double expected, double tol, const char* label, const char* file, int line) {
   const double abs_err = std::abs(actual - expected);
   const double scale = std::max(1.0, std::max(std::abs(actual), std::abs(expected)));
   const double err = std::min(abs_err, abs_err / scale);
   if (!(err <= tol) || std::isnan(actual) || std::isnan(expected)) {
-    std::fprintf(stderr,
-                 "[FAIL] %s:%d (%s): actual=%.16e expected=%.16e abs_err=%.3e scaled_err=%.3e (tol=%.1e)\n",
+    std::fprintf(stderr, "[FAIL] %s:%d (%s): actual=%.16e expected=%.16e abs_err=%.3e scaled_err=%.3e (tol=%.1e)\n",
                  file, line, label, actual, expected, abs_err, err, tol);
     ++g_failures;
   }
@@ -106,14 +100,16 @@ class GoldenDataset {
     }
     std::string line;
     while (std::getline(ifile, line)) {
-      if (line.empty()) continue;
+      if (line.empty())
+        continue;
       std::istringstream iss(line);
       std::string name;
       std::size_t offset = 0, count = 0, ndim = 0;
       iss >> name >> offset >> count >> ndim;
       GoldenTensor gt;
       gt.shape.resize(ndim);
-      for (std::size_t d = 0; d < ndim; ++d) iss >> gt.shape[d];
+      for (std::size_t d = 0; d < ndim; ++d)
+        iss >> gt.shape[d];
       gt.data.assign(raw.begin() + static_cast<std::ptrdiff_t>(offset),
                      raw.begin() + static_cast<std::ptrdiff_t>(offset + count));
       tensors_.emplace(std::move(name), std::move(gt));
@@ -148,11 +144,7 @@ class GoldenIsoFermiNetWavefunction final : public Wavefunction {
                                 std::size_t h1_dim,
                                 std::size_t h2_dim,
                                 bool fast_se = true)
-      : sys_(sys),
-        n_dets_(n_dets),
-        h1_(h1_dim),
-        h2_(h2_dim),
-        fast_se_(fast_se) {
+      : sys_(sys), n_dets_(n_dets), h1_(h1_dim), h2_(h2_dim), fast_se_(fast_se) {
     const std::size_t na_atoms = sys_.atoms.size();
     const std::size_t ne = sys_.num_electrons();
     const std::size_t orb_out = n_dets_ * ne;
@@ -164,9 +156,7 @@ class GoldenIsoFermiNetWavefunction final : public Wavefunction {
       std::memcpy(t.data(), v.data(), v.size() * sizeof(double));
       return t;
     };
-    auto load_vec = [&](const std::string& nm) {
-      return gd.get(nm).data;
-    };
+    auto load_vec = [&](const std::string& nm) { return gd.get(nm).data; };
 
     env_pi_[0] = load_mat("param/envelope/0/pi", na_atoms, orb_out);
     env_sigma_[0] = load_mat("param/envelope/0/sigma", na_atoms, orb_out);
@@ -188,9 +178,11 @@ class GoldenIsoFermiNetWavefunction final : public Wavefunction {
     b_sng1_ = load_vec("param/layers/streams/1/single/b");
 
     w_orb_[0] = load_mat("param/orbital/0/w", h1_, orb_out);
-    if (gd.has("param/orbital/0/b")) b_orb_[0] = load_vec("param/orbital/0/b");
+    if (gd.has("param/orbital/0/b"))
+      b_orb_[0] = load_vec("param/orbital/0/b");
     w_orb_[1] = load_mat("param/orbital/1/w", h1_, orb_out);
-    if (gd.has("param/orbital/1/b")) b_orb_[1] = load_vec("param/orbital/1/b");
+    if (gd.has("param/orbital/1/b"))
+      b_orb_[1] = load_vec("param/orbital/1/b");
   }
 
   const SystemSpec& system() const noexcept override { return sys_; }
@@ -232,7 +224,8 @@ class GoldenIsoFermiNetWavefunction final : public Wavefunction {
     for (std::size_t i = 0; i < ne; ++i) {
       const double* ri = R3.row_ptr(i);
       for (std::size_t j = 0; j < ne; ++j) {
-        if (i == j) continue;
+        if (i == j)
+          continue;
         const double* rj = R3.row_ptr(j);
         // ee[i, j] = r_j - r_i (networks.py line 509!)
         const double dx = rj[0] - ri[0];
@@ -258,10 +251,12 @@ class GoldenIsoFermiNetWavefunction final : public Wavefunction {
       double* m1_up = arena.alloc_zero<double>(c1);
       double* m1_dn = arena.alloc_zero<double>(c1);
       for (std::size_t i = 0; i < na; ++i) {
-        for (std::size_t c = 0; c < c1; ++c) m1_up[c] += ho(i, c) / static_cast<double>(na);
+        for (std::size_t c = 0; c < c1; ++c)
+          m1_up[c] += ho(i, c) / static_cast<double>(na);
       }
       for (std::size_t i = na; i < ne; ++i) {
-        for (std::size_t c = 0; c < c1; ++c) m1_dn[c] += ho(i, c) / static_cast<double>(nb);
+        for (std::size_t c = 0; c < c1; ++c)
+          m1_dn[c] += ho(i, c) / static_cast<double>(nb);
       }
       for (std::size_t e = 0; e < ne; ++e) {
         double* row = sym_out.row_ptr(e);
@@ -371,7 +366,8 @@ class GoldenIsoFermiNetWavefunction final : public Wavefunction {
     const std::size_t D = 3 * ne;
     const std::size_t n_atoms = sys_.atoms.size();
     const std::size_t orb_out = n_dets_ * ne;
-    if (grad_phase_out != nullptr) std::memset(grad_phase_out, 0, D * sizeof(double));
+    if (grad_phase_out != nullptr)
+      std::memset(grad_phase_out, 0, D * sizeof(double));
 
     ArenaScope scope(arena);
     jet::JetView<double> r_jet = jet::make_arena_jet<double>(arena, D, ne, 3, true);
@@ -398,8 +394,7 @@ class GoldenIsoFermiNetWavefunction final : public Wavefunction {
       for (std::size_t i = 0; i < ne; ++i) {
         for (std::size_t a = 0; a < n_atoms; ++a) {
           for (std::size_t xyz = 0; xyz < 3; ++xyz) {
-            ap[(i * n_atoms + a) * 3 + xyz] =
-                rp[3 * i + xyz] - (p == 0 ? sys_.atoms[a].coords[xyz] : 0.0);
+            ap[(i * n_atoms + a) * 3 + xyz] = rp[3 * i + xyz] - (p == 0 ? sys_.atoms[a].coords[xyz] : 0.0);
           }
         }
       }
@@ -487,10 +482,12 @@ class GoldenIsoFermiNetWavefunction final : public Wavefunction {
         MatrixView<double> sp(sym_out.data() + p * (ne * cs), ne, cs);
         double m1_up[64] = {}, m1_dn[64] = {};
         for (std::size_t i = 0; i < na; ++i) {
-          for (std::size_t c = 0; c < c1; ++c) m1_up[c] += ho_p(i, c) / static_cast<double>(na);
+          for (std::size_t c = 0; c < c1; ++c)
+            m1_up[c] += ho_p(i, c) / static_cast<double>(na);
         }
         for (std::size_t i = na; i < ne; ++i) {
-          for (std::size_t c = 0; c < c1; ++c) m1_dn[c] += ho_p(i, c) / static_cast<double>(nb);
+          for (std::size_t c = 0; c < c1; ++c)
+            m1_dn[c] += ho_p(i, c) / static_cast<double>(nb);
         }
         for (std::size_t e = 0; e < ne; ++e) {
           double* row = sp.row_ptr(e);
@@ -554,10 +551,8 @@ class GoldenIsoFermiNetWavefunction final : public Wavefunction {
 
     jet::JetView<double> orb_a = jet::make_arena_jet<double>(arena, D, na, orb_out, false);
     jet::JetView<double> orb_b = jet::make_arena_jet<double>(arena, D, nb, orb_out, false);
-    jet::linear_jet(h_alpha, w_orb_[0].matrix_view(),
-                    b_orb_[0].empty() ? nullptr : b_orb_[0].data(), orb_a);
-    jet::linear_jet(h_beta, w_orb_[1].matrix_view(),
-                    b_orb_[1].empty() ? nullptr : b_orb_[1].data(), orb_b);
+    jet::linear_jet(h_alpha, w_orb_[0].matrix_view(), b_orb_[0].empty() ? nullptr : b_orb_[0].data(), orb_a);
+    jet::linear_jet(h_beta, w_orb_[1].matrix_view(), b_orb_[1].empty() ? nullptr : b_orb_[1].data(), orb_b);
 
     // Isotropic envelope jet: env(i, o) = sum_a pi[a, o] * exp(-sigma[a, o] * r_ae(i, a))
     auto build_env_jet = [&](std::size_t e_start, std::size_t n_sp, int sp, jet::JetView<double> env_out) {
@@ -607,10 +602,12 @@ class GoldenIsoFermiNetWavefunction final : public Wavefunction {
         const MatrixView<const double> ob_p(orb_b.data() + p * (nb * orb_out), nb, orb_out);
         MatrixView<double> dp(dk_jet.data() + p * (ne * ne), ne, ne);
         for (std::size_t i = 0; i < na; ++i) {
-          for (std::size_t j = 0; j < ne; ++j) dp(i, j) = oa_p(i, k * ne + j);
+          for (std::size_t j = 0; j < ne; ++j)
+            dp(i, j) = oa_p(i, k * ne + j);
         }
         for (std::size_t i = 0; i < nb; ++i) {
-          for (std::size_t j = 0; j < ne; ++j) dp(na + i, j) = ob_p(i, k * ne + j);
+          for (std::size_t j = 0; j < ne; ++j)
+            dp(na + i, j) = ob_p(i, k * ne + j);
         }
       }
       jet::slater_slogdet_jet(dk_jet.reshape_tokens(1, ne * ne), ne, det_outs[k], &arena);
@@ -631,11 +628,7 @@ class GoldenIsoFermiNetWavefunction final : public Wavefunction {
     return res;
   }
 
-  PsiVal eval_param_grad(ConstMatrixView R,
-                         double*,
-                         double*,
-                         Arena& arena,
-                         KfacBlockAccumulator*) const override {
+  PsiVal eval_param_grad(ConstMatrixView R, double*, double*, Arena& arena, KfacBlockAccumulator*) const override {
     return eval_log_psi(R, arena);
   }
 
@@ -664,10 +657,7 @@ class GoldenIsoFermiNetWavefunction final : public Wavefunction {
 /// Mock Oracle Wavefunction returning exact pre-stored golden `(sign, log_psi, grad, lap)`!
 class GoldenJetOracleWavefunction final : public Wavefunction {
  public:
-  GoldenJetOracleWavefunction(const SystemSpec& sys,
-                              PsiVal psi,
-                              std::vector<double> grad,
-                              double lap)
+  GoldenJetOracleWavefunction(const SystemSpec& sys, PsiVal psi, std::vector<double> grad, double lap)
       : sys_(sys), psi_(psi), grad_(std::move(grad)), lap_(lap) {}
 
   const SystemSpec& system() const noexcept override { return sys_; }
@@ -718,11 +708,7 @@ class SmoothComplexTestWavefunction final : public Wavefunction {
   void get_params(double*) const override {}
   void set_params(const double*) override {}
 
-  static void eval_ell_phi(std::size_t ne,
-                           const double* r_flat,
-                           const double k[3],
-                           double& ell,
-                           double& phi) noexcept {
+  static void eval_ell_phi(std::size_t ne, const double* r_flat, const double k[3], double& ell, double& phi) noexcept {
     ell = 0.0;
     phi = 0.0;
     for (std::size_t i = 0; i < ne; ++i) {
@@ -792,9 +778,7 @@ class SmoothComplexTestWavefunction final : public Wavefunction {
 
     for (std::size_t i = 0; i < ne; ++i) {
       for (std::size_t j = i + 1; j < ne; ++j) {
-        const double d[3] = {r[3 * i + 0] - r[3 * j + 0],
-                             r[3 * i + 1] - r[3 * j + 1],
-                             r[3 * i + 2] - r[3 * j + 2]};
+        const double d[3] = {r[3 * i + 0] - r[3 * j + 0], r[3 * i + 1] - r[3 * j + 1], r[3 * i + 2] - r[3 * j + 2]};
         const double s = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
         const double ee = 0.08 * std::exp(-0.5 * s);
         const double ep = 0.05 * std::exp(-0.4 * s);
@@ -812,8 +796,7 @@ class SmoothComplexTestWavefunction final : public Wavefunction {
             const double dab = (a == b) ? 1.0 : 0.0;
             const double da0 = (a == 0) ? 1.0 : 0.0;
             const double db0 = (b == 0) ? 1.0 : 0.0;
-            const double h_pab =
-                ep * (-0.8 * (da0 * d[b] + db0 * d[a] + d[0] * dab) + 0.64 * d[0] * d[a] * d[b]);
+            const double h_pab = ep * (-0.8 * (da0 * d[b] + db0 * d[a] + d[0] * dab) + 0.64 * d[0] * d[a] * d[b]);
             Hp[9 * i + 3 * a + b] += h_pab;
             Hp[9 * j + 3 * a + b] += h_pab;
           }
@@ -825,25 +808,26 @@ class SmoothComplexTestWavefunction final : public Wavefunction {
     for (std::size_t i = 0; i < ne; ++i) {
       if (metric_chol_LT == nullptr) {
         for (int a = 0; a < 3; ++a) {
-          if (grad_log_abs_out) grad_log_abs_out[3 * i + a] = ge[3 * i + a];
-          if (grad_phase_out) grad_phase_out[3 * i + a] = gp[3 * i + a];
+          if (grad_log_abs_out)
+            grad_log_abs_out[3 * i + a] = ge[3 * i + a];
+          if (grad_phase_out)
+            grad_phase_out[3 * i + a] = gp[3 * i + a];
           lap_e += He[9 * i + 4 * a];
           lap_p += Hp[9 * i + 4 * a];
         }
       } else {
         const double* L = metric_chol_LT + 9 * i;
         for (int c = 0; c < 3; ++c) {
-          const double gte = L[0 * 3 + c] * ge[3 * i + 0] + L[1 * 3 + c] * ge[3 * i + 1] +
-                             L[2 * 3 + c] * ge[3 * i + 2];
-          const double gtp = L[0 * 3 + c] * gp[3 * i + 0] + L[1 * 3 + c] * gp[3 * i + 1] +
-                             L[2 * 3 + c] * gp[3 * i + 2];
-          if (grad_log_abs_out) grad_log_abs_out[3 * i + c] = gte;
-          if (grad_phase_out) grad_phase_out[3 * i + c] = gtp;
+          const double gte = L[0 * 3 + c] * ge[3 * i + 0] + L[1 * 3 + c] * ge[3 * i + 1] + L[2 * 3 + c] * ge[3 * i + 2];
+          const double gtp = L[0 * 3 + c] * gp[3 * i + 0] + L[1 * 3 + c] * gp[3 * i + 1] + L[2 * 3 + c] * gp[3 * i + 2];
+          if (grad_log_abs_out)
+            grad_log_abs_out[3 * i + c] = gte;
+          if (grad_phase_out)
+            grad_phase_out[3 * i + c] = gtp;
         }
         for (int a = 0; a < 3; ++a) {
           for (int b = 0; b < 3; ++b) {
-            const double mab = L[3 * a + 0] * L[3 * b + 0] + L[3 * a + 1] * L[3 * b + 1] +
-                               L[3 * a + 2] * L[3 * b + 2];
+            const double mab = L[3 * a + 0] * L[3 * b + 0] + L[3 * a + 1] * L[3 * b + 1] + L[3 * a + 2] * L[3 * b + 2];
             lap_e += mab * He[9 * i + 3 * a + b];
             lap_p += mab * Hp[9 * i + 3 * a + b];
           }
@@ -882,13 +866,15 @@ class SphericalHarmonicTestWavefunction final : public Wavefunction {
     double vals[16] = {};
     basis_.eval_ao(R.data(), vals);
     const double v = vals[m_idx_];
-    if (v == 0.0) return PsiVal{0.0, -std::numeric_limits<double>::infinity(), false};
+    if (v == 0.0)
+      return PsiVal{0.0, -std::numeric_limits<double>::infinity(), false};
     return PsiVal{v > 0.0 ? 1.0 : -1.0, std::log(std::abs(v)), false};
   }
 
   JetEvalResult eval_jet(ConstMatrixView R, double* g, double*, Arena& a, const double*) const override {
     const PsiVal p = eval_log_psi(R, a);
-    if (g) std::memset(g, 0, 3 * sizeof(double));
+    if (g)
+      std::memset(g, 0, 3 * sizeof(double));
     return JetEvalResult{p, 0.0, 0.0};
   }
 
@@ -924,8 +910,7 @@ void test_elements_units_gto_scf() {
   CHECK_TRUE(element_by_symbol("Mo").spin_config() == 6);
   CHECK_TRUE(element_by_symbol("Pd").spin_config() == 0);  // 4d10
   CHECK_TRUE(element_by_symbol("Fe1").atomic_number == 26);
-  CHECK_TRUE(element_by_atomic_number(118).group() == 18 &&
-             element_by_atomic_number(118).spin_config() == 0);
+  CHECK_TRUE(element_by_atomic_number(118).group() == 18 && element_by_atomic_number(118).spin_config() == 0);
   CHECK_TRUE(element_by_symbol("Ce").group() == -1);
 
   bool threw_tm = false;
@@ -939,8 +924,8 @@ void test_elements_units_gto_scf() {
   // GTO analytical gradient & 6-component Hessian vs central finite differences across l = 0..5!
   std::vector<GTOShell> multi_l_shells;
   for (int l = 0; l <= 5; ++l) {
-    multi_l_shells.push_back(AOBasis::make_shell_from_raw(
-        0, {0.15, -0.25, 0.35}, l, {2.3, 0.65}, {0.45, 0.70, -0.30, 0.85}, 2));
+    multi_l_shells.push_back(
+        AOBasis::make_shell_from_raw(0, {0.15, -0.25, 0.35}, l, {2.3, 0.65}, {0.45, 0.70, -0.30, 0.85}, 2));
   }
   for (bool is_cart : {false, true}) {
     AOBasis bas(multi_l_shells, is_cart);
@@ -968,8 +953,10 @@ void test_elements_units_gto_scf() {
         double rm1[3] = {test_pts[pt][0], test_pts[pt][1], test_pts[pt][2]};
         double rp2[3] = {test_pts[pt][0], test_pts[pt][1], test_pts[pt][2]};
         double rm2[3] = {test_pts[pt][0], test_pts[pt][1], test_pts[pt][2]};
-        rp1[a] += h; rm1[a] -= h;
-        rp2[a] += 2.0 * h; rm2[a] -= 2.0 * h;
+        rp1[a] += h;
+        rm1[a] -= h;
+        rp2[a] += 2.0 * h;
+        rm2[a] -= 2.0 * h;
         bas.eval_ao(rp1, vp.data());
         bas.eval_ao(rm1, vm.data());
         bas.eval_ao(rp2, vp2.data());
@@ -987,8 +974,10 @@ void test_elements_units_gto_scf() {
         double rm1[3] = {test_pts[pt][0], test_pts[pt][1], test_pts[pt][2]};
         double rp2[3] = {test_pts[pt][0], test_pts[pt][1], test_pts[pt][2]};
         double rm2[3] = {test_pts[pt][0], test_pts[pt][1], test_pts[pt][2]};
-        rp1[a] += h; rm1[a] -= h;
-        rp2[a] += 2.0 * h; rm2[a] -= 2.0 * h;
+        rp1[a] += h;
+        rm1[a] -= h;
+        rp2[a] += 2.0 * h;
+        rm2[a] -= 2.0 * h;
         Tensor<double> gp1({3, nao}), gm1({3, nao}), gp2({3, nao}), gm2({3, nao}), hdum({6, nao});
         bas.eval_ao_hess(rp1, vp.data(), gp1.matrix_view(), hdum.matrix_view());
         bas.eval_ao_hess(rm1, vm.data(), gm1.matrix_view(), hdum.matrix_view());
@@ -996,16 +985,15 @@ void test_elements_units_gto_scf() {
         bas.eval_ao_hess(rm2, vm2.data(), gm2.matrix_view(), hdum.matrix_view());
         const auto ub = static_cast<std::size_t>(b);
         for (std::size_t m = 0; m < nao; ++m) {
-          const double fd_h =
-              (-gp2(ub, m) + 8.0 * gp1(ub, m) - 8.0 * gm1(ub, m) + gm2(ub, m)) / (12.0 * h);
+          const double fd_h = (-gp2(ub, m) + 8.0 * gp1(ub, m) - 8.0 * gm1(ub, m) + gm2(ub, m)) / (12.0 * h);
           max_hess_err = std::max(max_hess_err, std::abs(hess(static_cast<std::size_t>(hi), m) - fd_h));
         }
       }
     }
     CHECK_TRUE(max_grad_err < 1e-11);
     CHECK_TRUE(max_hess_err < 1e-9);
-    std::printf("  [GTO %s l=0..5] max_grad_err=%.2e, max_hess_err=%.2e (r=0 finite!)\n",
-                is_cart ? "cart" : "sph ", max_grad_err, max_hess_err);
+    std::printf("  [GTO %s l=0..5] max_grad_err=%.2e, max_hess_err=%.2e (r=0 finite!)\n", is_cart ? "cart" : "sph ",
+                max_grad_err, max_hess_err);
   }
 
   // Multi-determinant ScfWavefunction on LiH (4e, STO-3G): verify analytical Jet & Sherman-Morrison!
@@ -1116,8 +1104,8 @@ void test_pbc_ewald() {
     const EwaldBreakdown eb = ew.eval(ConstMatrixView(r0, 1, 3), arena);
     constexpr double kExactScWigner = -0.5 * 2.8372974794806194;
     CHECK_CLOSE(eb.v_total, kExactScWigner, 1e-12, "Simple-cubic Madelung constant");
-    std::printf("  [Madelung SC L=1] C++=%.15f vs exact=%.15f (err=%.2e)\n",
-                eb.v_total, kExactScWigner, std::abs(eb.v_total - kExactScWigner));
+    std::printf("  [Madelung SC L=1] C++=%.15f vs exact=%.15f (err=%.2e)\n", eb.v_total, kExactScWigner,
+                std::abs(eb.v_total - kExactScWigner));
   }
 
   // 2b. NaCl Rock-Salt Madelung constant:
@@ -1128,31 +1116,23 @@ void test_pbc_ewald() {
     nacl.nspins = {2, 2};
     const std::array<double, 9> lat2 = {2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0};
     nacl.pbc = LatticeSpec::from_lattice(lat2.data());
-    const double na_sites[4][3] = {
-        {0.0, 0.0, 0.0}, {0.0, 1.0, 1.0}, {1.0, 0.0, 1.0}, {1.0, 1.0, 0.0}};
+    const double na_sites[4][3] = {{0.0, 0.0, 0.0}, {0.0, 1.0, 1.0}, {1.0, 0.0, 1.0}, {1.0, 1.0, 0.0}};
     for (int i = 0; i < 4; ++i) {
       nacl.atoms.push_back(make_atom("H", na_sites[i][0], na_sites[i][1], na_sites[i][2]));
     }
-    const double cl_sites[12] = {
-        1.0, 0.0, 0.0,
-        0.0, 1.0, 0.0,
-        0.0, 0.0, 1.0,
-        1.0, 1.0, 1.0};
+    const double cl_sites[12] = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0};
     EwaldEvaluator ew_nacl(nacl);
     const EwaldBreakdown eb = ew_nacl.eval(ConstMatrixView(cl_sites, 4, 3), arena);
     constexpr double kExactNaCl4 = -4.0 * 1.7475645946331822;
     CHECK_CLOSE(eb.v_total, kExactNaCl4, 1e-11, "Rock-salt NaCl Madelung constant");
-    std::printf("  [Madelung NaCl]   C++=%.15f vs exact=%.15f (err=%.2e)\n",
-                eb.v_total, kExactNaCl4, std::abs(eb.v_total - kExactNaCl4));
+    std::printf("  [Madelung NaCl]   C++=%.15f vs exact=%.15f (err=%.2e)\n", eb.v_total, kExactNaCl4,
+                std::abs(eb.v_total - kExactNaCl4));
   }
 
   // 2c. Gamma invariance, periodic translation invariance, AND extreme unimodular shear invariance!
   {
     PCG64 rng(2026ULL);
-    const std::array<double, 9> base_A = {
-        3.6,  0.4, -0.2,
-        0.1,  3.8,  0.3,
-       -0.3,  0.2,  4.1};
+    const std::array<double, 9> base_A = {3.6, 0.4, -0.2, 0.1, 3.8, 0.3, -0.3, 0.2, 4.1};
     SystemSpec pbc_sys;
     pbc_sys.nspins = {2, 2};
     pbc_sys.atoms = {make_atom("Li", 0.2, 0.3, 0.4), make_atom("H", 1.7, 1.9, 2.1)};
@@ -1183,9 +1163,7 @@ void test_pbc_ewald() {
     std::array<double, 9> sheared_A{};
     for (int r = 0; r < 3; ++r) {
       for (int c = 0; c < 3; ++c) {
-        sheared_A[r * 3 + c] = base_A[r * 3 + 0] * U[0][c] +
-                               base_A[r * 3 + 1] * U[1][c] +
-                               base_A[r * 3 + 2] * U[2][c];
+        sheared_A[r * 3 + c] = base_A[r * 3 + 0] * U[0][c] + base_A[r * 3 + 1] * U[1][c] + base_A[r * 3 + 2] * U[2][c];
       }
     }
     SystemSpec sheared_sys = pbc_sys;
@@ -1205,8 +1183,8 @@ void test_pbc_ewald() {
     }
     const auto b_shear = ew_shear.eval(R_shifted.matrix_view(), arena);
     CHECK_CLOSE(b_shear.v_total, b2.v_total, 1e-11, "LLL extreme-shear + periodic translation invariance");
-    std::printf("  [Ewald Shear+Shift] gamma_diff=%.2e, shear_diff=%.2e\n",
-                std::abs(b1.v_total - b3.v_total), std::abs(b_shear.v_total - b2.v_total));
+    std::printf("  [Ewald Shear+Shift] gamma_diff=%.2e, shear_diff=%.2e\n", std::abs(b1.v_total - b3.v_total),
+                std::abs(b_shear.v_total - b2.v_total));
   }
 }
 
@@ -1273,11 +1251,9 @@ void test_jax_golden_parity() {
 
     double max_t_err = 0.0, max_v_err = 0.0, max_el_err = 0.0;
     for (std::size_t w = 0; w < 8; ++w) {
-      const auto br = le_lih.eval_walker(
-          fnet_lih_wf, ConstMatrixView(pos8.data() + 12 * w, 4, 3), rng, arena);
+      const auto br = le_lih.eval_walker(fnet_lih_wf, ConstMatrixView(pos8.data() + 12 * w, 4, 3), rng, arena);
       max_t_err = std::max(max_t_err, std::abs(br.kinetic_re - ref_T[w]));
-      max_v_err = std::max(max_v_err, std::max({std::abs(br.v_ee - ref_Vee[w]),
-                                                std::abs(br.v_ei_or_local - ref_VeI[w]),
+      max_v_err = std::max(max_v_err, std::max({std::abs(br.v_ee - ref_Vee[w]), std::abs(br.v_ei_or_local - ref_VeI[w]),
                                                 std::abs(br.v_ii - ref_VII[w])}));
       max_el_err = std::max(max_el_err, std::abs(br.total_re - ref_EL[w]));
       CHECK_CLOSE(br.kinetic_re, ref_T[w], 2e-11, "ferminet_lih kinetic_T");
@@ -1290,13 +1266,13 @@ void test_jax_golden_parity() {
     // Also verify OpenMP `eval_batch` reproduces `ref_EL` identically across threads!
     std::vector<double> batch_el(8, 0.0);
     Tensor<double> batch_grad({8, 12});
-    le_lih.eval_batch(fnet_lih_wf, ConstMatrixView(pos8.data(), 8, 12), 123ULL, 0ULL,
-                      batch_el.data(), nullptr, nullptr, batch_grad.matrix_view());
+    le_lih.eval_batch(fnet_lih_wf, ConstMatrixView(pos8.data(), 8, 12), 123ULL, 0ULL, batch_el.data(), nullptr, nullptr,
+                      batch_grad.matrix_view());
     for (std::size_t w = 0; w < 8; ++w) {
       CHECK_CLOSE(batch_el[w], ref_EL[w], 2e-11, "ferminet_lih eval_batch E_L");
     }
-    std::printf("  [Golden: ferminet_lih 8w]  max |dT|=%.2e, max |dV|=%.2e, max |dE_L|=%.2e\n",
-                max_t_err, max_v_err, max_el_err);
+    std::printf("  [Golden: ferminet_lih 8w]  max |dT|=%.2e, max |dV|=%.2e, max |dE_L|=%.2e\n", max_t_err, max_v_err,
+                max_el_err);
   }
 
   // 3c. `local_energy_all_electron`: ALL 4 Psiformer BeH walkers (`T, V_ee, V_eI, V_II, E_L`)!
@@ -1330,10 +1306,8 @@ void test_jax_golden_parity() {
     for (std::size_t w = 0; w < 4; ++w) {
       std::vector<double> gw(grd4.begin() + static_cast<std::ptrdiff_t>(15 * w),
                              grd4.begin() + static_cast<std::ptrdiff_t>(15 * (w + 1)));
-      GoldenJetOracleWavefunction oracle_wf(
-          beh_sys, PsiVal{sgn4[w], log4[w], false}, std::move(gw), lap4[w]);
-      const auto br = le_beh.eval_walker(
-          oracle_wf, ConstMatrixView(pos4.data() + 15 * w, 5, 3), rng, arena);
+      GoldenJetOracleWavefunction oracle_wf(beh_sys, PsiVal{sgn4[w], log4[w], false}, std::move(gw), lap4[w]);
+      const auto br = le_beh.eval_walker(oracle_wf, ConstMatrixView(pos4.data() + 15 * w, 5, 3), rng, arena);
       max_el_err = std::max(max_el_err, std::abs(br.total_re - ref_EL[w]));
       CHECK_CLOSE(br.kinetic_re, ref_T[w], 1e-12, "psiformer_beh kinetic_T");
       CHECK_CLOSE(br.v_ee, ref_Vee[w], 1e-14, "psiformer_beh V_ee");
@@ -1389,14 +1363,12 @@ void test_jax_golden_parity() {
     const auto& ref_EL = gd_ecp.get("local_energy_E_L").data;
 
     for (bool use_fast_se : {false, true}) {
-      GoldenIsoFermiNetWavefunction c_wf(
-          le_carbon.effective_system(), gd_ecp, 4, 16, 8, use_fast_se);
+      GoldenIsoFermiNetWavefunction c_wf(le_carbon.effective_system(), gd_ecp, 4, 16, 8, use_fast_se);
       double max_t = 0.0, max_vloc = 0.0, max_vnl = 0.0, max_el = 0.0;
       for (std::size_t w = 0; w < 4; ++w) {
         const double* rot_w = rots.data() + 36 * w;
-        const auto br = le_carbon.eval_walker(
-            c_wf, ConstMatrixView(pos4.data() + 12 * w, 4, 3), rng, arena,
-            nullptr, nullptr, rot_w, nullptr);
+        const auto br = le_carbon.eval_walker(c_wf, ConstMatrixView(pos4.data() + 12 * w, 4, 3), rng, arena, nullptr,
+                                              nullptr, rot_w, nullptr);
         max_t = std::max(max_t, std::abs(br.kinetic_re - ref_T[w]));
         max_vloc = std::max(max_vloc, std::abs(br.v_ei_or_local - ref_Vloc[w]));
         max_vnl = std::max(max_vnl, std::abs(br.v_nonlocal_re - ref_Vnl[w]));
@@ -1463,8 +1435,7 @@ void test_ecp_eigenstates_and_phase_cv() {
   opts_ref.quad_rule = "lebedev-302";
   opts_ref.phase_control_variate = false;
   NonlocalECPTable nl_ref302(fe1, ptrs, opts_ref);
-  const auto vnl_ref = nl_ref302.eval_walker(
-      cwf, ConstMatrixView(r_pt, 1, 3), rng, arena, &jres.psi, g_im.data());
+  const auto vnl_ref = nl_ref302.eval_walker(cwf, ConstMatrixView(r_pt, 1, 3), rng, arena, &jres.psi, g_im.data());
 
   // Compare variance across 64 random SO(3) rotations with `icosahedron-12`: PhaseCV ON vs OFF!
   PPOptions opts_cv_on = opts;
@@ -1494,16 +1465,16 @@ void test_ecp_eigenstates_and_phase_cv() {
               std::sqrt(mse_off), std::sqrt(mse_on), std::sqrt(mse_off / std::max(mse_on, 1e-30)));
 
   // Verify ALL 23 spherical quadrature rules have unit weight sum and exact unit norm points!
-  const char* all_qnames[23] = {
-      "antipodal-2", "tetrahedron-4", "lebedev-6", "icosahedron-12", "lebedev-14",
-      "octahedral-18", "spherical-24", "lebedev-26", "icosahedral-32", "lebedev-38",
-      "lebedev-50", "icosahedral-62", "icosahedral-72", "lebedev-74", "lebedev-86",
-      "icosahedral-92", "lebedev-110", "lebedev-146", "lebedev-170", "lebedev-194",
-      "lebedev-230", "lebedev-266", "lebedev-302"};
+  const char* all_qnames[23] = {"antipodal-2",    "tetrahedron-4",  "lebedev-6",      "icosahedron-12", "lebedev-14",
+                                "octahedral-18",  "spherical-24",   "lebedev-26",     "icosahedral-32", "lebedev-38",
+                                "lebedev-50",     "icosahedral-62", "icosahedral-72", "lebedev-74",     "lebedev-86",
+                                "icosahedral-92", "lebedev-110",    "lebedev-146",    "lebedev-170",    "lebedev-194",
+                                "lebedev-230",    "lebedev-266",    "lebedev-302"};
   for (const char* qn : all_qnames) {
     const auto qr = get_quadrature_rule(qn);
     double wsum = 0.0;
-    for (double w : qr.weights) wsum += w;
+    for (double w : qr.weights)
+      wsum += w;
     CHECK_CLOSE(wsum, 1.0, 1e-14, qn);
   }
 }
@@ -1611,10 +1582,9 @@ void test_ph_and_gen_ecp() {
     SystemSpec sf6_sys;
     sf6_sys.nspins = {2, 2};
     sf6_sys.atoms = {
-        make_atom("S", 0.0, 0.0, 0.0),
-        make_atom("F",  d_sf, 0.0, 0.0), make_atom("F", -d_sf, 0.0, 0.0),
-        make_atom("F", 0.0,  d_sf, 0.0), make_atom("F", 0.0, -d_sf, 0.0),
-        make_atom("F", 0.0, 0.0,  d_sf), make_atom("F", 0.0, 0.0, -d_sf),
+        make_atom("S", 0.0, 0.0, 0.0),   make_atom("F", d_sf, 0.0, 0.0),  make_atom("F", -d_sf, 0.0, 0.0),
+        make_atom("F", 0.0, d_sf, 0.0),  make_atom("F", 0.0, -d_sf, 0.0), make_atom("F", 0.0, 0.0, d_sf),
+        make_atom("F", 0.0, 0.0, -d_sf),
     };
     // 1) 60e Pure-Local zero-NL `S_pure_v2` drop-in (`pp_symbols = {"S"}`)
     HamiltonianOptions sf6_pure_opts;
@@ -1635,10 +1605,9 @@ void test_ph_and_gen_ecp() {
     CHECK_CLOSE(le_sf6_48.effective_system().atoms[0].charge, 6.0, 1e-15, "SF6 48e S charge");
     CHECK_CLOSE(le_sf6_48.effective_system().atoms[1].charge, 7.0, 1e-15, "SF6 48e F charge");
     const double r_sf6_cusp[12] = {
-        0.0, 0.0, 0.0,     // exact S nucleus r=0
-        d_sf, 0.0, 0.0,    // exact F nucleus r=0
-        0.4, 0.3, -0.2,
-        -0.5, d_sf - 0.3, 0.25,
+        0.0,  0.0, 0.0,  // exact S nucleus r=0
+        d_sf, 0.0, 0.0,  // exact F nucleus r=0
+        0.4,  0.3, -0.2, -0.5, d_sf - 0.3, 0.25,
     };
     double vee_s, vei_s, vii_s;
     le_sf6_48.eval_local_potentials(ConstMatrixView(r_sf6_cusp, 4, 3), arena, vee_s, vei_s, vii_s);
@@ -1681,10 +1650,10 @@ void test_ph_and_gen_ecp() {
   SystemSpec mix_sys;
   mix_sys.nspins = {2, 2};
   mix_sys.atoms = {
-      make_atom("Fe", 0.0, 0.0, 0.0),     // PH (raw Z=26 -> auto-reduced to 16!)
-      make_atom("C", 3.4, -0.3, 0.2),     // Built-in GenECP (raw Z=6 -> 4)
-      make_atom("O", -3.2, 0.9, -0.4),    // Custom JSON erf_alpha GenECP (raw Z=8 -> 6)
-      make_atom("H", 0.3, 3.1, 1.8),      // All-electron
+      make_atom("Fe", 0.0, 0.0, 0.0),   // PH (raw Z=26 -> auto-reduced to 16!)
+      make_atom("C", 3.4, -0.3, 0.2),   // Built-in GenECP (raw Z=6 -> 4)
+      make_atom("O", -3.2, 0.9, -0.4),  // Custom JSON erf_alpha GenECP (raw Z=8 -> 6)
+      make_atom("H", 0.3, 3.1, 1.8),    // All-electron
   };
 
   HamiltonianOptions mix_opts;
@@ -1699,10 +1668,10 @@ void test_ph_and_gen_ecp() {
 
   // Place electrons right inside the PH (`Fe`), GenECP (`C`), and GenErf (`O`) core regions!
   const double R_mix_data[12] = {
-      0.38, -0.35,  0.26,   // inside Fe PH core (r ~ 0.58 Bohr)
-      3.65, -0.10,  0.42,   // inside C GenECP core (r ~ 0.38 Bohr from C)
-     -2.95,  0.70, -0.20,   // inside O GenErf core (r ~ 0.38 Bohr from O)
-     -0.25,  0.48, -0.35,   // inside Fe PH core (r ~ 0.64 Bohr)
+      0.38,  -0.35, 0.26,   // inside Fe PH core (r ~ 0.58 Bohr)
+      3.65,  -0.10, 0.42,   // inside C GenECP core (r ~ 0.38 Bohr from C)
+      -2.95, 0.70,  -0.20,  // inside O GenErf core (r ~ 0.38 Bohr from O)
+      -0.25, 0.48,  -0.35,  // inside Fe PH core (r ~ 0.64 Bohr)
   };
   const ConstMatrixView R_mix(R_mix_data, 4, 3);
 
@@ -1731,12 +1700,8 @@ void test_ph_and_gen_ecp() {
 
   // Reference divergence `-sum_i div_i(M_i(R) * grad_i Psi(R)) / Psi(R)` via central FD on flux `F = M * grad(ln Psi)`:
   // Note: `(-div(M grad Psi)) / Psi = -div(M grad ln Psi) - (grad ln Psi)^T M (grad ln Psi)`!
-  auto eval_flux_re_im = [&](const Wavefunction& wf,
-                             const double* r_pt,
-                             double* flux_re_12,
-                             double* flux_im_12,
-                             double& gm_re,
-                             double& gm_im) {
+  auto eval_flux_re_im = [&](const Wavefunction& wf, const double* r_pt, double* flux_re_12, double* flux_im_12,
+                             double& gm_re, double& gm_im) {
     double M_loc[36] = {}, b_loc[12] = {};
     for (int i = 0; i < 4; ++i) {
       M_loc[9 * i + 0] = M_loc[9 * i + 4] = M_loc[9 * i + 8] = 0.5;
@@ -1755,20 +1720,20 @@ void test_ph_and_gen_ecp() {
         double fre = 0.0, fim = 0.0;
         for (int c = 0; c < 3; ++c) {
           fre += Mi[3 * r + c] * gre[3 * i + c];
-          if (wf.is_complex()) fim += Mi[3 * r + c] * gim[3 * i + c];
+          if (wf.is_complex())
+            fim += Mi[3 * r + c] * gim[3 * i + c];
         }
         flux_re_12[3 * i + r] = fre;
-        if (flux_im_12) flux_im_12[3 * i + r] = fim;
+        if (flux_im_12)
+          flux_im_12[3 * i + r] = fim;
         gm_re += gre[3 * i + r] * fre - (wf.is_complex() ? gim[3 * i + r] * fim : 0.0);
-        if (wf.is_complex()) gm_im += gre[3 * i + r] * fim + gim[3 * i + r] * fre;
+        if (wf.is_complex())
+          gm_im += gre[3 * i + r] * fim + gim[3 * i + r] * fre;
       }
     }
   };
 
-  auto check_metric_kinetic_fd = [&](const Wavefunction& wf,
-                                     double actual_re,
-                                     double actual_im,
-                                     const char* tag) {
+  auto check_metric_kinetic_fd = [&](const Wavefunction& wf, double actual_re, double actual_im, const char* tag) {
     double f0_re[12] = {}, f0_im[12] = {}, gm_re = 0.0, gm_im = 0.0;
     eval_flux_re_im(wf, R_mix_data, f0_re, f0_im, gm_re, gm_im);
     double div_re = 0.0, div_im = 0.0;
@@ -1781,8 +1746,10 @@ void test_ph_and_gen_ecp() {
       std::memcpy(rm1, R_mix_data, sizeof(rm1));
       std::memcpy(rp2, R_mix_data, sizeof(rp2));
       std::memcpy(rm2, R_mix_data, sizeof(rm2));
-      rp1[d] += h; rm1[d] -= h;
-      rp2[d] += 2.0 * h; rm2[d] -= 2.0 * h;
+      rp1[d] += h;
+      rm1[d] -= h;
+      rp2[d] += 2.0 * h;
+      rm2[d] -= 2.0 * h;
       eval_flux_re_im(wf, rp1, fp1_re, fp1_im, tmp1, tmp2);
       eval_flux_re_im(wf, rm1, fm1_re, fm1_im, tmp1, tmp2);
       eval_flux_re_im(wf, rp2, fp2_re, fp2_im, tmp1, tmp2);
@@ -1798,8 +1765,8 @@ void test_ph_and_gen_ecp() {
     if (wf.is_complex()) {
       CHECK_CLOSE(actual_im, ref_im, 1e-10, tag);
     }
-    std::printf("  [1-Pass Cholesky %s] err_re=%.2e, err_im=%.2e\n",
-                tag, std::abs(actual_re - ref_re), std::abs(actual_im - ref_im));
+    std::printf("  [1-Pass Cholesky %s] err_re=%.2e, err_im=%.2e\n", tag, std::abs(actual_re - ref_re),
+                std::abs(actual_im - ref_im));
   };
 
   check_metric_kinetic_fd(real_mix_wf, br_real.kinetic_re, 0.0, "Real PH+GenECP");
@@ -1809,12 +1776,14 @@ void test_ph_and_gen_ecp() {
   const auto br_cplx = le_mix.eval_walker(cplx_mix_wf, R_mix, rng, arena);
   check_metric_kinetic_fd(cplx_mix_wf, br_cplx.kinetic_re, br_cplx.kinetic_im, "Complex PH+GenECP");
 
-  // 5c. Verify PBC Ewald + fused `PHTable` + `LocalECPTable` + `GenErfLocalTable` gamma invariance AND r == 0 finiteness!
+  // 5c. Verify PBC Ewald + fused `PHTable` + `LocalECPTable` + `GenErfLocalTable` gamma invariance AND r == 0
+  // finiteness!
   {
     SystemSpec pbc_core = mix_sys;
     const std::array<double, 9> lat_c = {5.5, 0.3, -0.2, 0.0, 5.7, 0.4, -0.1, 0.2, 5.9};
     pbc_core.pbc = LatticeSpec::from_lattice(lat_c.data());
-    // Replace H with Si (`ccecp` LocalECPTable) so ALL 3 hook types (`PH`, `GenErf`, `LocalECP`) are active simultaneously!
+    // Replace H with Si (`ccecp` LocalECPTable) so ALL 3 hook types (`PH`, `GenErf`, `LocalECP`) are active
+    // simultaneously!
     pbc_core.atoms[3] = make_atom("Si", 2.2, 2.1, 2.5);
     HamiltonianOptions pbc_opts1 = mix_opts;
     pbc_opts1.pp_per_element["Si"] = "ccecp";
@@ -1827,10 +1796,7 @@ void test_ph_and_gen_ecp() {
 
     // Put electron 0 EXACTLY at Fe nucleus (0,0,0) and electron 2 EXACTLY at O nucleus (-0.8, 0.9, -0.4)!
     const double R_cusp[12] = {
-        0.0,   0.0,  0.0,
-        1.1,  -0.3,  0.2,
-       -0.8,   0.9, -0.4,
-        2.2,   2.1,  2.5,
+        0.0, 0.0, 0.0, 1.1, -0.3, 0.2, -0.8, 0.9, -0.4, 2.2, 2.1, 2.5,
     };
     double vee1, vei1, vii1, vee2, vei2, vii2;
     le_p1.eval_local_potentials(ConstMatrixView(R_cusp, 4, 3), arena, vee1, vei1, vii1);
@@ -1839,8 +1805,7 @@ void test_ph_and_gen_ecp() {
     CHECK_CLOSE(vee1 + vei1 + vii1, vee2 + vei2 + vii2, 1e-10,
                 "PBC fused (PH + LocalECP + GenErf) gamma invariance right at r=0!");
     std::printf("  [PBC 3-Hook Fusion at r=0] E_pot(g=0.48)=%.12f vs E_pot(g=0.92)=%.12f (diff=%.2e)\n",
-                vee1 + vei1 + vii1, vee2 + vei2 + vii2,
-                std::abs((vee1 + vei1 + vii1) - (vee2 + vei2 + vii2)));
+                vee1 + vei1 + vii1, vee2 + vei2 + vii2, std::abs((vee1 + vei1 + vii1) - (vee2 + vei2 + vii2)));
   }
 }
 
@@ -1866,8 +1831,10 @@ void test_multistate_observables_and_rdm() {
   s_orth.system = he_sys;
   s_orth.basis = he_bas;
   s_orth.mo_coeff_alpha.resize({2, 2});
-  s_orth.mo_coeff_alpha(0, 0) = 1.0; s_orth.mo_coeff_alpha(1, 0) = 0.2;
-  s_orth.mo_coeff_alpha(0, 1) = -0.3; s_orth.mo_coeff_alpha(1, 1) = 0.9;
+  s_orth.mo_coeff_alpha(0, 0) = 1.0;
+  s_orth.mo_coeff_alpha(1, 0) = 0.2;
+  s_orth.mo_coeff_alpha(0, 1) = -0.3;
+  s_orth.mo_coeff_alpha(1, 1) = 0.9;
   s_orth.num_dets = 2;
   s_orth.num_states = 2;
   s_orth.occ_alpha = {0, 1};
@@ -1880,8 +1847,7 @@ void test_multistate_observables_and_rdm() {
 
   ScfWavefunction wf_orth(s_orth), wf_mix(s_mix);
   const double R_2states[12] = {
-      0.3, -0.4, 0.5,  -0.6, 0.2, -0.3,
-     -0.2,  0.7, 0.1,   0.5, 0.3, -0.8,
+      0.3, -0.4, 0.5, -0.6, 0.2, -0.3, -0.2, 0.7, 0.1, 0.5, 0.3, -0.8,
   };
 
   LocalEnergyEvaluator le_he(he_sys);
@@ -1917,8 +1883,8 @@ void test_multistate_observables_and_rdm() {
     // Note: in `wf_orth` det 0 (`0,0`) is singlet (`S^2=0`), det 1 (`1,0`) is mixed (`S^2=1`), so Tr(S^2) is invariant!
     Tensor<double> s2_mat_orth;
     eval_s2_matrix(wf_orth, ConstMatrixView(R_2states, 2, 6), arena, s2_mat_orth);
-    CHECK_CLOSE(s2_mat(0, 0) + s2_mat(1, 1), s2_mat_orth(0, 0) + s2_mat_orth(1, 1),
-                1e-12, "Multi-state Tr(S^2) GL(S) invariance");
+    CHECK_CLOSE(s2_mat(0, 0) + s2_mat(1, 1), s2_mat_orth(0, 0) + s2_mat_orth(1, 1), 1e-12,
+                "Multi-state Tr(S^2) GL(S) invariance");
 
     // ROHF doublet (Li 3e: nspins={2, 1}, restricted MOs -> exact S^2 == 0.75 pointwise!)
     SystemSpec li_doublet;
@@ -1933,8 +1899,7 @@ void test_multistate_observables_and_rdm() {
     ScfWavefunction wf_doublet(sp_doublet);
     Tensor<double> R3({3, 3});
     rng.fill_normal(R3.data(), R3.size(), 0.0, 0.8);
-    CHECK_CLOSE(eval_s2_local(wf_doublet, R3.matrix_view(), arena), 0.75, 1e-13,
-                "ROHF doublet exact S^2 == 0.75");
+    CHECK_CLOSE(eval_s2_local(wf_doublet, R3.matrix_view(), arena), 0.75, 1e-13, "ROHF doublet exact S^2 == 0.75");
   }
 
   // 6c. Dipole, Multi-state Dipole, and Hellmann-Feynman Forces vs FD!
@@ -1953,11 +1918,9 @@ void test_multistate_observables_and_rdm() {
         auto pot_at = [&](double delta) {
           SystemSpec s_pert = lih;
           s_pert.atoms[a].coords[d] += delta;
-          return potential_electron_nuclear_obc(s_pert, R4.matrix_view()) +
-                 potential_nuclear_nuclear_obc(s_pert);
+          return potential_electron_nuclear_obc(s_pert, R4.matrix_view()) + potential_nuclear_nuclear_obc(s_pert);
         };
-        const double fd_f = -(-pot_at(2.0 * h) + 8.0 * pot_at(h) - 8.0 * pot_at(-h) + pot_at(-2.0 * h)) /
-                            (12.0 * h);
+        const double fd_f = -(-pot_at(2.0 * h) + 8.0 * pot_at(h) - 8.0 * pot_at(-h) + pot_at(-2.0 * h)) / (12.0 * h);
         CHECK_CLOSE(hf_forces(a, d), fd_f, 1e-10, "Hellmann-Feynman nuclear force vs 4th-order FD");
       }
     }
@@ -1980,7 +1943,8 @@ void test_multistate_observables_and_rdm() {
     be_scf.basis = AOBasis::sto3g(be_sys);  // 5 AOs
     be_scf.restricted = true;
     be_scf.mo_coeff_alpha.resize({5, 5});
-    for (std::size_t i = 0; i < 5; ++i) be_scf.mo_coeff_alpha(i, i) = 1.0;
+    for (std::size_t i = 0; i < 5; ++i)
+      be_scf.mo_coeff_alpha(i, i) = 1.0;
 
     ScfWavefunction be_wf(be_scf);
     DensityMatrixEvaluator dm_eval(be_scf);
@@ -2002,8 +1966,7 @@ void test_multistate_observables_and_rdm() {
     diag_st.positions.resize({B, 3});
     diag_st.probabilities.resize(B);
     for (std::size_t w = 0; w < B; ++w) {
-      std::memcpy(diag_st.positions.matrix_view().row_ptr(w),
-                  walkers_sp2.matrix_view().row_ptr(w), 3 * sizeof(double));
+      std::memcpy(diag_st.positions.matrix_view().row_ptr(w), walkers_sp2.matrix_view().row_ptr(w), 3 * sizeof(double));
       diag_st.probabilities[w] = dm_sp2.eval_hf_prob(diag_st.positions.matrix_view().row_ptr(w), arena);
     }
     Tensor<double> rho_sp2;
@@ -2048,7 +2011,8 @@ void test_multistate_observables_and_rdm() {
       sp3_scf.basis = AOBasis::sto3g(sp3_sys);  // 3 AOs
       sp3_scf.restricted = false;
       sp3_scf.mo_coeff_alpha.resize({3, 3}, true);
-      for (std::size_t i = 0; i < 3; ++i) sp3_scf.mo_coeff_alpha(i, i) = 1.0;
+      for (std::size_t i = 0; i < 3; ++i)
+        sp3_scf.mo_coeff_alpha(i, i) = 1.0;
       ScfWavefunction sp3_wf(sp3_scf);
       DensityMatrixEvaluator dm_sp3(sp3_scf);
 
@@ -2064,10 +2028,8 @@ void test_multistate_observables_and_rdm() {
       diag3.positions.resize({16, 3});
       diag3.probabilities.resize(16);
       for (std::size_t w = 0; w < 16; ++w) {
-        std::memcpy(diag3.positions.matrix_view().row_ptr(w), w3.matrix_view().row_ptr(w),
-                    3 * sizeof(double));
-        diag3.probabilities[w] =
-            dm_sp3.eval_hf_prob(diag3.positions.matrix_view().row_ptr(w), arena);
+        std::memcpy(diag3.positions.matrix_view().row_ptr(w), w3.matrix_view().row_ptr(w), 3 * sizeof(double));
+        diag3.probabilities[w] = dm_sp3.eval_hf_prob(diag3.positions.matrix_view().row_ptr(w), arena);
       }
       Tensor<double> rho_sp3;
       dm_sp3.eval_one_rdm_batch(sp3_wf, w3.matrix_view(), diag3, rho_sp3);
@@ -2104,16 +2066,28 @@ void test_multistate_observables_and_rdm() {
 
         // Exact trace == 2.0 check using 2 walkers at (-20,0,0),(20,0,0) with r' at atom 0 and atom 1
         Tensor<double> wb2({2, 6}, true);
-        wb2(0, 0) = -20.1; wb2(0, 1) = 0.05; wb2(0, 2) = -0.04;
-        wb2(0, 3) =  20.1; wb2(0, 4) = -0.05; wb2(0, 5) = 0.04;
-        wb2(1, 0) = -20.1; wb2(1, 1) = 0.05; wb2(1, 2) = -0.04;
-        wb2(1, 3) =  20.1; wb2(1, 4) = -0.05; wb2(1, 5) = 0.04;
+        wb2(0, 0) = -20.1;
+        wb2(0, 1) = 0.05;
+        wb2(0, 2) = -0.04;
+        wb2(0, 3) = 20.1;
+        wb2(0, 4) = -0.05;
+        wb2(0, 5) = 0.04;
+        wb2(1, 0) = -20.1;
+        wb2(1, 1) = 0.05;
+        wb2(1, 2) = -0.04;
+        wb2(1, 3) = 20.1;
+        wb2(1, 4) = -0.05;
+        wb2(1, 5) = 0.04;
 
         DensityState st_b2;
         st_b2.positions.resize({2, 3}, true);
         st_b2.probabilities.resize(2);
-        st_b2.positions(0, 0) = -20.1; st_b2.positions(0, 1) = 0.05; st_b2.positions(0, 2) = -0.04;
-        st_b2.positions(1, 0) =  20.1; st_b2.positions(1, 1) = -0.05; st_b2.positions(1, 2) = 0.04;
+        st_b2.positions(0, 0) = -20.1;
+        st_b2.positions(0, 1) = 0.05;
+        st_b2.positions(0, 2) = -0.04;
+        st_b2.positions(1, 0) = 20.1;
+        st_b2.positions(1, 1) = -0.05;
+        st_b2.positions(1, 2) = 0.04;
         for (std::size_t w = 0; w < 2; ++w) {
           const double p = dm_b2.eval_hf_prob(st_b2.positions.matrix_view().row_ptr(w), arena);
           CHECK_TRUE(p > 1e-6 && std::isfinite(p));
@@ -2123,9 +2097,9 @@ void test_multistate_observables_and_rdm() {
         dm_b2.eval_one_rdm_batch(b2_wf, wb2.matrix_view(), st_b2, rho_b2);
         CHECK_TRUE(rho_b2.dim(0) == 1 && rho_b2.dim(1) == 2 && rho_b2.dim(2) == 2);
         const double tr_b2 = rho_b2(0, 0, 0) + rho_b2(0, 1, 1);
-        CHECK_CLOSE(tr_b2, 2.0, 1e-12,
-                    is_restricted ? "P0.6b nspins={0,2} restricted trace == 2.0"
-                                  : "P0.6b nspins={0,2} beta-only trace == 2.0");
+        CHECK_CLOSE(
+            tr_b2, 2.0, 1e-12,
+            is_restricted ? "P0.6b nspins={0,2} restricted trace == 2.0" : "P0.6b nspins={0,2} beta-only trace == 2.0");
 
         // Also verify RWMH init_state + eval_one_rdm_batch runs without 1e-300 clamp blowup
         Tensor<double> wb2_mc({16, 6}, true);
@@ -2174,8 +2148,7 @@ void test_multistate_observables_and_rdm() {
         std::complex<double> eval_state_c(std::size_t st, ConstMatrixView R) const {
           const double r0x = R(0, 0), r0y = R(0, 1), r0z = R(0, 2);
           const double r1x = R(1, 0), r1y = R(1, 1), r1z = R(1, 2);
-          const double env = std::exp(-0.15 * (r0x * r0x + r0y * r0y + r0z * r0z +
-                                               r1x * r1x + r1y * r1y + r1z * r1z));
+          const double env = std::exp(-0.15 * (r0x * r0x + r0y * r0y + r0z * r0z + r1x * r1x + r1y * r1y + r1z * r1z));
           if (st == 0) {
             return std::complex<double>(1.2 + 0.4 * r0x - 0.2 * r1z, 0.7 * r0y + 0.5 * r1x) * env;
           }
@@ -2192,9 +2165,7 @@ void test_multistate_observables_and_rdm() {
             states_out[s] = PsiVal{std::arg(v), std::log(std::abs(v)), true};
           }
         }
-        JetEvalResult eval_jet(ConstMatrixView, double*, double*, Arena&, const double*) const override {
-          return {};
-        }
+        JetEvalResult eval_jet(ConstMatrixView, double*, double*, Arena&, const double*) const override { return {}; }
         PsiVal eval_param_grad(ConstMatrixView, double*, double*, Arena&, KfacBlockAccumulator*) const override {
           return {};
         }
@@ -2218,21 +2189,18 @@ void test_multistate_observables_and_rdm() {
       cd P[2][2], OP_s2[2][2], OP_dip[3][2][2];
       for (int j = 0; j < 2; ++j) {
         const ConstMatrixView Rj(&R_c[j][0], 2, 3);
-        const double Rj_swap[6] = {R_c[j][3], R_c[j][4], R_c[j][5],
-                                   R_c[j][0], R_c[j][1], R_c[j][2]};
+        const double Rj_swap[6] = {R_c[j][3], R_c[j][4], R_c[j][5], R_c[j][0], R_c[j][1], R_c[j][2]};
         const ConstMatrixView Rjs(Rj_swap, 2, 3);
-        const double esum[3] = {R_c[j][0] + R_c[j][3],
-                                R_c[j][1] + R_c[j][4],
-                                R_c[j][2] + R_c[j][5]};
+        const double esum[3] = {R_c[j][0] + R_c[j][3], R_c[j][1] + R_c[j][4], R_c[j][2] + R_c[j][5]};
         for (int i = 0; i < 2; ++i) {
           P[j][i] = cwf.eval_state_c(static_cast<std::size_t>(i), Rj);
           OP_s2[j][i] = 1.0 * P[j][i] - cwf.eval_state_c(static_cast<std::size_t>(i), Rjs);
-          for (int d = 0; d < 3; ++d) OP_dip[d][j][i] = esum[d] * P[j][i];
+          for (int d = 0; d < 3; ++d)
+            OP_dip[d][j][i] = esum[d] * P[j][i];
         }
       }
       const cd detP = P[0][0] * P[1][1] - P[0][1] * P[1][0];
-      const cd Pinv[2][2] = {{P[1][1] / detP, -P[0][1] / detP},
-                             {-P[1][0] / detP, P[0][0] / detP}};
+      const cd Pinv[2][2] = {{P[1][1] / detP, -P[0][1] / detP}, {-P[1][0] / detP, P[0][0] / detP}};
       for (int r = 0; r < 2; ++r) {
         for (int c = 0; c < 2; ++c) {
           const cd s2_ref = Pinv[r][0] * OP_s2[0][c] + Pinv[r][1] * OP_s2[1][c];
@@ -2252,8 +2220,7 @@ void test_multistate_observables_and_rdm() {
     // P1.2c noexcept check on CoreOrbitalSpec::{eval_point, eval_batch}
     static_assert(!noexcept(std::declval<const CoreOrbitalSpec&>().eval_point(nullptr)),
                   "CoreOrbitalSpec::eval_point must not be noexcept");
-    static_assert(!noexcept(std::declval<const CoreOrbitalSpec&>().eval_batch(
-                      ConstMatrixView{}, nullptr)),
+    static_assert(!noexcept(std::declval<const CoreOrbitalSpec&>().eval_batch(ConstMatrixView{}, nullptr)),
                   "CoreOrbitalSpec::eval_batch must not be noexcept");
 
     // Full RWMH burn-in (100 steps) + update on 4e Be
@@ -2315,20 +2282,15 @@ void test_hartree_fock() {
   SystemSpec ch4_sys;
   ch4_sys.nspins = {5, 5};
   ch4_sys.atoms = {
-      make_atom("C", 0.0, 0.0, 0.0),
-      make_atom("H",  1.186,  1.186,  1.186),
-      make_atom("H",  1.186, -1.186, -1.186),
-      make_atom("H", -1.186,  1.186, -1.186),
-      make_atom("H", -1.186, -1.186,  1.186),
+      make_atom("C", 0.0, 0.0, 0.0),         make_atom("H", 1.186, 1.186, 1.186),
+      make_atom("H", 1.186, -1.186, -1.186), make_atom("H", -1.186, 1.186, -1.186),
+      make_atom("H", -1.186, -1.186, 1.186),
   };
 
   const ClosedShellCase closed_cases[] = {
-      {"He",  he_sys,  -2.807783957540, 1e-10},
-      {"H2",  h2_sys,  -1.116714325063, 1e-10},
-      {"Be",  be_sys, -14.351880476202, 1e-10},
-      {"LiH", lih_sys, -7.862009272120, 1e-10},
-      {"H2O", h2o_sys,-74.962441649031, 1e-10},
-      {"CH4", ch4_sys,-39.726808976259, 1e-10},
+      {"He", he_sys, -2.807783957540, 1e-10},    {"H2", h2_sys, -1.116714325063, 1e-10},
+      {"Be", be_sys, -14.351880476202, 1e-10},   {"LiH", lih_sys, -7.862009272120, 1e-10},
+      {"H2O", h2o_sys, -74.962441649031, 1e-10}, {"CH4", ch4_sys, -39.726808976259, 1e-10},
   };
 
   double max_rhf_err = 0.0;
@@ -2338,8 +2300,8 @@ void test_hartree_fock() {
     const double err = std::abs(res.energy - tc.ref_energy);
     max_rhf_err = std::max(max_rhf_err, err);
     CHECK_CLOSE(res.energy, tc.ref_energy, tc.tol, tc.name);
-    std::printf("  [RHF %-3s] E = %16.12f Ha (PySCF diff = %.2e, %d iters)\n",
-                tc.name, res.energy, err, res.iterations);
+    std::printf("  [RHF %-3s] E = %16.12f Ha (PySCF diff = %.2e, %d iters)\n", tc.name, res.energy, err,
+                res.iterations);
   }
 
   // Verify d-shell (l = 2) McMurchie-Davidson integrals on 22-electron ScH in BOTH Spherical & Cartesian STO-3G!
@@ -2353,8 +2315,7 @@ void test_hartree_fock() {
     CHECK_TRUE(res_sph.converged && res_cart.converged);
     CHECK_CLOSE(res_sph.energy, -752.638296589965, 1e-9, "ScH STO-3G spherical d-shells");
     CHECK_CLOSE(res_cart.energy, -752.692356956003, 1e-9, "ScH STO-3G cartesian d-shells");
-    std::printf("  [RHF ScH d-shells] sph_err=%.2e, cart_err=%.2e\n",
-                std::abs(res_sph.energy - (-752.638296589965)),
+    std::printf("  [RHF ScH d-shells] sph_err=%.2e, cart_err=%.2e\n", std::abs(res_sph.energy - (-752.638296589965)),
                 std::abs(res_cart.energy - (-752.692356956003)));
   }
 
@@ -2431,8 +2392,7 @@ void test_hartree_fock() {
     const PsiVal psi_h2o = wf_h2o.eval_log_psi(R_h2o.matrix_view(), arena);
     CHECK_CLOSE(sda.logabsdet + sdb.logabsdet, psi_h2o.log_abs, 1e-13,
                 "H2O HF ScfWavefunction eval_slater_matrices vs eval_log_psi");
-    CHECK_CLOSE(sda.sign * sdb.sign, psi_h2o.sign_or_phase, 1e-15,
-                "H2O HF ScfWavefunction eval_slater_matrices sign");
+    CHECK_CLOSE(sda.sign * sdb.sign, psi_h2o.sign_or_phase, 1e-15, "H2O HF ScfWavefunction eval_slater_matrices sign");
 
     std::vector<double> grad_h2o(30);
     const auto jet_h2o = wf_h2o.eval_jet(R_h2o.matrix_view(), grad_h2o.data(), nullptr, arena);
@@ -2447,8 +2407,8 @@ void test_hartree_fock() {
     CHECK_TRUE(lih_nodiis.converged);
     CHECK_CLOSE(lih_nodiis.energy, -7.862009272120, 1e-10, "LiH RHF without DIIS");
 
-    std::printf("  [Open-Shell & ScfWavefunction] OH ROHF=%.12f, OH UHF=%.12f, max_rhf_err=%.2e\n",
-                oh_rohf.energy, oh_uhf.energy, max_rhf_err);
+    std::printf("  [Open-Shell & ScfWavefunction] OH ROHF=%.12f, OH UHF=%.12f, max_rhf_err=%.2e\n", oh_rohf.energy,
+                oh_uhf.energy, max_rhf_err);
   }
 }
 
@@ -2469,10 +2429,7 @@ void run_ham_benchmarks() {
     SystemSpec si_pbc;
     si_pbc.nspins = {4, 4};
     const double a0 = 5.13;  // FCC diamond primitive cell in Bohr
-    const std::array<double, 9> lat_si = {
-        0.0, a0,  a0,
-        a0,  0.0, a0,
-        a0,  a0,  0.0};
+    const std::array<double, 9> lat_si = {0.0, a0, a0, a0, 0.0, a0, a0, a0, 0.0};
     si_pbc.pbc = LatticeSpec::from_lattice(lat_si.data());
     si_pbc.atoms = {
         make_atom("Si", 0.0, 0.0, 0.0, false, 10),
@@ -2491,8 +2448,7 @@ void run_ham_benchmarks() {
           B, 1ULL, 0ULL,
           [&](std::size_t w, Arena& w_arena, PCG64&) {
             double vee, vei, vii;
-            le_si.eval_local_potentials(
-                ConstMatrixView(pos_si.matrix_view().row_ptr(w), 8, 3), w_arena, vee, vei, vii);
+            le_si.eval_local_potentials(ConstMatrixView(pos_si.matrix_view().row_ptr(w), 8, 3), w_arena, vee, vei, vii);
             v_out[w] = vee + vei + vii;
           },
           global_arena_pool(), nthreads);
@@ -2500,7 +2456,8 @@ void run_ham_benchmarks() {
     run_ewald_batch();  // warmup
     constexpr int kIters = 50;
     auto t0 = Clock::now();
-    for (int it = 0; it < kIters; ++it) run_ewald_batch();
+    for (int it = 0; it < kIters; ++it)
+      run_ewald_batch();
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count() / kIters;
     std::printf("  [%d-core] 256-walker Si-crystal (8e, ccECP+LLL Ewald, %zu G+): %.3f ms/batch (%.0f walkers/s!)\n",
                 nthreads, le_si.ewald().num_half_g(), ms, (B * 1000.0) / ms);
@@ -2523,18 +2480,18 @@ void run_ham_benchmarks() {
     std::vector<double> el_out(B);
     Tensor<double> g_out({B, 12});
 
-    le_c.eval_batch(c_wf, pos_c.matrix_view(), 42ULL, 1ULL, el_out.data(), nullptr, nullptr,
-                    g_out.matrix_view(), {}, global_arena_pool(), nthreads);
+    le_c.eval_batch(c_wf, pos_c.matrix_view(), 42ULL, 1ULL, el_out.data(), nullptr, nullptr, g_out.matrix_view(), {},
+                    global_arena_pool(), nthreads);
     constexpr int kIters = 40;
     auto t0 = Clock::now();
     for (int it = 0; it < kIters; ++it) {
-      le_c.eval_batch(c_wf, pos_c.matrix_view(), 42ULL, static_cast<std::uint64_t>(it),
-                      el_out.data(), nullptr, nullptr, g_out.matrix_view(), {},
-                      global_arena_pool(), nthreads);
+      le_c.eval_batch(c_wf, pos_c.matrix_view(), 42ULL, static_cast<std::uint64_t>(it), el_out.data(), nullptr, nullptr,
+                      g_out.matrix_view(), {}, global_arena_pool(), nthreads);
     }
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count() / kIters;
-    std::printf("  [%d-core] 256-walker Carbon ccECP full local_energy (Jet + Nonlocal ECP): %.3f ms/batch (%.0f walkers/s!)\n",
-                nthreads, ms, (B * 1000.0) / ms);
+    std::printf(
+        "  [%d-core] 256-walker Carbon ccECP full local_energy (Jet + Nonlocal ECP): %.3f ms/batch (%.0f walkers/s!)\n",
+        nthreads, ms, (B * 1000.0) / ms);
   }
 
   // Benchmark C: FeO (22 valence electrons: Fe PH + O GenECP) 1-pass Cholesky metric + ScfWavefunction
@@ -2563,8 +2520,10 @@ void run_ham_benchmarks() {
     feo_scf.mo_coeff_beta.resize({feo_scf.basis.num_ao(), 9});
     rng.fill_normal(feo_scf.mo_coeff_alpha.data(), feo_scf.mo_coeff_alpha.size(), 0.0, 0.3);
     rng.fill_normal(feo_scf.mo_coeff_beta.data(), feo_scf.mo_coeff_beta.size(), 0.0, 0.3);
-    for (std::size_t i = 0; i < 13; ++i) feo_scf.mo_coeff_alpha(i, i) += 1.0;
-    for (std::size_t i = 0; i < 9; ++i) feo_scf.mo_coeff_beta(i, i) += 1.0;
+    for (std::size_t i = 0; i < 13; ++i)
+      feo_scf.mo_coeff_alpha(i, i) += 1.0;
+    for (std::size_t i = 0; i < 9; ++i)
+      feo_scf.mo_coeff_beta(i, i) += 1.0;
     ScfWavefunction feo_wf(feo_scf);
 
     Tensor<double> pos_feo({B, 66});
@@ -2572,14 +2531,13 @@ void run_ham_benchmarks() {
     std::vector<double> el_out(B);
     Tensor<double> g_out({B, 66});
 
-    le_feo.eval_batch(feo_wf, pos_feo.matrix_view(), 99ULL, 0ULL, el_out.data(), nullptr, nullptr,
-                      g_out.matrix_view(), {}, global_arena_pool(), nthreads);
+    le_feo.eval_batch(feo_wf, pos_feo.matrix_view(), 99ULL, 0ULL, el_out.data(), nullptr, nullptr, g_out.matrix_view(),
+                      {}, global_arena_pool(), nthreads);
     constexpr int kIters = 30;
     auto t0 = Clock::now();
     for (int it = 0; it < kIters; ++it) {
-      le_feo.eval_batch(feo_wf, pos_feo.matrix_view(), 99ULL, static_cast<std::uint64_t>(it),
-                        el_out.data(), nullptr, nullptr, g_out.matrix_view(), {},
-                        global_arena_pool(), nthreads);
+      le_feo.eval_batch(feo_wf, pos_feo.matrix_view(), 99ULL, static_cast<std::uint64_t>(it), el_out.data(), nullptr,
+                        nullptr, g_out.matrix_view(), {}, global_arena_pool(), nthreads);
     }
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count() / kIters;
     std::printf("  [%d-core] 256-walker FeO (22e, Fe-PH + O-GenECP 1-pass Cholesky): %.3f ms/batch (%.0f walkers/s!)\n",

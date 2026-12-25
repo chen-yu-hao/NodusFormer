@@ -31,12 +31,12 @@ namespace fs = std::filesystem;
 
 int g_fail = 0;
 
-#define CHECK(cond, msg)                                                                   \
-  do {                                                                                     \
-    if (!(cond)) {                                                                         \
-      std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));               \
-      ++g_fail;                                                                            \
-    }                                                                                      \
+#define CHECK(cond, msg)                                                     \
+  do {                                                                       \
+    if (!(cond)) {                                                           \
+      std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); \
+      ++g_fail;                                                              \
+    }                                                                        \
   } while (0)
 
 int pick_gpu_id() {
@@ -111,10 +111,14 @@ void test_r3_safe_hold_and_optimizer_overrides(int gpu_id) {
   std::mt19937_64 rng(20261214ULL);
   std::normal_distribution<double> nd(0.0, 1.0);
   std::vector<double> h_O(r * P), h_g(P), h_A(49, 0.0), h_G(16, 0.0), h_D(8, 0.5), p0(P, 0.1);
-  for (double& x : h_O) x = nd(rng);
-  for (double& x : h_g) x = 0.05 * nd(rng);
-  for (std::size_t i = 0; i < 7; ++i) h_A[i * 7 + i] = 1.0;
-  for (std::size_t i = 0; i < 4; ++i) h_G[i * 4 + i] = 1.0;
+  for (double& x : h_O)
+    x = nd(rng);
+  for (double& x : h_g)
+    x = 0.05 * nd(rng);
+  for (std::size_t i = 0; i < 7; ++i)
+    h_A[i * 7 + i] = 1.0;
+  for (std::size_t i = 0; i < 4; ++i)
+    h_G[i * 4 + i] = 1.0;
 
   DeviceBuffer<double> d_p, d_O, d_g, d_A, d_G, d_D;
   d_p.upload(p0.data(), P, ctx.stream());
@@ -144,10 +148,8 @@ void test_r3_safe_hold_and_optimizer_overrides(int gpu_id) {
 
   // ESCAPE overrides: Path 2A, hold_rprog_unity=true, nc=1e-3
   opt.set_lifecycle_overrides(
-      /*active=*/true, /*use_history=*/false, 0, 0.20, 0.0, true, true, true, 3e-4, false,
-      1e-3, 1e-3, false, 0.0);
-  const auto st_esc = opt.step_from_subsample(
-      ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, 32, -2.0, 5.0);
+      /*active=*/true, /*use_history=*/false, 0, 0.20, 0.0, true, true, true, 3e-4, false, 1e-3, 1e-3, false, 0.0);
+  const auto st_esc = opt.step_from_subsample(ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, 32, -2.0, 5.0);
   CHECK(st_esc.r2_history_slots == 0 && std::abs(st_esc.alpha - 0.20) < 1e-12 &&
             std::abs(st_esc.norm_constraint - 1e-3) < 1e-12 && st_esc.damping >= 1e-3 - 1e-12,
         "ESCAPE overrides enforce Path 2A, alpha=0.20, nc=1e-3, damping >= base");
@@ -156,37 +158,33 @@ void test_r3_safe_hold_and_optimizer_overrides(int gpu_id) {
   // Note: t=2 triggers cold-start logarithmic eigenbasis refresh (which flushes history);
   // t=3 accumulates slot 2 cleanly!
   opt.set_lifecycle_overrides(
-      /*active=*/true, /*use_history=*/true, 4, 0.35, 1.0, true, true, false, 1.5e-4, true,
-      2e-4, 2e-3, false, 0.0);
+      /*active=*/true, /*use_history=*/true, 4, 0.35, 1.0, true, true, false, 1.5e-4, true, 2e-4, 2e-3, false, 0.0);
   CHECK(opt.history_slot_count() == 0, "history starts empty on off->on toggle");
   (void)opt.step_from_subsample(ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, 32, -2.0, 0.1);
   (void)opt.step_from_subsample(ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, 32, -2.0, 0.1);
-  const auto st_std = opt.step_from_subsample(
-      ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, 32, -2.0, 0.1);
+  const auto st_std = opt.step_from_subsample(ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, 32, -2.0, 0.1);
   CHECK(st_std.r2_history_slots == 2 && std::abs(st_std.alpha - 0.35) < 1e-12,
         "STEADY overrides populate #R1 history slots and use ramped alpha_eff");
 
   // Toggle use_history ON -> OFF (downshift): MUST flush history immediately!
   opt.set_lifecycle_overrides(
-      /*active=*/true, /*use_history=*/false, 0, 0.20, 0.0, true, true, false, 3e-4, true,
-      2e-4, 2.5e-3, false, 0.0);
+      /*active=*/true, /*use_history=*/false, 0, 0.20, 0.0, true, true, false, 3e-4, true, 2e-4, 2.5e-3, false, 0.0);
   CHECK(opt.history_slot_count() == 0, "on->off toggle immediately flushes #R1 history ring buffer");
 
   // POLISH end (polish_progress = 1.0): nc_t MUST be capped cleanly at nc_min = 2e-4!
   opt.set_lifecycle_overrides(
-      /*active=*/true, /*use_history=*/true, 4, 0.45, 1.0, true, true, false, 1.5e-4, true,
-      2e-4, 2e-3, /*in_polish=*/true, /*polish_progress=*/1.0, 5.0e-2, 0.80, 0.12, 8.0, 6.0,
+      /*active=*/true, /*use_history=*/true, 4, 0.45, 1.0, true, true, false, 1.5e-4, true, 2e-4, 2e-3,
+      /*in_polish=*/true, /*polish_progress=*/1.0, 5.0e-2, 0.80, 0.12, 8.0, 6.0,
       /*lr_mult=*/0.25);
-  const auto st_pol = opt.step_from_subsample(
-      ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, 32, -2.0, 0.05);
-  CHECK(std::abs(st_pol.norm_constraint - 2e-4) < 1e-12,
-        "POLISH at progress=1.0 caps nc_t cleanly to nc_min = 2e-4");
+  const auto st_pol = opt.step_from_subsample(ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, 32, -2.0, 0.05);
+  CHECK(std::abs(st_pol.norm_constraint - 2e-4) < 1e-12, "POLISH at progress=1.0 caps nc_t cleanly to nc_min = 2e-4");
 
   // 3c. Real GPU test: POLISH lr_mult scales step_norm & actual parameter delta linearly
   //     when trust region nc_t is non-binding (small-gradient converged regime)!
   {
     std::vector<double> h_g_small(P);
-    for (std::size_t i = 0; i < P; ++i) h_g_small[i] = 1.0e-4 * h_g[i];
+    for (std::size_t i = 0; i < P; ++i)
+      h_g_small[i] = 1.0e-4 * h_g[i];
     DeviceBuffer<double> d_g_small;
     d_g_small.upload(h_g_small.data(), P, ctx.stream());
 
@@ -196,19 +194,19 @@ void test_r3_safe_hold_and_optimizer_overrides(int gpu_id) {
     c_nb.lr.decay = 0.0;
     c_nb.norm_anneal = {2.0e-4, 2.0e-4, 0};
 
-    auto run_small_grad_step = [&](bool lc_active, double progress, double lr_mult,
-                                   double& out_eff_lr_before, double& out_param_delta_norm) {
+    auto run_small_grad_step = [&](bool lc_active, double progress, double lr_mult, double& out_eff_lr_before,
+                                   double& out_param_delta_norm) {
       DeviceBuffer<double> d_p_local;
       d_p_local.upload(p0.data(), P, ctx.stream());
       GpuEkSpringOptimizer<double> opt_local(c_nb, blocks, P, &ctx, d_p_local.data());
       if (lc_active) {
         opt_local.set_lifecycle_overrides(
-            /*active=*/true, /*use_history=*/true, 4, 0.45, 1.0, false, true, false, 1.5e-4, true,
-            2.0e-4, 2.0e-3, /*in_polish=*/true, progress, 5.0e-2, 0.80, 0.12, 8.0, 6.0, lr_mult);
+            /*active=*/true, /*use_history=*/true, 4, 0.45, 1.0, false, true, false, 1.5e-4, true, 2.0e-4, 2.0e-3,
+            /*in_polish=*/true, progress, 5.0e-2, 0.80, 0.12, 8.0, 6.0, lr_mult);
       }
       out_eff_lr_before = opt_local.current_effective_lr();
-      const auto st = opt_local.step_from_subsample(
-          ctx, d_p_local.data(), d_g_small.data(), d_O.matrix_view(r, P), kin, 32, -2.0, 0.05);
+      const auto st = opt_local.step_from_subsample(ctx, d_p_local.data(), d_g_small.data(), d_O.matrix_view(r, P), kin,
+                                                    32, -2.0, 0.05);
       std::vector<double> p_after(P, 0.0);
       d_p_local.download(p_after.data(), P, ctx.stream());
       ctx.synchronize();
@@ -230,24 +228,19 @@ void test_r3_safe_hold_and_optimizer_overrides(int gpu_id) {
     const auto st_0625 = run_small_grad_step(true, 0.5, 0.625, lr_0625, dp_0625);
     const auto st_025 = run_small_grad_step(true, 1.0, 0.25, lr_025, dp_025);
 
-    CHECK(std::abs(st_100.trust_scale - 1.0) < 1e-12 &&
-              std::abs(st_0625.trust_scale - 1.0) < 1e-12 &&
+    CHECK(std::abs(st_100.trust_scale - 1.0) < 1e-12 && std::abs(st_0625.trust_scale - 1.0) < 1e-12 &&
               std::abs(st_025.trust_scale - 1.0) < 1e-12,
           "small-gradient POLISH test operates strictly in non-binding nc_t regime (trust_scale == 1.0)");
-    CHECK(st_100.step_norm > 0.0 && dp_100 > 0.0,
-          "non-binding small-gradient POLISH step is strictly nonzero");
+    CHECK(st_100.step_norm > 0.0 && dp_100 > 0.0, "non-binding small-gradient POLISH step is strictly nonzero");
     CHECK(std::abs(lr_off - 0.01) < 1e-12 && std::abs(st_off.learning_rate - 0.01) < 1e-12 &&
               std::abs(lr_100 - 0.01) < 1e-12 && std::abs(st_100.learning_rate - 0.01) < 1e-12 &&
-              std::abs(lr_0625 - 0.00625) < 1e-12 &&
-              std::abs(st_0625.learning_rate - 0.00625) < 1e-12 &&
-              std::abs(lr_025 - 0.0025) < 1e-12 &&
-              std::abs(st_025.learning_rate - 0.0025) < 1e-12,
+              std::abs(lr_0625 - 0.00625) < 1e-12 && std::abs(st_0625.learning_rate - 0.00625) < 1e-12 &&
+              std::abs(lr_025 - 0.0025) < 1e-12 && std::abs(st_025.learning_rate - 0.0025) < 1e-12,
           "POLISH lr_mult scales current_effective_lr() and OptimizerStepStats::learning_rate exactly");
     CHECK(std::abs((st_0625.step_norm / st_100.step_norm) - 0.625) < 1e-10 &&
               std::abs((st_025.step_norm / st_100.step_norm) - 0.25) < 1e-10,
           "non-binding step_from_subsample step_norm scales linearly by lr_mult (0.625 / 0.25)");
-    CHECK(std::abs((dp_0625 / dp_100) - 0.625) < 1e-10 &&
-              std::abs((dp_025 / dp_100) - 0.25) < 1e-10,
+    CHECK(std::abs((dp_0625 / dp_100) - 0.625) < 1e-10 && std::abs((dp_025 / dp_100) - 0.25) < 1e-10,
           "non-binding GPU parameter update norm ||dtheta||_2 scales linearly by lr_mult (0.625 / 0.25)");
   }
 }
@@ -276,7 +269,9 @@ fopt::FermiNetConfig make_tiny_gpu_cfg(const std::string& atom_sym, int iters, i
 }
 
 void test_gpu_e2e_lifecycle(int gpu_id) {
-  std::printf("[lifecycle-4] Real GPU end-to-end tests (parity, RHF->ESC->DES->STD->POL, no-pretrain, converged ckpt, ckpt round-trip)...\n");
+  std::printf(
+      "[lifecycle-4] Real GPU end-to-end tests (parity, RHF->ESC->DES->STD->POL, no-pretrain, converged ckpt, ckpt "
+      "round-trip)...\n");
 
   GpuTrainerOptions opts{};
   opts.device_id = gpu_id;
@@ -296,14 +291,17 @@ void test_gpu_e2e_lifecycle(int gpu_id) {
     cfg2.sync_subconfigs();
 
     GpuTrainer<float> t1(cfg1, opts), t2(cfg2, opts);
-    t1.initialize(); t1.burn_in(5);
-    t2.initialize(); t2.burn_in(5);
+    t1.initialize();
+    t1.burn_in(5);
+    t2.initialize();
+    t2.burn_in(5);
     const auto h1 = t1.run(8);
     const auto h2 = t2.run(8);
     const auto p1 = t1.download_params();
     const auto p2 = t2.download_params();
     double max_pdiff = 0.0;
-    for (std::size_t i = 0; i < p1.size(); ++i) max_pdiff = std::max(max_pdiff, std::abs(p1[i] - p2[i]));
+    for (std::size_t i = 0; i < p1.size(); ++i)
+      max_pdiff = std::max(max_pdiff, std::abs(p1[i] - p2[i]));
     CHECK(max_pdiff == 0.0 && h1.back().energy == h2.back().energy && h1.back().lifecycle_phase == -1,
           "default-off ekspring is 100% bit-for-bit unchanged");
   }
@@ -326,7 +324,7 @@ void test_gpu_e2e_lifecycle(int gpu_id) {
     cfg.optim.lifecycle.steady_confirm_steps = 3;
     cfg.optim.lifecycle.steady_vpe_thresh = 50.0;
     cfg.optim.lifecycle.steady_fs_thresh = 0.5;
-    cfg.optim.lifecycle.steady_vpe_ratio_min = 0.0;  // tiny 60-step test has rapid variance drop
+    cfg.optim.lifecycle.steady_vpe_ratio_min = 0.0;     // tiny 60-step test has rapid variance drop
     cfg.optim.lifecycle.probe_steady_fs_thresh = 1e-4;  // force probe not to skip to steady directly
     cfg.optim.lifecycle.steady_cos_max = 1.0;
     cfg.optim.lifecycle.steady_min_remaining_steps = 10;
@@ -351,29 +349,35 @@ void test_gpu_e2e_lifecycle(int gpu_id) {
     double esc_vee_saved = 1.0;
     for (int s = 0; s < 60; ++s) {
       const auto st = tr.step();
-      if (!st.finite || !std::isfinite(st.energy)) all_finite = false;
-      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Probe)) saw_probe = true;
+      if (!st.finite || !std::isfinite(st.energy))
+        all_finite = false;
+      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Probe))
+        saw_probe = true;
       if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Escape)) {
         saw_escape = true;
         if (s == 6) {
           // Verify evaluate_energy() always evaluates exact Hamiltonian (1.0, 0.0) & restores cleanly:
           const auto [e_ex, v_ex] = tr.evaluate_energy();
-          if (!std::isfinite(e_ex) || !std::isfinite(v_ex)) exact_eval_ok = false;
+          if (!std::isfinite(e_ex) || !std::isfinite(v_ex))
+            exact_eval_ok = false;
           // Also save mid-ESCAPE checkpoint to test restore syncing of ham_->vee_scale():
           esc_ckpt_path = tr.save_checkpoint(esc_ckpt_dir.string());
           esc_vee_saved = tr.lifecycle_controller().current_control().vee_scale;
         }
       }
-      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Descent)) saw_descent = true;
-      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::SteadyHistory)) saw_steady = true;
-      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Polish)) saw_polish = true;
+      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Descent))
+        saw_descent = true;
+      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::SteadyHistory))
+        saw_steady = true;
+      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Polish))
+        saw_polish = true;
     }
     CHECK(all_finite && exact_eval_ok, "6e RHF lifecycle GPU run 100% finite + exact evaluate_energy()");
-    CHECK(saw_probe && saw_escape && saw_descent && saw_steady && saw_polish,
-          "6e RHF lifecycle traversed PROBE -> ESCAPE -> DESCENT -> STEADY_HISTORY -> POLISH (default homotopy_max_vpe)");
+    CHECK(
+        saw_probe && saw_escape && saw_descent && saw_steady && saw_polish,
+        "6e RHF lifecycle traversed PROBE -> ESCAPE -> DESCENT -> STEADY_HISTORY -> POLISH (default homotopy_max_vpe)");
     CHECK(tr.lifecycle_phase_name() == "POLISH", "6e RHF lifecycle ends cleanly in POLISH");
-    CHECK(std::abs(tr.gpu_hamiltonian().vee_scale() - 1.0) < 1e-12,
-          "6e RHF lifecycle ends at exact V_ee == 1.0");
+    CHECK(std::abs(tr.gpu_hamiltonian().vee_scale() - 1.0) < 1e-12, "6e RHF lifecycle ends at exact V_ee == 1.0");
     if (!esc_ckpt_path.empty()) {
       GpuTrainer<float> tr_esc_rt(cfg, opts);
       tr_esc_rt.initialize();
@@ -410,10 +414,14 @@ void test_gpu_e2e_lifecycle(int gpu_id) {
     bool saw_escape = false, saw_descent = false, saw_steady = false, saw_polish = false;
     for (const auto& s : hist) {
       CHECK(s.finite, "4e no-pretrain step finite");
-      if (s.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Escape)) saw_escape = true;
-      if (s.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Descent)) saw_descent = true;
-      if (s.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::SteadyHistory)) saw_steady = true;
-      if (s.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Polish)) saw_polish = true;
+      if (s.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Escape))
+        saw_escape = true;
+      if (s.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Descent))
+        saw_descent = true;
+      if (s.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::SteadyHistory))
+        saw_steady = true;
+      if (s.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Polish))
+        saw_polish = true;
     }
     CHECK(!saw_escape && saw_descent && saw_steady && saw_polish,
           "4e no-pretrain skips ESCAPE and traverses PROBE -> DESCENT -> STEADY_HISTORY -> POLISH");
@@ -450,11 +458,11 @@ void test_gpu_e2e_lifecycle(int gpu_id) {
     auto lc_cfg = make_tiny_gpu_cfg("He", 55, 64);
     lc_cfg.optim.optimizer = "lifecycle_ekspring";
     lc_cfg.optim.lifecycle.probe_steps = 4;
-    lc_cfg.optim.lifecycle.steady_vpe_thresh = 2.0;        // generous for tiny 2-det He net
+    lc_cfg.optim.lifecycle.steady_vpe_thresh = 2.0;  // generous for tiny 2-det He net
     lc_cfg.optim.lifecycle.probe_steady_fs_thresh = 0.20;
     lc_cfg.optim.lifecycle.min_steady_steps = 8;
     lc_cfg.optim.lifecycle.plateau_window = 5;
-    lc_cfg.optim.lifecycle.plateau_z = 10.0;               // reliably triggers plateau in short test
+    lc_cfg.optim.lifecycle.plateau_z = 10.0;  // reliably triggers plateau in short test
     lc_cfg.optim.lifecycle.plateau_burst_min_steps = 12;
     lc_cfg.optim.lifecycle.plateau_burst_max_steps = 14;
     lc_cfg.optim.lifecycle.plateau_burst_frac = 0.22;
@@ -491,12 +499,18 @@ void test_gpu_e2e_lifecycle(int gpu_id) {
     bool all_finite = true;
     for (int s = 0; s < 25; ++s) {
       const auto st = tr_a.step();
-      if (!st.finite) all_finite = false;
-      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Escape)) saw_escape = true;
-      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Descent)) saw_descent = true;
-      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::SteadyHistory)) saw_steady = true;
-      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::PlateauBreak)) saw_plateau = true;
-      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Polish)) saw_polish = true;
+      if (!st.finite)
+        all_finite = false;
+      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Escape))
+        saw_escape = true;
+      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Descent))
+        saw_descent = true;
+      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::SteadyHistory))
+        saw_steady = true;
+      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::PlateauBreak))
+        saw_plateau = true;
+      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Polish))
+        saw_polish = true;
     }
 
     const fs::path mid_dir = tmp_dir / "mid_lifecycle";
@@ -511,28 +525,31 @@ void test_gpu_e2e_lifecycle(int gpu_id) {
     tr_b.initialize();
     CHECK(tr_b.restore_checkpoint(mid_ckpt), "restored mid-run lifecycle_ekspring checkpoint");
     CHECK(tr_b.lifecycle_phase_name() == mid_phase, "restored exact lifecycle phase name");
-    CHECK(tr_b.lifecycle_controller().session_step() == mid_session_step,
-          "restored exact lifecycle session_step");
-    CHECK(tr_b.lifecycle_transitions().size() == mid_n_trans,
-          "restored exact lifecycle transition history count");
+    CHECK(tr_b.lifecycle_controller().session_step() == mid_session_step, "restored exact lifecycle session_step");
+    CHECK(tr_b.lifecycle_transitions().size() == mid_n_trans, "restored exact lifecycle transition history count");
     CHECK(std::abs(tr_b.landscape_telemetry().last_mcmc_alpha - mid_last_alpha) < 1e-12,
           "restored exact last_mcmc_alpha for mid-PLATEAU_BREAK Born IS evaluation");
     {
       const auto [e_mid_a, v_mid_a] = tr_a.evaluate_energy();
       const auto [e_mid_b, v_mid_b] = tr_b.evaluate_energy();
-      CHECK(std::isfinite(e_mid_a) && std::isfinite(e_mid_b) &&
-                std::abs(e_mid_a - e_mid_b) < 1e-5,
+      CHECK(std::isfinite(e_mid_a) && std::isfinite(e_mid_b) && std::abs(e_mid_a - e_mid_b) < 1e-5,
             "mid-PLATEAU_BREAK evaluate_energy() matches immediately after checkpoint restore");
     }
 
     for (int s = 0; s < 30; ++s) {
       const auto st = tr_b.step();
-      if (!st.finite) all_finite = false;
-      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Escape)) saw_escape = true;
-      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Descent)) saw_descent = true;
-      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::SteadyHistory)) saw_steady = true;
-      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::PlateauBreak)) saw_plateau = true;
-      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Polish)) saw_polish = true;
+      if (!st.finite)
+        all_finite = false;
+      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Escape))
+        saw_escape = true;
+      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Descent))
+        saw_descent = true;
+      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::SteadyHistory))
+        saw_steady = true;
+      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::PlateauBreak))
+        saw_plateau = true;
+      if (st.lifecycle_phase == static_cast<int>(fopt::LifecyclePhase::Polish))
+        saw_polish = true;
     }
     CHECK(all_finite, "converged-start split lifecycle run 100% finite");
     CHECK(!saw_escape && !saw_descent, "converged start NEVER entered ESCAPE or DESCENT");
@@ -665,8 +682,7 @@ void test_gpu_e2e_lifecycle(int gpu_id) {
     // Step 4 (`t_+1 == 4`) triggers `recenter_det_gauge` with `max_log_s <= 0.08`:
     const auto st4 = tr.step();
     CHECK(st4.finite, "gauge-recenter RES step 4 finite");
-    CHECK(ek->ring_count() == 0,
-          "RES ring flushed on pure-gauge move with 0 < max_log_s <= 0.08 (deadzone fixed)");
+    CHECK(ek->ring_count() == 0, "RES ring flushed on pure-gauge move with 0 < max_log_s <= 0.08 (deadzone fixed)");
     CHECK(!ek->curvature().eigenbases_ready(),
           "Kronecker eigenbases invalidated on pure-gauge recenter for next-step refresh");
 
@@ -681,9 +697,8 @@ void test_gpu_e2e_lifecycle(int gpu_id) {
         mean_ema_a += ema_after[off_a + k];
         mean_anc_a += ek_st.anchor_params[off_a + k];
       }
-      CHECK(std::abs(mean_p_a / 4.0) < 1.0e-12 &&
-            std::abs(mean_ema_a / 4.0) < 1.0e-12 &&
-            std::abs(mean_anc_a / 4.0) < 1.0e-12,
+      CHECK(std::abs(mean_p_a / 4.0) < 1.0e-12 && std::abs(mean_ema_a / 4.0) < 1.0e-12 &&
+                std::abs(mean_anc_a / 4.0) < 1.0e-12,
             "d_params, d_ema_params, and d_anchor_params all stay zero-mean centered in pure gauge");
     }
 
@@ -710,8 +725,7 @@ void test_gpu_e2e_lifecycle(int gpu_id) {
     const auto mst1 = tr_m.step();  // step 1: populates ring & curvature
     const auto mst2 = tr_m.step();  // step 2: triggers mitosis
     CHECK(mst1.finite && mst2.finite, "RES + mitosis steps 1-2 finite");
-    CHECK(tr_m.ekspring_optimizer()->ring_count() == 0 &&
-          !tr_m.ekspring_optimizer()->curvature().eigenbases_ready(),
+    CHECK(tr_m.ekspring_optimizer()->ring_count() == 0 && !tr_m.ekspring_optimizer()->curvature().eigenbases_ready(),
           "Mitosis flushes RES ring and invalidates Kronecker eigenbases");
     const auto mst3 = tr_m.step();  // step 3: refreshes eigenbases & repopulates diagnostics
     CHECK(mst3.finite && tr_m.ekspring_optimizer()->curvature().eigenbases_ready(),

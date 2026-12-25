@@ -65,14 +65,12 @@ __device__ __forceinline__ void sample_so3_philox_symm(std::uint64_t seed,
                                                        double Q[9]) {
   const uint2 key = make_uint2(static_cast<std::uint32_t>(seed ^ 0x517CC1B7u),
                                static_cast<std::uint32_t>((seed >> 32) ^ 0x27220A95u));
-  const uint4 c0 = make_uint4(static_cast<std::uint32_t>(uid * 2ULL + 0ULL),
-                              static_cast<std::uint32_t>((uid * 2ULL + 0ULL) >> 32),
-                              static_cast<std::uint32_t>(step),
-                              static_cast<std::uint32_t>(step >> 32));
-  const uint4 c1 = make_uint4(static_cast<std::uint32_t>(uid * 2ULL + 1ULL),
-                              static_cast<std::uint32_t>((uid * 2ULL + 1ULL) >> 32),
-                              static_cast<std::uint32_t>(step),
-                              static_cast<std::uint32_t>(step >> 32));
+  const uint4 c0 =
+      make_uint4(static_cast<std::uint32_t>(uid * 2ULL + 0ULL), static_cast<std::uint32_t>((uid * 2ULL + 0ULL) >> 32),
+                 static_cast<std::uint32_t>(step), static_cast<std::uint32_t>(step >> 32));
+  const uint4 c1 =
+      make_uint4(static_cast<std::uint32_t>(uid * 2ULL + 1ULL), static_cast<std::uint32_t>((uid * 2ULL + 1ULL) >> 32),
+                 static_cast<std::uint32_t>(step), static_cast<std::uint32_t>(step >> 32));
   const uint4 r0 = philox4x32_10_symm(c0, key);
   const uint4 r1 = philox4x32_10_symm(c1, key);
 
@@ -114,12 +112,9 @@ __device__ __forceinline__ void sample_so3_philox_symm(std::uint64_t seed,
   Q[8] = 1.0 - 2.0 * (q1 * q1 + q2 * q2);
 }
 
-__device__ __forceinline__ double clipped_real_ratio_dev(double s0,
-                                                         double l0,
-                                                         double sg,
-                                                         double lg,
-                                                         double log_clip) {
-  if (s0 == 0.0 || sg == 0.0 || !isfinite(l0) || !isfinite(lg)) return 0.0;
+__device__ __forceinline__ double clipped_real_ratio_dev(double s0, double l0, double sg, double lg, double log_clip) {
+  if (s0 == 0.0 || sg == 0.0 || !isfinite(l0) || !isfinite(lg))
+    return 0.0;
   double dlog = lg - l0;
   if (log_clip > 0.0) {
     dlog = fmin(fmax(dlog, -log_clip), log_clip);
@@ -142,7 +137,8 @@ __global__ void transform_positions_3d_kernel(std::size_t B,
                                               T* __restrict__ R_out) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t total = B * ne;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
   const std::size_t base = 3 * idx;
   const double dx = static_cast<double>(R_in[base + 0]) - ox;
   const double dy = static_cast<double>(R_in[base + 1]) - oy;
@@ -160,18 +156,19 @@ __global__ void transform_metric_chol_kernel(std::size_t B,
                                              T* __restrict__ L_out) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t total = B * ne;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
   const T* Le = L_in + 9 * idx;
   T* Lpe = L_out + 9 * idx;
   double le[9];
 #pragma unroll
-  for (int i = 0; i < 9; ++i) le[i] = static_cast<double>(Le[i]);
+  for (int i = 0; i < 9; ++i)
+    le[i] = static_cast<double>(Le[i]);
 #pragma unroll
   for (int a = 0; a < 3; ++a) {
 #pragma unroll
     for (int b = 0; b < 3; ++b) {
-      Lpe[3 * a + b] = static_cast<T>(M[3 * a + 0] * le[0 + b] + M[3 * a + 1] * le[3 + b] +
-                                      M[3 * a + 2] * le[6 + b]);
+      Lpe[3 * a + b] = static_cast<T>(M[3 * a + 0] * le[0 + b] + M[3 * a + 1] * le[3 + b] + M[3 * a + 2] * le[6 + b]);
     }
   }
 }
@@ -183,7 +180,8 @@ __global__ void rotate_grad_back_kernel(std::size_t B,
                                         T* __restrict__ grad) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t total = B * ne;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
   const std::size_t base = 3 * idx;
   const double gx = static_cast<double>(grad[base + 0]);
   const double gy = static_cast<double>(grad[base + 1]);
@@ -203,7 +201,8 @@ __global__ void combine_projected_log_psi_kernel(std::size_t B,
                                                  T* __restrict__ out_log,
                                                  T* __restrict__ out_alpha) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= B) return;
+  if (b >= B)
+    return;
 
   double shift = -1e30;
   bool any_valid = false;
@@ -216,10 +215,13 @@ __global__ void combine_projected_log_psi_kernel(std::size_t B,
     }
   }
   if (!any_valid) {
-    if (out_sign != nullptr) out_sign[b] = T(1);
-    if (out_log != nullptr) out_log[b] = static_cast<T>(-INFINITY);
+    if (out_sign != nullptr)
+      out_sign[b] = T(1);
+    if (out_log != nullptr)
+      out_log[b] = static_cast<T>(-INFINITY);
     if (out_alpha != nullptr) {
-      for (std::size_t m = 0; m < nt; ++m) out_alpha[m * B + b] = T(0);
+      for (std::size_t m = 0; m < nt; ++m)
+        out_alpha[m * B + b] = T(0);
     }
     return;
   }
@@ -234,7 +236,8 @@ __global__ void combine_projected_log_psi_kernel(std::size_t B,
     }
   }
   const double abs_sum = fabs(w_sum);
-  if (out_sign != nullptr) out_sign[b] = (w_sum < 0.0) ? T(-1) : T(1);
+  if (out_sign != nullptr)
+    out_sign[b] = (w_sum < 0.0) ? T(-1) : T(1);
   if (out_log != nullptr) {
     out_log[b] = (abs_sum > 0.0) ? static_cast<T>(shift + log(abs_sum)) : static_cast<T>(-INFINITY);
   }
@@ -249,7 +252,8 @@ __global__ void combine_projected_log_psi_kernel(std::size_t B,
         out_alpha[m * B + b] = static_cast<T>(wm * inv_w);
       }
     } else {
-      for (std::size_t m = 0; m < nt; ++m) out_alpha[m * B + b] = T(0);
+      for (std::size_t m = 0; m < nt; ++m)
+        out_alpha[m * B + b] = T(0);
     }
   }
 }
@@ -269,11 +273,12 @@ __global__ void combine_projected_jet_kernel(std::size_t B,
                                              T* __restrict__ out_grad,
                                              T* __restrict__ out_lap) {
   extern __shared__ double smem[];
-  double* s_alpha = smem;          // `[nt]`
-  double* s_red = smem + nt;       // `[blockDim.x]`
+  double* s_alpha = smem;     // `[nt]`
+  double* s_red = smem + nt;  // `[blockDim.x]`
 
   const std::size_t b = static_cast<std::size_t>(blockIdx.x);
-  if (b >= B) return;
+  if (b >= B)
+    return;
   const unsigned int tid = threadIdx.x;
 
   __shared__ int s_valid_nonzero;
@@ -289,10 +294,14 @@ __global__ void combine_projected_jet_kernel(std::size_t B,
       }
     }
     if (!any_valid) {
-      if (out_sign != nullptr) out_sign[b] = T(1);
-      if (out_log != nullptr) out_log[b] = static_cast<T>(-INFINITY);
-      if (out_lap != nullptr) out_lap[b] = T(0);
-      for (std::size_t m = 0; m < nt; ++m) s_alpha[m] = 0.0;
+      if (out_sign != nullptr)
+        out_sign[b] = T(1);
+      if (out_log != nullptr)
+        out_log[b] = static_cast<T>(-INFINITY);
+      if (out_lap != nullptr)
+        out_lap[b] = T(0);
+      for (std::size_t m = 0; m < nt; ++m)
+        s_alpha[m] = 0.0;
       s_valid_nonzero = 0;
     } else {
       double w_sum = 0.0;
@@ -300,24 +309,26 @@ __global__ void combine_projected_jet_kernel(std::size_t B,
         const double cm = coeffs[m];
         const double sm = static_cast<double>(all_sign[m * B + b]);
         const double lm = static_cast<double>(all_log[m * B + b]);
-        const double wm =
-            (cm != 0.0 && sm != 0.0 && isfinite(lm)) ? (cm * sm * exp(lm - shift)) : 0.0;
+        const double wm = (cm != 0.0 && sm != 0.0 && isfinite(lm)) ? (cm * sm * exp(lm - shift)) : 0.0;
         s_alpha[m] = wm;
         w_sum += wm;
       }
       const double abs_sum = fabs(w_sum);
-      if (out_sign != nullptr) out_sign[b] = (w_sum < 0.0) ? T(-1) : T(1);
+      if (out_sign != nullptr)
+        out_sign[b] = (w_sum < 0.0) ? T(-1) : T(1);
       if (out_log != nullptr) {
-        out_log[b] =
-            (abs_sum > 0.0) ? static_cast<T>(shift + log(abs_sum)) : static_cast<T>(-INFINITY);
+        out_log[b] = (abs_sum > 0.0) ? static_cast<T>(shift + log(abs_sum)) : static_cast<T>(-INFINITY);
       }
       if (abs_sum > 0.0) {
         const double inv_w = 1.0 / w_sum;
-        for (std::size_t m = 0; m < nt; ++m) s_alpha[m] *= inv_w;
+        for (std::size_t m = 0; m < nt; ++m)
+          s_alpha[m] *= inv_w;
         s_valid_nonzero = 1;
       } else {
-        if (out_lap != nullptr) out_lap[b] = T(0);
-        for (std::size_t m = 0; m < nt; ++m) s_alpha[m] = 0.0;
+        if (out_lap != nullptr)
+          out_lap[b] = T(0);
+        for (std::size_t m = 0; m < nt; ++m)
+          s_alpha[m] = 0.0;
         s_valid_nonzero = 0;
       }
     }
@@ -326,7 +337,8 @@ __global__ void combine_projected_jet_kernel(std::size_t B,
 
   if (!s_valid_nonzero) {
     if (out_grad != nullptr) {
-      for (std::size_t d = tid; d < D; d += blockDim.x) out_grad[b * D + d] = T(0);
+      for (std::size_t d = tid; d < D; d += blockDim.x)
+        out_grad[b * D + d] = T(0);
     }
     return;
   }
@@ -335,7 +347,8 @@ __global__ void combine_projected_jet_kernel(std::size_t B,
   if (tid == 0 && out_lap != nullptr) {
     for (std::size_t m = 0; m < nt; ++m) {
       const double am = s_alpha[m];
-      if (am != 0.0) local_lap += am * static_cast<double>(all_lap[m * B + b]);
+      if (am != 0.0)
+        local_lap += am * static_cast<double>(all_lap[m * B + b]);
     }
   }
 
@@ -348,7 +361,8 @@ __global__ void combine_projected_jet_kernel(std::size_t B,
           gbar += am * static_cast<double>(all_grad[(m * B + b) * D + d]);
         }
       }
-      if (out_grad != nullptr) out_grad[b * D + d] = static_cast<T>(gbar);
+      if (out_grad != nullptr)
+        out_grad[b * D + d] = static_cast<T>(gbar);
       if (out_lap != nullptr) {
         for (std::size_t m = 0; m < nt; ++m) {
           const double am = s_alpha[m];
@@ -365,10 +379,12 @@ __global__ void combine_projected_jet_kernel(std::size_t B,
     s_red[tid] = local_lap;
     __syncthreads();
     for (unsigned int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-      if (tid < stride) s_red[tid] += s_red[tid + stride];
+      if (tid < stride)
+        s_red[tid] += s_red[tid + stride];
       __syncthreads();
     }
-    if (tid == 0) out_lap[b] = static_cast<T>(s_red[0]);
+    if (tid == 0)
+      out_lap[b] = static_cast<T>(s_red[0]);
   }
 }
 
@@ -378,7 +394,8 @@ __global__ void mul_walker_weights_kernel(std::size_t B,
                                           const T* __restrict__ walker_weights,
                                           T* __restrict__ eff_weights) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= B) return;
+  if (b >= B)
+    return;
   const double a = static_cast<double>(alpha_m[b]);
   const double w = (walker_weights != nullptr) ? static_cast<double>(walker_weights[b]) : 1.0;
   eff_weights[b] = static_cast<T>(a * w);
@@ -394,19 +411,20 @@ __global__ void axpy_weighted_rows_kernel(std::size_t B_c,
                                           std::size_t ld_dst) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t total = B_c * P;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
   const std::size_t b = idx / P;
   const std::size_t p = idx - b * P;
   const double a = static_cast<double>(alpha_m_chunk[b]);
-  const double v = static_cast<double>(O_dst[b * ld_dst + p]) +
-                   a * static_cast<double>(O_tmp[b * ld_tmp + p]);
+  const double v = static_cast<double>(O_dst[b * ld_dst + p]) + a * static_cast<double>(O_tmp[b * ld_tmp + p]);
   O_dst[b * ld_dst + p] = static_cast<T>(v);
 }
 
 template <typename T>
 __global__ void fill_constant_kernel(std::size_t n, T val, T* out) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < n) out[i] = val;
+  if (i < n)
+    out[i] = val;
 }
 
 template <typename T>
@@ -419,10 +437,10 @@ __global__ void accum_ratio_term_kernel(std::size_t B,
                                         const T* __restrict__ lg,
                                         double* __restrict__ acc_f64) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= B) return;
+  if (b >= B)
+    return;
   const double r = clipped_real_ratio_dev(static_cast<double>(s0[b]), static_cast<double>(l0[b]),
-                                          static_cast<double>(sg[b]), static_cast<double>(lg[b]),
-                                          log_clip);
+                                          static_cast<double>(sg[b]), static_cast<double>(lg[b]), log_clip);
   acc_f64[b] += coeff * r;
 }
 
@@ -439,7 +457,8 @@ __global__ void transform_random_so3_pair_kernel(std::size_t B,
                                                  T* __restrict__ R_minus) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t total = B * ne;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
   const std::size_t b = idx / ne;
   double Q[9];
   sample_so3_philox_symm(seed, step_idx, b, Q);
@@ -472,13 +491,12 @@ __global__ void accum_so3_pair_penalty_kernel(std::size_t B,
                                               const T* __restrict__ lm,
                                               double* __restrict__ acc_f64) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= B) return;
+  if (b >= B)
+    return;
   const double s0d = static_cast<double>(s0[b]);
   const double l0d = static_cast<double>(l0[b]);
-  const double rp =
-      clipped_real_ratio_dev(s0d, l0d, static_cast<double>(sp[b]), static_cast<double>(lp[b]), log_clip);
-  const double rm =
-      clipped_real_ratio_dev(s0d, l0d, static_cast<double>(sm[b]), static_cast<double>(lm[b]), log_clip);
+  const double rp = clipped_real_ratio_dev(s0d, l0d, static_cast<double>(sp[b]), static_cast<double>(lp[b]), log_clip);
+  const double rm = clipped_real_ratio_dev(s0d, l0d, static_cast<double>(sm[b]), static_cast<double>(lm[b]), log_clip);
   acc_f64[b] += so3_weight * (2.0 - rp - rm);
 }
 
@@ -493,7 +511,8 @@ __global__ void finalize_and_sum_f64_kernel(std::size_t B,
   double v = 0.0;
   if (b < B) {
     v = src_f64[b];
-    if (out_val != nullptr) out_val[b] = static_cast<T>(v);
+    if (out_val != nullptr)
+      out_val[b] = static_cast<T>(v);
     if (add_to_energy != nullptr && energy_scale != 0.0) {
       add_to_energy[b] = static_cast<T>(static_cast<double>(add_to_energy[b]) + energy_scale * v);
     }
@@ -513,10 +532,10 @@ __global__ void store_ratio_row_kernel(std::size_t B,
                                        const T* __restrict__ lg,
                                        double* __restrict__ ratio_row_f64) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= B) return;
+  if (b >= B)
+    return;
   ratio_row_f64[b] = clipped_real_ratio_dev(static_cast<double>(s0[b]), static_cast<double>(l0[b]),
-                                            static_cast<double>(sg[b]), static_cast<double>(lg[b]),
-                                            log_clip);
+                                            static_cast<double>(sg[b]), static_cast<double>(lg[b]), log_clip);
 }
 
 __global__ void reduce_symmetry_obs_kernel(std::size_t B,
@@ -561,7 +580,8 @@ __global__ void build_swapped_pairs_kernel(std::size_t B,
   const std::size_t D = 3 * ne;
   const std::size_t total = n_pairs_chunk * B * D;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
 
   const std::size_t d = idx % D;
   const std::size_t rem = idx / D;
@@ -575,8 +595,10 @@ __global__ void build_swapped_pairs_kernel(std::size_t B,
   const std::size_t c = d - 3 * e;
 
   std::size_t src_e = e;
-  if (e == ia) src_e = ib;
-  else if (e == ib) src_e = ia;
+  if (e == ia)
+    src_e = ib;
+  else if (e == ib)
+    src_e = ia;
   R_swap_out[idx] = R_in[b * D + 3 * src_e + c];
 }
 
@@ -590,10 +612,12 @@ __global__ void accum_s2_pairs_kernel(std::size_t B,
                                       const T* __restrict__ l_swap,
                                       double* __restrict__ s2_acc_f64) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= B) return;
+  if (b >= B)
+    return;
   const double s0d = static_cast<double>(s0[b]);
   const double l0d = static_cast<double>(l0[b]);
-  if (s0d == 0.0 || !isfinite(l0d)) return;
+  if (s0d == 0.0 || !isfinite(l0d))
+    return;
 
   double sub = 0.0;
   for (std::size_t p = 0; p < n_pairs_chunk; ++p) {
@@ -610,10 +634,9 @@ __global__ void accum_s2_pairs_kernel(std::size_t B,
 // =============================================================================
 
 template <typename T>
-GpuSymmetryProjectedWavefunction<T>::GpuSymmetryProjectedWavefunction(
-    std::shared_ptr<GpuWavefunction<T>> inner,
-    std::vector<net::SymmetryTerm> terms,
-    std::array<double, 3> origin)
+GpuSymmetryProjectedWavefunction<T>::GpuSymmetryProjectedWavefunction(std::shared_ptr<GpuWavefunction<T>> inner,
+                                                                      std::vector<net::SymmetryTerm> terms,
+                                                                      std::array<double, 3> origin)
     : inner_(std::move(inner)), terms_(std::move(terms)), origin_(origin) {
   if (!inner_) {
     throw std::invalid_argument("GpuSymmetryProjectedWavefunction requires non-null inner wavefunction");
@@ -624,8 +647,7 @@ GpuSymmetryProjectedWavefunction<T>::GpuSymmetryProjectedWavefunction(
   if (terms_.empty()) {
     throw std::invalid_argument("GpuSymmetryProjectedWavefunction requires non-empty projection terms");
   }
-  this->set_chunk_sizes(inner_->log_psi_chunk_size(), inner_->jet_chunk_size(),
-                        inner_->vjp_chunk_size());
+  this->set_chunk_sizes(inner_->log_psi_chunk_size(), inner_->jet_chunk_size(), inner_->vjp_chunk_size());
 
   const std::size_t nt = terms_.size();
   is_identity_.resize(nt, false);
@@ -633,7 +655,8 @@ GpuSymmetryProjectedWavefunction<T>::GpuSymmetryProjectedWavefunction(
   std::vector<double> h_coeffs(nt, 0.0);
   for (std::size_t m = 0; m < nt; ++m) {
     is_identity_[m] = mat3_is_identity(terms_[m].matrix);
-    for (int k = 0; k < 9; ++k) h_mats[m * 9 + k] = terms_[m].matrix[static_cast<std::size_t>(k)];
+    for (int k = 0; k < 9; ++k)
+      h_mats[m * 9 + k] = terms_[m].matrix[static_cast<std::size_t>(k)];
     h_coeffs[m] = terms_[m].coeff;
   }
   d_matrices_.upload(h_mats.data(), nt * 9);
@@ -646,7 +669,8 @@ void GpuSymmetryProjectedWavefunction<T>::eval_log_psi_batch(CudaContext& ctx,
                                                              const T* d_R,
                                                              T* d_sign,
                                                              T* d_log_abs) const {
-  if (B == 0) return;
+  if (B == 0)
+    return;
   const std::size_t ne = system().num_electrons();
   const std::size_t D = 3 * ne;
   const std::size_t nt = terms_.size();
@@ -665,8 +689,7 @@ void GpuSymmetryProjectedWavefunction<T>::eval_log_psi_batch(CudaContext& ctx,
       const T* d_Rm = d_R_c;
       if (!is_identity_[m]) {
         transform_positions_3d_kernel<T><<<rot_blocks, 256, 0, ctx.stream()>>>(
-            B_c, ne, d_R_c, d_matrices_.data() + m * 9, origin_[0], origin_[1], origin_[2],
-            d_R_rot);
+            B_c, ne, d_R_c, d_matrices_.data() + m * 9, origin_[0], origin_[1], origin_[2], d_R_rot);
         FERMINET_CUDA_LAUNCH_CHECK();
         d_Rm = d_R_rot;
       }
@@ -675,8 +698,7 @@ void GpuSymmetryProjectedWavefunction<T>::eval_log_psi_batch(CudaContext& ctx,
 
     const unsigned int comb_blocks = static_cast<unsigned int>((B_c + 255) / 256);
     combine_projected_log_psi_kernel<T><<<comb_blocks, 256, 0, ctx.stream()>>>(
-        B_c, nt, d_coeffs_.data(), d_all_sign, d_all_log,
-        (d_sign != nullptr) ? (d_sign + b0) : nullptr,
+        B_c, nt, d_coeffs_.data(), d_all_sign, d_all_log, (d_sign != nullptr) ? (d_sign + b0) : nullptr,
         (d_log_abs != nullptr) ? (d_log_abs + b0) : nullptr, nullptr);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
@@ -691,16 +713,16 @@ void GpuSymmetryProjectedWavefunction<T>::eval_jet_batch(CudaContext& ctx,
                                                          T* d_grad_r,
                                                          T* d_lap_r,
                                                          const T* d_metric_chol_LT) const {
-  if (B == 0) return;
+  if (B == 0)
+    return;
   const std::size_t ne = system().num_electrons();
   const std::size_t D = 3 * ne;
   const std::size_t nt = terms_.size();
   const bool need_grad_buf = (d_grad_r != nullptr) || (d_lap_r != nullptr);
   // Keep peak temporary `[nt * B_c * D]` well bounded even for `nt = 24` (`D6h`).
-  const std::size_t max_b_for_grad =
-      (need_grad_buf && nt * D > 0)
-          ? std::max<std::size_t>(16, (64ULL * 1024ULL * 1024ULL) / (nt * D * sizeof(T)))
-          : this->jet_chunk_size_;
+  const std::size_t max_b_for_grad = (need_grad_buf && nt * D > 0)
+                                         ? std::max<std::size_t>(16, (64ULL * 1024ULL * 1024ULL) / (nt * D * sizeof(T)))
+                                         : this->jet_chunk_size_;
   const std::size_t chunk = std::max<std::size_t>(1, std::min(this->jet_chunk_size_, max_b_for_grad));
 
   for (std::size_t b0 = 0; b0 < B; b0 += chunk) {
@@ -722,13 +744,12 @@ void GpuSymmetryProjectedWavefunction<T>::eval_jet_batch(CudaContext& ctx,
       const T* d_Lm = d_L_c;
       if (!is_identity_[m]) {
         transform_positions_3d_kernel<T><<<rot_blocks, 256, 0, ctx.stream()>>>(
-            B_c, ne, d_R_c, d_matrices_.data() + m * 9, origin_[0], origin_[1], origin_[2],
-            d_R_rot);
+            B_c, ne, d_R_c, d_matrices_.data() + m * 9, origin_[0], origin_[1], origin_[2], d_R_rot);
         FERMINET_CUDA_LAUNCH_CHECK();
         d_Rm = d_R_rot;
         if (d_L_c != nullptr) {
-          transform_metric_chol_kernel<T><<<rot_blocks, 256, 0, ctx.stream()>>>(
-              B_c, ne, d_L_c, d_matrices_.data() + m * 9, d_L_rot);
+          transform_metric_chol_kernel<T>
+              <<<rot_blocks, 256, 0, ctx.stream()>>>(B_c, ne, d_L_c, d_matrices_.data() + m * 9, d_L_rot);
           FERMINET_CUDA_LAUNCH_CHECK();
           d_Lm = d_L_rot;
         }
@@ -736,41 +757,35 @@ void GpuSymmetryProjectedWavefunction<T>::eval_jet_batch(CudaContext& ctx,
 
       T* g_m = need_grad_buf ? (d_all_grad + m * B_c * D) : nullptr;
       T* lap_m = (d_lap_r != nullptr) ? (d_all_lap + m * B_c) : nullptr;
-      inner_->eval_jet_batch(ctx, B_c, d_Rm, d_all_sign + m * B_c, d_all_log + m * B_c, g_m, lap_m,
-                             d_Lm);
+      inner_->eval_jet_batch(ctx, B_c, d_Rm, d_all_sign + m * B_c, d_all_log + m * B_c, g_m, lap_m, d_Lm);
 
       // Euclidean mode: rotate `grad_{R'_e}` back via `M^T` (`Laplacian` is O(3)-invariant).
       if (!is_identity_[m] && d_L_c == nullptr && g_m != nullptr) {
-        rotate_grad_back_kernel<T><<<rot_blocks, 256, 0, ctx.stream()>>>(
-            B_c, ne, d_matrices_.data() + m * 9, g_m);
+        rotate_grad_back_kernel<T><<<rot_blocks, 256, 0, ctx.stream()>>>(B_c, ne, d_matrices_.data() + m * 9, g_m);
         FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
 
     const unsigned int block_threads = 256;
     const std::size_t shmem_bytes = (nt + block_threads) * sizeof(double);
-    combine_projected_jet_kernel<T>
-        <<<static_cast<unsigned int>(B_c), block_threads, shmem_bytes, ctx.stream()>>>(
-            B_c, D, nt, d_coeffs_.data(), d_all_sign, d_all_log, d_all_grad, d_all_lap,
-            (d_sign != nullptr) ? (d_sign + b0) : nullptr,
-            (d_log_abs != nullptr) ? (d_log_abs + b0) : nullptr,
-            (d_grad_r != nullptr) ? (d_grad_r + b0 * D) : nullptr,
-            (d_lap_r != nullptr) ? (d_lap_r + b0) : nullptr);
+    combine_projected_jet_kernel<T><<<static_cast<unsigned int>(B_c), block_threads, shmem_bytes, ctx.stream()>>>(
+        B_c, D, nt, d_coeffs_.data(), d_all_sign, d_all_log, d_all_grad, d_all_lap,
+        (d_sign != nullptr) ? (d_sign + b0) : nullptr, (d_log_abs != nullptr) ? (d_log_abs + b0) : nullptr,
+        (d_grad_r != nullptr) ? (d_grad_r + b0 * D) : nullptr, (d_lap_r != nullptr) ? (d_lap_r + b0) : nullptr);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
 template <typename T>
-void GpuSymmetryProjectedWavefunction<T>::eval_param_grad_batch_view(
-    CudaContext& ctx,
-    std::size_t B,
-    const T* d_R,
-    const T* d_walker_weights,
-    T* d_grad_params_out,
-    DeviceMatrixView<T> d_spring_O_out,
-    DeviceKfacStats<T>* kfac_stats,
-    T* d_sign_out,
-    T* d_log_abs_out) const {
+void GpuSymmetryProjectedWavefunction<T>::eval_param_grad_batch_view(CudaContext& ctx,
+                                                                     std::size_t B,
+                                                                     const T* d_R,
+                                                                     const T* d_walker_weights,
+                                                                     T* d_grad_params_out,
+                                                                     DeviceMatrixView<T> d_spring_O_out,
+                                                                     DeviceKfacStats<T>* kfac_stats,
+                                                                     T* d_sign_out,
+                                                                     T* d_log_abs_out) const {
   const std::size_t P = num_params();
   if (kfac_stats != nullptr) {
     if (kfac_stats->num_blocks() != param_blocks().size()) {
@@ -835,8 +850,7 @@ void GpuSymmetryProjectedWavefunction<T>::eval_param_grad_batch_view(
         FERMINET_CUDA_LAUNCH_CHECK();
         d_Rm = d_R_rot;
       }
-      mul_walker_weights_kernel<T><<<w_blocks, 256, 0, ctx.stream()>>>(
-          B, d_alpha + m * B, d_walker_weights, d_eff_w);
+      mul_walker_weights_kernel<T><<<w_blocks, 256, 0, ctx.stream()>>>(B, d_alpha + m * B, d_walker_weights, d_eff_w);
       FERMINET_CUDA_LAUNCH_CHECK();
       T* g_dst = (d_grad_params_out == nullptr) ? nullptr : ((m == 0) ? d_grad_params_out : d_grad_tmp);
       inner_->eval_param_grad_batch_view(ctx, B, d_Rm, d_eff_w, g_dst, DeviceMatrixView<T>{},
@@ -844,14 +858,14 @@ void GpuSymmetryProjectedWavefunction<T>::eval_param_grad_batch_view(
       if (m > 0 && d_grad_params_out != nullptr) {
         blas::axpy<T>(ctx, P, T(1), d_grad_tmp, d_grad_params_out);
       }
-      if (d_grad_params_out == nullptr) break;
+      if (d_grad_params_out == nullptr)
+        break;
     }
     return;
   }
 
   // 2B. Full score matrix `d_spring_O_out [B, P]` path (chunked over `B` for bounded VRAM):
-  const std::size_t max_o_rows =
-      std::max<std::size_t>(16, (128ULL * 1024ULL * 1024ULL) / (P * sizeof(T)));
+  const std::size_t max_o_rows = std::max<std::size_t>(16, (128ULL * 1024ULL * 1024ULL) / (P * sizeof(T)));
   const std::size_t chunk = std::max<std::size_t>(1, std::min(this->vjp_chunk_size_, max_o_rows));
 
   // If both `d_spring_O_out` and `kfac_stats` are requested and chunked, compute KFAC stats cleanly
@@ -864,8 +878,8 @@ void GpuSymmetryProjectedWavefunction<T>::eval_param_grad_batch_view(
       FERMINET_CUDA_LAUNCH_CHECK();
       d_R0 = d_R_rot;
     }
-    inner_->eval_param_grad_batch_view(ctx, B, d_R0, nullptr, nullptr, DeviceMatrixView<T>{},
-                                       kfac_stats, nullptr, nullptr);
+    inner_->eval_param_grad_batch_view(ctx, B, d_R0, nullptr, nullptr, DeviceMatrixView<T>{}, kfac_stats, nullptr,
+                                       nullptr);
   }
 
   for (std::size_t b0 = 0; b0 < B; b0 += chunk) {
@@ -875,8 +889,7 @@ void GpuSymmetryProjectedWavefunction<T>::eval_param_grad_batch_view(
     DeviceMatrixView<T> O_tmp_view(d_O_tmp, B_c, P);
     DeviceMatrixView<T> O_sub = d_spring_O_out.submatrix(b0, 0, B_c, P);
 
-    FERMINET_CUDA_CHECK(cudaMemset2DAsync(O_sub.data(), O_sub.ld() * sizeof(T), 0, P * sizeof(T),
-                                          B_c, ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaMemset2DAsync(O_sub.data(), O_sub.ld() * sizeof(T), 0, P * sizeof(T), B_c, ctx.stream()));
 
     const T* d_R_c = d_R + b0 * D;
     const unsigned int rot_blocks_c = static_cast<unsigned int>((B_c * ne + 255) / 256);
@@ -886,16 +899,14 @@ void GpuSymmetryProjectedWavefunction<T>::eval_param_grad_batch_view(
       const T* d_Rm = d_R_c;
       if (!is_identity_[m]) {
         transform_positions_3d_kernel<T><<<rot_blocks_c, 256, 0, ctx.stream()>>>(
-            B_c, ne, d_R_c, d_matrices_.data() + m * 9, origin_[0], origin_[1], origin_[2],
-            d_R_rot);
+            B_c, ne, d_R_c, d_matrices_.data() + m * 9, origin_[0], origin_[1], origin_[2], d_R_rot);
         FERMINET_CUDA_LAUNCH_CHECK();
         d_Rm = d_R_rot;
       }
       DeviceKfacStats<T>* pass_kfac = (chunk >= B && b0 == 0 && m == 0) ? kfac_stats : nullptr;
-      inner_->eval_param_grad_batch_view(ctx, B_c, d_Rm, nullptr, nullptr, O_tmp_view, pass_kfac,
-                                         nullptr, nullptr);
-      axpy_weighted_rows_kernel<T><<<axpy_blocks, 256, 0, ctx.stream()>>>(
-          B_c, P, d_alpha + m * B + b0, d_O_tmp, P, O_sub.data(), O_sub.ld());
+      inner_->eval_param_grad_batch_view(ctx, B_c, d_Rm, nullptr, nullptr, O_tmp_view, pass_kfac, nullptr, nullptr);
+      axpy_weighted_rows_kernel<T>
+          <<<axpy_blocks, 256, 0, ctx.stream()>>>(B_c, P, d_alpha + m * B + b0, d_O_tmp, P, O_sub.data(), O_sub.ld());
       FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
@@ -909,8 +920,8 @@ void GpuSymmetryProjectedWavefunction<T>::eval_param_grad_batch_view(
       FERMINET_CUDA_LAUNCH_CHECK();
       w_ptr = d_ones;
     }
-    blas::gemv<T>(ctx, blas::Transpose::kTrans, B, P, T(1), d_spring_O_out.data(),
-                  d_spring_O_out.ld(), w_ptr, T(0), d_grad_params_out);
+    blas::gemv<T>(ctx, blas::Transpose::kTrans, B, P, T(1), d_spring_O_out.data(), d_spring_O_out.ld(), w_ptr, T(0),
+                  d_grad_params_out);
   }
 }
 
@@ -954,7 +965,8 @@ double GpuSymmetryPenalty<T>::eval_batch(CudaContext& ctx,
                                          std::uint64_t step_idx,
                                          T* d_penalty_out,
                                          T* d_add_to_energy) const {
-  if (B == 0) return 0.0;
+  if (B == 0)
+    return 0.0;
   const std::size_t ne = wf.system().num_electrons();
   const std::size_t D = 3 * ne;
   const std::size_t nt = unique_terms_.size();
@@ -985,8 +997,8 @@ double GpuSymmetryPenalty<T>::eval_batch(CudaContext& ctx,
           B, ne, d_R, d_matrices_.data() + m * 9, origin_[0], origin_[1], origin_[2], d_R_rot);
       FERMINET_CUDA_LAUNCH_CHECK();
       wf.eval_log_psi_batch(ctx, B, d_R_rot, d_sg, d_lg);
-      accum_ratio_term_kernel<T><<<b_blocks, 256, 0, ctx.stream()>>>(
-          B, unique_terms_[m].coeff, log_ratio_clip_, s0, l0, d_sg, d_lg, d_acc);
+      accum_ratio_term_kernel<T>
+          <<<b_blocks, 256, 0, ctx.stream()>>>(B, unique_terms_[m].coeff, log_ratio_clip_, s0, l0, d_sg, d_lg, d_acc);
       FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
@@ -1004,20 +1016,19 @@ double GpuSymmetryPenalty<T>::eval_batch(CudaContext& ctx,
     FERMINET_CUDA_LAUNCH_CHECK();
     wf.eval_log_psi_batch(ctx, B, d_R_plus, d_sp, d_lp);
     wf.eval_log_psi_batch(ctx, B, d_R_minus, d_sm, d_lm);
-    accum_so3_pair_penalty_kernel<T><<<b_blocks, 256, 0, ctx.stream()>>>(
-        B, so3_weight_, log_ratio_clip_, s0, l0, d_sp, d_lp, d_sm, d_lm, d_acc);
+    accum_so3_pair_penalty_kernel<T>
+        <<<b_blocks, 256, 0, ctx.stream()>>>(B, so3_weight_, log_ratio_clip_, s0, l0, d_sp, d_lp, d_sm, d_lm, d_acc);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   double* d_sum = ctx.arena().alloc<double>(1);
   FERMINET_CUDA_CHECK(cudaMemsetAsync(d_sum, 0, sizeof(double), ctx.stream()));
-  finalize_and_sum_f64_kernel<T><<<b_blocks, 256, 0, ctx.stream()>>>(
-      B, d_acc, (d_add_to_energy != nullptr) ? 1.0 : 0.0, d_penalty_out, d_add_to_energy, d_sum);
+  finalize_and_sum_f64_kernel<T><<<b_blocks, 256, 0, ctx.stream()>>>(B, d_acc, (d_add_to_energy != nullptr) ? 1.0 : 0.0,
+                                                                     d_penalty_out, d_add_to_energy, d_sum);
   FERMINET_CUDA_LAUNCH_CHECK();
 
   double h_sum = 0.0;
-  FERMINET_CUDA_CHECK(
-      cudaMemcpyAsync(&h_sum, d_sum, sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(&h_sum, d_sum, sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
   ctx.synchronize();
   return h_sum / static_cast<double>(B);
 }
@@ -1035,7 +1046,8 @@ GpuSymmetryObservable<T>::GpuSymmetryObservable(std::vector<net::SymmetryOp> ops
   if (!umats.empty()) {
     std::vector<double> h_mats(umats.size() * 9, 0.0);
     for (std::size_t j = 0; j < umats.size(); ++j) {
-      for (int k = 0; k < 9; ++k) h_mats[j * 9 + k] = umats[j][static_cast<std::size_t>(k)];
+      for (int k = 0; k < 9; ++k)
+        h_mats[j * 9 + k] = umats[j][static_cast<std::size_t>(k)];
     }
     d_unique_mats_.upload(h_mats.data(), h_mats.size());
   }
@@ -1044,11 +1056,14 @@ GpuSymmetryObservable<T>::GpuSymmetryObservable(std::vector<net::SymmetryOp> ops
   std::vector<int> h_off(op_idx.size() + 1, 0);
   std::vector<int> h_flat;
   for (std::size_t i = 0; i < op_idx.size(); ++i) {
-    for (std::size_t m_idx : op_idx[i]) h_flat.push_back(static_cast<int>(m_idx));
+    for (std::size_t m_idx : op_idx[i])
+      h_flat.push_back(static_cast<int>(m_idx));
     h_off[i + 1] = static_cast<int>(h_flat.size());
   }
-  if (!h_off.empty()) d_op_offsets_.upload(h_off.data(), h_off.size());
-  if (!h_flat.empty()) d_op_mat_indices_.upload(h_flat.data(), h_flat.size());
+  if (!h_off.empty())
+    d_op_offsets_.upload(h_off.data(), h_off.size());
+  if (!h_flat.empty())
+    d_op_mat_indices_.upload(h_flat.data(), h_flat.size());
 }
 
 template <typename T>
@@ -1061,7 +1076,8 @@ net::SymmetryStatsReport GpuSymmetryObservable<T>::eval_batch(CudaContext& ctx,
                                                               double err_tol,
                                                               double var_tol) const {
   const std::size_t n_ops = cpu_obs_.num_static_ops();
-  if (n_ops == 0 || B == 0) return net::SymmetryStatsReport{};
+  if (n_ops == 0 || B == 0)
+    return net::SymmetryStatsReport{};
 
   const std::size_t ne = wf.system().num_electrons();
   const std::size_t D = 3 * ne;
@@ -1088,28 +1104,28 @@ net::SymmetryStatsReport GpuSymmetryObservable<T>::eval_batch(CudaContext& ctx,
   const unsigned int b_blocks = static_cast<unsigned int>((B + 255) / 256);
 
   for (std::size_t j = 0; j < nu; ++j) {
-    transform_positions_3d_kernel<T><<<rot_blocks, 256, 0, ctx.stream()>>>(
-        B, ne, d_R, d_unique_mats_.data() + j * 9, origin[0], origin[1], origin[2], d_R_rot);
+    transform_positions_3d_kernel<T><<<rot_blocks, 256, 0, ctx.stream()>>>(B, ne, d_R, d_unique_mats_.data() + j * 9,
+                                                                           origin[0], origin[1], origin[2], d_R_rot);
     FERMINET_CUDA_LAUNCH_CHECK();
     wf.eval_log_psi_batch(ctx, B, d_R_rot, d_sg, d_lg);
-    store_ratio_row_kernel<T><<<b_blocks, 256, 0, ctx.stream()>>>(
-        B, log_clip, s0, l0, d_sg, d_lg, d_ratios + j * B);
+    store_ratio_row_kernel<T><<<b_blocks, 256, 0, ctx.stream()>>>(B, log_clip, s0, l0, d_sg, d_lg, d_ratios + j * B);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   double* d_sums = ctx.arena().alloc<double>(2 * n_ops);
   FERMINET_CUDA_CHECK(cudaMemsetAsync(d_sums, 0, 2 * n_ops * sizeof(double), ctx.stream()));
-  reduce_symmetry_obs_kernel<<<b_blocks, 256, 0, ctx.stream()>>>(
-      B, n_ops, d_ratios, d_op_offsets_.data(), d_op_mat_indices_.data(), d_sums);
+  reduce_symmetry_obs_kernel<<<b_blocks, 256, 0, ctx.stream()>>>(B, n_ops, d_ratios, d_op_offsets_.data(),
+                                                                 d_op_mat_indices_.data(), d_sums);
   FERMINET_CUDA_LAUNCH_CHECK();
 
   core::Tensor<double> mean_kk2({n_ops, 2}, true);
-  FERMINET_CUDA_CHECK(cudaMemcpyAsync(mean_kk2.data(), d_sums, 2 * n_ops * sizeof(double),
-                                      cudaMemcpyDeviceToHost, ctx.stream()));
+  FERMINET_CUDA_CHECK(
+      cudaMemcpyAsync(mean_kk2.data(), d_sums, 2 * n_ops * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
   ctx.synchronize();
 
   const double inv_b = 1.0 / static_cast<double>(B);
-  for (std::size_t i = 0; i < 2 * n_ops; ++i) mean_kk2.data()[i] *= inv_b;
+  for (std::size_t i = 0; i < 2 * n_ops; ++i)
+    mean_kk2.data()[i] *= inv_b;
   return cpu_obs_.summarize(mean_kk2.matrix_view(), err_tol, var_tol);
 }
 
@@ -1118,9 +1134,7 @@ net::SymmetryStatsReport GpuSymmetryObservable<T>::eval_batch(CudaContext& ctx,
 // =============================================================================
 
 template <typename T>
-GpuS2Evaluator<T>::GpuS2Evaluator(const SystemSpec& sys,
-                                  double log_ratio_clip,
-                                  std::size_t max_swap_batch)
+GpuS2Evaluator<T>::GpuS2Evaluator(const SystemSpec& sys, double log_ratio_clip, std::size_t max_swap_batch)
     : n_up_(static_cast<std::size_t>(sys.nspins[0])),
       n_dn_(static_cast<std::size_t>(sys.nspins[1])),
       ne_(n_up_ + n_dn_),
@@ -1148,7 +1162,8 @@ double GpuS2Evaluator<T>::eval_batch(CudaContext& ctx,
                                      T* d_s2_out,
                                      double spin_energy_weight,
                                      T* d_add_to_energy) const {
-  if (B == 0) return 0.0;
+  if (B == 0)
+    return 0.0;
   const std::size_t D = 3 * ne_;
   const std::size_t total_pairs = n_up_ * n_dn_;
 
@@ -1179,12 +1194,11 @@ double GpuS2Evaluator<T>::eval_batch(CudaContext& ctx,
       const std::size_t np = std::min(pairs_per_chunk, total_pairs - p0);
       const std::size_t swap_batch = np * B;
       const unsigned int cp_blocks = static_cast<unsigned int>((swap_batch * D + 255) / 256);
-      build_swapped_pairs_kernel<T><<<cp_blocks, 256, 0, ctx.stream()>>>(
-          B, ne_, n_up_, n_dn_, p0, np, d_R, d_R_swap);
+      build_swapped_pairs_kernel<T><<<cp_blocks, 256, 0, ctx.stream()>>>(B, ne_, n_up_, n_dn_, p0, np, d_R, d_R_swap);
       FERMINET_CUDA_LAUNCH_CHECK();
       wf.eval_log_psi_batch(ctx, swap_batch, d_R_swap, d_s_swap, d_l_swap);
-      accum_s2_pairs_kernel<T><<<b_blocks, 256, 0, ctx.stream()>>>(
-          B, np, log_ratio_clip_, s0, l0, d_s_swap, d_l_swap, d_acc);
+      accum_s2_pairs_kernel<T>
+          <<<b_blocks, 256, 0, ctx.stream()>>>(B, np, log_ratio_clip_, s0, l0, d_s_swap, d_l_swap, d_acc);
       FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
@@ -1192,13 +1206,11 @@ double GpuS2Evaluator<T>::eval_batch(CudaContext& ctx,
   double* d_sum = ctx.arena().alloc<double>(1);
   FERMINET_CUDA_CHECK(cudaMemsetAsync(d_sum, 0, sizeof(double), ctx.stream()));
   finalize_and_sum_f64_kernel<T><<<b_blocks, 256, 0, ctx.stream()>>>(
-      B, d_acc, (d_add_to_energy != nullptr) ? spin_energy_weight : 0.0, d_s2_out, d_add_to_energy,
-      d_sum);
+      B, d_acc, (d_add_to_energy != nullptr) ? spin_energy_weight : 0.0, d_s2_out, d_add_to_energy, d_sum);
   FERMINET_CUDA_LAUNCH_CHECK();
 
   double h_sum = 0.0;
-  FERMINET_CUDA_CHECK(
-      cudaMemcpyAsync(&h_sum, d_sum, sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(&h_sum, d_sum, sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
   ctx.synchronize();
   return h_sum / static_cast<double>(B);
 }

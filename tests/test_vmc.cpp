@@ -30,25 +30,24 @@ using namespace ferminet::vmc;
 
 constexpr double kPi = 3.1415926535897932384626433832795;
 
-#define CHECK_TRUE(cond, msg)                                                              \
-  do {                                                                                     \
-    if (!(cond)) {                                                                         \
-      std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " (" << (msg) << ")\n";     \
-      std::exit(1);                                                                        \
-    }                                                                                      \
+#define CHECK_TRUE(cond, msg)                                                          \
+  do {                                                                                 \
+    if (!(cond)) {                                                                     \
+      std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " (" << (msg) << ")\n"; \
+      std::exit(1);                                                                    \
+    }                                                                                  \
   } while (0)
 
-#define CHECK_NEAR(actual, expected, tol, msg)                                             \
-  do {                                                                                     \
-    const double _a = (actual);                                                            \
-    const double _e = (expected);                                                          \
-    const double _t = (tol);                                                               \
-    if (!std::isfinite(_a) || std::abs(_a - _e) > _t) {                                    \
-      std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " (" << (msg)               \
-                << "): actual=" << _a << ", expected=" << _e                               \
-                << ", |diff|=" << std::abs(_a - _e) << " > tol=" << _t << "\n";            \
-      std::exit(1);                                                                        \
-    }                                                                                      \
+#define CHECK_NEAR(actual, expected, tol, msg)                                                         \
+  do {                                                                                                 \
+    const double _a = (actual);                                                                        \
+    const double _e = (expected);                                                                      \
+    const double _t = (tol);                                                                           \
+    if (!std::isfinite(_a) || std::abs(_a - _e) > _t) {                                                \
+      std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " (" << (msg) << "): actual=" << _a     \
+                << ", expected=" << _e << ", |diff|=" << std::abs(_a - _e) << " > tol=" << _t << "\n"; \
+      std::exit(1);                                                                                    \
+    }                                                                                                  \
   } while (0)
 
 // =============================================================================
@@ -59,8 +58,7 @@ constexpr double kPi = 3.1415926535897932384626433832795;
 /// Exact moments under `|Psi|^2`: `<r> = 1.5 / Z`, `<r^2> = 3.0 / Z^2`, `<1/r> = Z`.
 class Hydrogen1sWavefunction final : public Wavefunction {
  public:
-  explicit Hydrogen1sWavefunction(double z = 1.0, double log_scale_shift = 0.0)
-      : alpha_(z), shift_(log_scale_shift) {
+  explicit Hydrogen1sWavefunction(double z = 1.0, double log_scale_shift = 0.0) : alpha_(z), shift_(log_scale_shift) {
     sys_.atoms = {Atom("H", 1, {0.0, 0.0, 0.0}, z)};
     sys_.nspins = {1, 0};
     sys_.ndim = 3;
@@ -85,7 +83,8 @@ class Hydrogen1sWavefunction final : public Wavefunction {
                          double* grad_phase_out,
                          core::Arena& arena,
                          const double* = nullptr) const override {
-    if (grad_phase_out) std::memset(grad_phase_out, 0, 3 * sizeof(double));
+    if (grad_phase_out)
+      std::memset(grad_phase_out, 0, 3 * sizeof(double));
     const double x = R.data()[0], y = R.data()[1], z = R.data()[2];
     const double r = std::max(std::sqrt(x * x + y * y + z * z), 1.0e-14);
     if (grad_log_abs_out) {
@@ -104,12 +103,15 @@ class Hydrogen1sWavefunction final : public Wavefunction {
                          double* dtheta_phase_out,
                          core::Arena& arena,
                          KfacBlockAccumulator* kfac_acc = nullptr) const override {
-    if (dtheta_phase_out) dtheta_phase_out[0] = 0.0;
+    if (dtheta_phase_out)
+      dtheta_phase_out[0] = 0.0;
     const double x = R.data()[0], y = R.data()[1], z = R.data()[2];
     const double r = std::sqrt(x * x + y * y + z * z);
     const double dp = 1.5 / alpha_ - r;
-    if (dtheta_log_abs_out) dtheta_log_abs_out[0] = dp;
-    if (kfac_acc) kfac_acc->accumulate_diagonal(0, &dp, nullptr, 1);
+    if (dtheta_log_abs_out)
+      dtheta_log_abs_out[0] = dp;
+    if (kfac_acc)
+      kfac_acc->accumulate_diagonal(0, &dp, nullptr, 1);
     return eval_log_psi(R, arena);
   }
 
@@ -151,7 +153,8 @@ class NodalTwoElectronHOWavefunction final : public Wavefunction {
       return PsiVal{0.0, -std::numeric_limits<double>::infinity(), false};
     }
     double r2 = 0.0;
-    for (int k = 0; k < 6; ++k) r2 += p[k] * p[k];
+    for (int k = 0; k < 6; ++k)
+      r2 += p[k] * p[k];
     const double s = (dz > 0.0) ? 1.0 : -1.0;
     return PsiVal{s, std::log(std::abs(dz)) - 0.5 * omega_ * r2, false};
   }
@@ -161,17 +164,20 @@ class NodalTwoElectronHOWavefunction final : public Wavefunction {
                          double* grad_phase_out,
                          core::Arena& arena,
                          const double* = nullptr) const override {
-    if (grad_phase_out) std::memset(grad_phase_out, 0, 6 * sizeof(double));
+    if (grad_phase_out)
+      std::memset(grad_phase_out, 0, 6 * sizeof(double));
     const double* p = R.data();
     const double dz = p[2] - p[5];
     JetEvalResult res;
     res.psi = eval_log_psi(R, arena);
     if (res.psi.sign_or_phase == 0.0) {
-      if (grad_log_abs_out) std::memset(grad_log_abs_out, 0, 6 * sizeof(double));
+      if (grad_log_abs_out)
+        std::memset(grad_log_abs_out, 0, 6 * sizeof(double));
       return res;
     }
     if (grad_log_abs_out) {
-      for (int k = 0; k < 6; ++k) grad_log_abs_out[k] = -omega_ * p[k];
+      for (int k = 0; k < 6; ++k)
+        grad_log_abs_out[k] = -omega_ * p[k];
       grad_log_abs_out[2] += 1.0 / dz;
       grad_log_abs_out[5] -= 1.0 / dz;
     }
@@ -186,8 +192,10 @@ class NodalTwoElectronHOWavefunction final : public Wavefunction {
                          KfacBlockAccumulator*) const override {
     const double* p = R.data();
     double r2 = 0.0;
-    for (int k = 0; k < 6; ++k) r2 += p[k] * p[k];
-    if (dtheta_log_abs_out) dtheta_log_abs_out[0] = -0.5 * r2;
+    for (int k = 0; k < 6; ++k)
+      r2 += p[k] * p[k];
+    if (dtheta_log_abs_out)
+      dtheta_log_abs_out[0] = -0.5 * r2;
     return eval_log_psi(R, arena);
   }
 
@@ -212,8 +220,7 @@ class NodalTwoElectronHOWavefunction final : public Wavefunction {
                                const double* new_pos,
                                core::Arena&) const override {
     const auto& st = static_cast<const IncrementalState&>(base_st);
-    const double new_r2 =
-        new_pos[0] * new_pos[0] + new_pos[1] * new_pos[1] + new_pos[2] * new_pos[2];
+    const double new_r2 = new_pos[0] * new_pos[0] + new_pos[1] * new_pos[1] + new_pos[2] * new_pos[2];
     const double z0 = (elec_idx == 0) ? new_pos[2] : st.z_each[0];
     const double z1 = (elec_idx == 1) ? new_pos[2] : st.z_each[1];
     const double dz_new = z0 - z1;
@@ -221,8 +228,7 @@ class NodalTwoElectronHOWavefunction final : public Wavefunction {
       return PsiVal{0.0, -std::numeric_limits<double>::infinity(), false};
     }
     const double s_new = (dz_new > 0.0) ? 1.0 : -1.0;
-    const double lp_new =
-        std::log(std::abs(dz_new)) - 0.5 * omega_ * (new_r2 + st.r2_each[1 - elec_idx]);
+    const double lp_new = std::log(std::abs(dz_new)) - 0.5 * omega_ * (new_r2 + st.r2_each[1 - elec_idx]);
     return PsiVal{s_new * st.current_psi.sign_or_phase, lp_new - st.current_psi.log_abs, false};
   }
 
@@ -232,8 +238,7 @@ class NodalTwoElectronHOWavefunction final : public Wavefunction {
                               core::Arena& arena) const override {
     auto& st = static_cast<IncrementalState&>(base_st);
     std::memcpy(st.positions.matrix_view().row_ptr(elec_idx), new_pos, 3 * sizeof(double));
-    st.r2_each[elec_idx] =
-        new_pos[0] * new_pos[0] + new_pos[1] * new_pos[1] + new_pos[2] * new_pos[2];
+    st.r2_each[elec_idx] = new_pos[0] * new_pos[0] + new_pos[1] * new_pos[1] + new_pos[2] * new_pos[2];
     st.z_each[elec_idx] = new_pos[2];
     st.current_psi = eval_log_psi(st.positions.matrix_view(), arena);
   }
@@ -246,13 +251,12 @@ class NodalTwoElectronHOWavefunction final : public Wavefunction {
 
 /// Smooth multi-parameter 3D variational wavefunction (supports real/complex, nodal linear factor,
 /// and arbitrary global log-scale shift `C`!):
-///   `Psi_theta(r) = (1 + c_x*x + c_y*y + c_z*z) * exp(-0.5 * (a_x*(x-m_x)^2 + a_y*y^2 + a_z*z^2) + C + i*(k_x*x + k_y*y^2))`
+///   `Psi_theta(r) = (1 + c_x*x + c_y*y + c_z*z) * exp(-0.5 * (a_x*(x-m_x)^2 + a_y*y^2 + a_z*z^2) + C + i*(k_x*x +
+///   k_y*y^2))`
 /// Params `theta[0..8]`: `[a_x, a_y, a_z, m_x, c_x, c_y, c_z, k_x, k_y]`.
 class ParametricSmoothWavefunction final : public Wavefunction {
  public:
-  ParametricSmoothWavefunction(const std::array<double, 9>& init_p,
-                               bool complex_mode = false,
-                               double log_shift = 0.0)
+  ParametricSmoothWavefunction(const std::array<double, 9>& init_p, bool complex_mode = false, double log_shift = 0.0)
       : p_(init_p), is_complex_(complex_mode), log_shift_(log_shift) {
     sys_.atoms = {Atom("H", 1, {0.0, 0.0, 0.0}, 1.0)};
     sys_.nspins = {1, 0};
@@ -268,12 +272,8 @@ class ParametricSmoothWavefunction final : public Wavefunction {
   std::size_t num_params() const noexcept override { return is_complex_ ? 9 : 7; }
   const std::vector<ParamBlockMeta>& param_blocks() const noexcept override { return blocks_; }
 
-  void get_params(double* out) const override {
-    std::memcpy(out, p_.data(), num_params() * sizeof(double));
-  }
-  void set_params(const double* in) override {
-    std::memcpy(p_.data(), in, num_params() * sizeof(double));
-  }
+  void get_params(double* out) const override { std::memcpy(out, p_.data(), num_params() * sizeof(double)); }
+  void set_params(const double* in) override { std::memcpy(p_.data(), in, num_params() * sizeof(double)); }
 
   PsiVal eval_log_psi(core::ConstMatrixView R, core::Arena&) const override {
     const double x = R.data()[0], y = R.data()[1], z = R.data()[2];
@@ -332,19 +332,12 @@ class ParametricSmoothWavefunction final : public Wavefunction {
     const double inv_lin = 1.0 / lin;
     const double dx = x - p_[3];
     double gre[9]{
-        -0.5 * dx * dx,
-        -0.5 * y * y,
-        -0.5 * z * z,
-        p_[0] * dx,
-        x * inv_lin,
-        y * inv_lin,
-        z * inv_lin,
-        0.0,
-        0.0,
+        -0.5 * dx * dx, -0.5 * y * y, -0.5 * z * z, p_[0] * dx, x * inv_lin, y * inv_lin, z * inv_lin, 0.0, 0.0,
     };
     double gim[9]{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, x, y * y};
     const std::size_t np = num_params();
-    if (dtheta_log_abs_out) std::memcpy(dtheta_log_abs_out, gre, np * sizeof(double));
+    if (dtheta_log_abs_out)
+      std::memcpy(dtheta_log_abs_out, gre, np * sizeof(double));
     if (dtheta_phase_out) {
       if (is_complex_) {
         std::memcpy(dtheta_phase_out, gim, np * sizeof(double));
@@ -396,9 +389,7 @@ class TwoStateParametricWavefunction final : public Wavefunction {
 
   // State 0: `(1 + p[1]*z) * exp(-0.5 * p[0] * (r - p[2]*e_x)^2)`
   // State 1: `(z - p[4] + 0.3*x) * exp(-0.5 * p[3] * r^2 + p[5]*y)`
-  void eval_states_log_psi(core::ConstMatrixView R,
-                           PsiVal* states_out,
-                           core::Arena&) const override {
+  void eval_states_log_psi(core::ConstMatrixView R, PsiVal* states_out, core::Arena&) const override {
     const double x = R.data()[0], y = R.data()[1], z = R.data()[2];
     const double dx0 = x - p_[2];
     const double r2_0 = dx0 * dx0 + y * y + z * z;
@@ -410,8 +401,7 @@ class TwoStateParametricWavefunction final : public Wavefunction {
     const double r2_1 = x * x + y * y + z * z;
     const double f1 = z - p_[4] + 0.3 * x;
     states_out[1] = (std::abs(f1) > 1e-300)
-                        ? PsiVal{f1 > 0.0 ? 1.0 : -1.0,
-                                 std::log(std::abs(f1)) - 0.5 * p_[3] * r2_1 + p_[5] * y, false}
+                        ? PsiVal{f1 > 0.0 ? 1.0 : -1.0, std::log(std::abs(f1)) - 0.5 * p_[3] * r2_1 + p_[5] * y, false}
                         : PsiVal{0.0, -std::numeric_limits<double>::infinity(), false};
   }
 
@@ -421,7 +411,8 @@ class TwoStateParametricWavefunction final : public Wavefunction {
                        core::MatrixView<double> grad_phase_s_x_d,
                        core::Arena& arena,
                        const double* = nullptr) const override {
-    if (!grad_phase_s_x_d.empty()) grad_phase_s_x_d.set_zero();
+    if (!grad_phase_s_x_d.empty())
+      grad_phase_s_x_d.set_zero();
     PsiVal pv[2];
     eval_states_log_psi(R, pv, arena);
     const double x = R.data()[0], y = R.data()[1], z = R.data()[2];
@@ -452,7 +443,8 @@ class TwoStateParametricWavefunction final : public Wavefunction {
                               core::Arena& arena,
                               KfacBlockAccumulator* = nullptr) const override {
     eval_states_log_psi(R, states_out, arena);
-    if (!dtheta_phase_s_x_p.empty()) dtheta_phase_s_x_p.set_zero();
+    if (!dtheta_phase_s_x_p.empty())
+      dtheta_phase_s_x_p.set_zero();
     if (!dtheta_log_abs_s_x_p.empty()) {
       dtheta_log_abs_s_x_p.set_zero();
       const double x = R.data()[0], y = R.data()[1], z = R.data()[2];
@@ -512,8 +504,7 @@ void test_all_samplers_detailed_balance_and_moments() {
     const double tiny_f[6] = {1.0e-11, -2.0e-11, 3.0e-11, 0.0, 0.0, 0.0};
     const double tau[2] = {0.05, 0.05};
     double vel[6]{};
-    unr_damped_velocity(core::ConstMatrixView(tiny_f, 2, 3), tau, 1.0, 0.0,
-                        core::MatrixView<double>(vel, 2, 3));
+    unr_damped_velocity(core::ConstMatrixView(tiny_f, 2, 3), tau, 1.0, 0.0, core::MatrixView<double>(vel, 2, 3));
     // Exact limit as z -> 0: v_i = f_i * (1 - (1/3)*a*tau*||f||^2 + ...)
     for (int d = 0; d < 3; ++d) {
       CHECK_NEAR(vel[d], tiny_f[d], 1.0e-22, "UNR small-z Taylor limit");
@@ -521,8 +512,7 @@ void test_all_samplers_detailed_balance_and_moments() {
 
     const double huge_f[6] = {1.0e6, -2.0e6, 2.0e6, -3.0e6, 4.0e6, 0.0};
     double drift[6]{};
-    unr_damped_drift(core::ConstMatrixView(huge_f, 2, 3), tau, 1.0, 2.5,
-                     core::MatrixView<double>(drift, 2, 3));
+    unr_damped_drift(core::ConstMatrixView(huge_f, 2, 3), tau, 1.0, 2.5, core::MatrixView<double>(drift, 2, 3));
     double whitened_sq = 0.0;
     for (int i = 0; i < 2; ++i) {
       const double inv_sig2 = 1.0 / (2.0 * tau[i]);
@@ -543,24 +533,19 @@ void test_all_samplers_detailed_balance_and_moments() {
     const double y_mat[3] = {0.55, -0.4, 0.85};
     const double score[3] = {1.2, -0.8, 0.5};  // nabla ln|Psi| = c => ln|Psi|^2 = 2 c^T x
     const double sig = 0.25;
-    const double lq_xy = barker_log_prob_masked(
-        core::ConstMatrixView(y_mat, 1, 3), core::ConstMatrixView(x_mat, 1, 3),
-        core::ConstMatrixView(score, 1, 3), &sig, nullptr, no_pbc);
-    const double lq_yx = barker_log_prob_masked(
-        core::ConstMatrixView(x_mat, 1, 3), core::ConstMatrixView(y_mat, 1, 3),
-        core::ConstMatrixView(score, 1, 3), &sig, nullptr, no_pbc);
-    const double log_pi_diff = 2.0 * (score[0] * (y_mat[0] - x_mat[0]) +
-                                      score[1] * (y_mat[1] - x_mat[1]) +
-                                      score[2] * (y_mat[2] - x_mat[2]));
+    const double lq_xy = barker_log_prob_masked(core::ConstMatrixView(y_mat, 1, 3), core::ConstMatrixView(x_mat, 1, 3),
+                                                core::ConstMatrixView(score, 1, 3), &sig, nullptr, no_pbc);
+    const double lq_yx = barker_log_prob_masked(core::ConstMatrixView(x_mat, 1, 3), core::ConstMatrixView(y_mat, 1, 3),
+                                                core::ConstMatrixView(score, 1, 3), &sig, nullptr, no_pbc);
+    const double log_pi_diff =
+        2.0 * (score[0] * (y_mat[0] - x_mat[0]) + score[1] * (y_mat[1] - x_mat[1]) + score[2] * (y_mat[2] - x_mat[2]));
     // Note `score_source = 2 * nabla ln|Psi|` in `barker_log_prob_masked`:
     // log(sigmoid(-s*(y-x))) - log(sigmoid(s*(y-x))) = -s*(y-x)!
     const double score2[3] = {2.0 * score[0], 2.0 * score[1], 2.0 * score[2]};
-    const double lq2_xy = barker_log_prob_masked(
-        core::ConstMatrixView(y_mat, 1, 3), core::ConstMatrixView(x_mat, 1, 3),
-        core::ConstMatrixView(score2, 1, 3), &sig, nullptr, no_pbc);
-    const double lq2_yx = barker_log_prob_masked(
-        core::ConstMatrixView(x_mat, 1, 3), core::ConstMatrixView(y_mat, 1, 3),
-        core::ConstMatrixView(score2, 1, 3), &sig, nullptr, no_pbc);
+    const double lq2_xy = barker_log_prob_masked(core::ConstMatrixView(y_mat, 1, 3), core::ConstMatrixView(x_mat, 1, 3),
+                                                 core::ConstMatrixView(score2, 1, 3), &sig, nullptr, no_pbc);
+    const double lq2_yx = barker_log_prob_masked(core::ConstMatrixView(x_mat, 1, 3), core::ConstMatrixView(y_mat, 1, 3),
+                                                 core::ConstMatrixView(score2, 1, 3), &sig, nullptr, no_pbc);
     (void)lq_xy;
     (void)lq_yx;
     CHECK_NEAR(log_pi_diff + lq2_yx - lq2_xy, 0.0, 1.0e-14,
@@ -653,13 +638,13 @@ void test_all_samplers_detailed_balance_and_moments() {
     diat.nspins = {1, 0};
     diat.atoms = {Atom("O", 8, {0.0, 0.0, -0.8}), Atom("Li", 3, {0.0, 0.0, 0.8})};
     const double test_pts[2][3] = {
-        {0.35, -0.45, 0.25},
-        {32.5, -28.0, 24.0},  // far-field r~49 Bohr (tests r_ref-shifted softmin zero-underflow!)
+        {0.35, -0.45, 0.25}, {32.5, -28.0, 24.0},  // far-field r~49 Bohr (tests r_ref-shifted softmin zero-underflow!)
     };
     const std::array<double, 9> pbc_lat = {5.5, 0.3, -0.2, 0.1, 5.7, 0.25, -0.15, 0.2, 5.9};
     for (int pbc_flag = 0; pbc_flag < 2; ++pbc_flag) {
       SystemSpec sys_t = diat;
-      if (pbc_flag == 1) sys_t.pbc = LatticeSpec::from_lattice(pbc_lat.data());
+      if (pbc_flag == 1)
+        sys_t.pbc = LatticeSpec::from_lattice(pbc_lat.data());
       for (int pi = 0; pi < (pbc_flag == 1 ? 1 : 2); ++pi) {
         const double* pos_arr = test_pts[pi];
         for (ScaleMode sm : {ScaleMode::kSoftmin, ScaleMode::kMin, ScaleMode::kHarmonic}) {
@@ -707,8 +692,7 @@ void test_all_samplers_detailed_balance_and_moments() {
     Hydrogen1sWavefunction wf0(1.0), wf1(1.3);
     sm.step(wf0, w.matrix_view(), st, 800ULL, 0);
     const SamplerDiagnostics d = sm.step(wf1, w.matrix_view(), st, 800ULL, 1);
-    CHECK_TRUE(d.ess_ratio < 0.9999 && d.steps_taken > 4.0 && d.steps_taken <= 12.0 &&
-                   d.smc_resampled == 0.0,
+    CHECK_TRUE(d.ess_ratio < 0.9999 && d.steps_taken > 4.0 && d.steps_taken <= 12.0 && d.smc_resampled == 0.0,
                "SMC-free adaptive steps scales steps_taken without resampling");
   }
   {
@@ -733,8 +717,7 @@ void test_all_samplers_detailed_balance_and_moments() {
     double w = 0.9;
     std::vector<double> pmoves(20, 0.0);
     for (int t = 0; t < 60; ++t) {
-      const double pm = legacy_mcmc_step(h1s, walkers.matrix_view(), w, lcfg, 333ULL,
-                                         static_cast<std::uint64_t>(t));
+      const double pm = legacy_mcmc_step(h1s, walkers.matrix_view(), w, lcfg, 333ULL, static_cast<std::uint64_t>(t));
       update_mcmc_width(t, w, 20, pm, pmoves);
     }
     double sum_r = 0.0, sum_r2 = 0.0;
@@ -779,7 +762,8 @@ void test_all_samplers_detailed_balance_and_moments() {
         const double* p = walkers.matrix_view().row_ptr(b);
         const double dz = p[2] - p[5];
         sum_dz2 += dz * dz;
-        for (int k = 0; k < 6; ++k) sum_r2 += p[k] * p[k];
+        for (int k = 0; k < 6; ++k)
+          sum_r2 += p[k] * p[k];
       }
     }
     const double n_tot = static_cast<double>(B * kSteps);
@@ -817,10 +801,8 @@ void test_all_samplers_detailed_balance_and_moments() {
     }
     std::vector<double> w1(B), u1(B), w2(B), u2(B);
     double ess1 = 0.0, ess2 = 0.0;
-    compute_smc_weights_and_ess(lp_curr.data(), lp_prev.data(), B, true, 2.0,
-                                w1.data(), u1.data(), ess1);
-    compute_smc_weights_and_ess(lp_shifted.data(), lp_prev.data(), B, true, 2.0,
-                                w2.data(), u2.data(), ess2);
+    compute_smc_weights_and_ess(lp_curr.data(), lp_prev.data(), B, true, 2.0, w1.data(), u1.data(), ess1);
+    compute_smc_weights_and_ess(lp_shifted.data(), lp_prev.data(), B, true, 2.0, w2.data(), u2.data(), ess2);
     CHECK_NEAR(ess1, ess2, 1.0e-12, "SMC +500 log-shift ESS invariance");
     double w_sum = 0.0;
     for (std::size_t b = 0; b < B; ++b) {
@@ -834,8 +816,7 @@ void test_all_samplers_detailed_balance_and_moments() {
     lp_curr[0] = -1.0;
     lp_prev[1] = -1.0;
     lp_curr[1] = -50.0;
-    compute_smc_weights_and_ess(lp_curr.data(), lp_prev.data(), B, true, 2.0,
-                                w1.data(), u1.data(), ess1);
+    compute_smc_weights_and_ess(lp_curr.data(), lp_prev.data(), B, true, 2.0, w1.data(), u1.data(), ess1);
     CHECK_TRUE(std::isfinite(ess1) && ess1 > 0.0 && ess1 <= 1.0, "SMC moving-node ESS finite");
     CHECK_TRUE(w1[1] < 1.0e-30, "SMC new-node walker weight not floored above zero");
 
@@ -852,8 +833,8 @@ void test_all_samplers_detailed_balance_and_moments() {
     smc0_cfg.kernel = SamplerKernel::kRwmh;
     smc0_cfg.steps = 0;
     smc0_cfg.smc_enabled = true;
-    smc0_cfg.smc_ess_threshold = 0.05;  // keep above threshold so no resampling
-    smc0_cfg.smc_log_weight_clip = 0.0; // unclipped to verify exact telescoping
+    smc0_cfg.smc_ess_threshold = 0.05;   // keep above threshold so no resampling
+    smc0_cfg.smc_log_weight_clip = 0.0;  // unclipped to verify exact telescoping
     smc0_cfg.smc_pass_weights_to_optimizer = true;
     QmcSampler smc0_sampler(smc0_cfg);
 
@@ -877,8 +858,7 @@ void test_all_samplers_detailed_balance_and_moments() {
       lp2[b] = wf_t2.eval_log_psi(w_pos.matrix_view().row_slice(b, 1), arena).log_abs;
     }
     double ess_dir = 0.0;
-    compute_smc_weights_and_ess(lp2.data(), lp0.data(), 32, true, 0.0,
-                                w_direct.data(), u_direct.data(), ess_dir);
+    compute_smc_weights_and_ess(lp2.data(), lp0.data(), 32, true, 0.0, w_direct.data(), u_direct.data(), ess_dir);
     for (std::size_t b = 0; b < 32; ++b) {
       CHECK_NEAR(opt_w[b], w_direct[b], 1.0e-14, "SMC 0-step keep_prev Radon-Nikodym invariant");
     }
@@ -918,11 +898,10 @@ void test_loss_evaluators_exact_gradients() {
   //     that `2.0 * grad_params == exact analytical nabla_theta <H>` to < 1e-12!
   {
     // 5-point probabilist Gauss-Hermite nodes/weights for z ~ N(0, 1):
-    const std::array<double, 5> gh_x = {
-        -2.8569700138728056, -1.3556261799742659, 0.0, 1.3556261799742659, 2.8569700138728056};
-    const std::array<double, 5> gh_w = {
-        0.011257411327720689, 0.22207592200561264, 0.5333333333333333,
-        0.22207592200561264, 0.011257411327720689};
+    const std::array<double, 5> gh_x = {-2.8569700138728056, -1.3556261799742659, 0.0, 1.3556261799742659,
+                                        2.8569700138728056};
+    const std::array<double, 5> gh_w = {0.011257411327720689, 0.22207592200561264, 0.5333333333333333,
+                                        0.22207592200561264, 0.011257411327720689};
 
     const double wx = 1.3, wy = 0.8, wz = 1.7;
     const std::array<double, 9> p0 = {1.15, 0.92, 1.45, 0.35, 0.0, 0.0, 0.0, 0.0, 0.0};
@@ -957,13 +936,11 @@ void test_loss_evaluators_exact_gradients() {
     lcfg.clip_local_energy = 0.0;
     VmcLossEvaluator eval(ho_local_energy, lcfg);
     std::vector<double> grad_p(7, 0.0);
-    const auto aux = eval.evaluate(
-        wf, gh_walkers.matrix_view(), 1ULL, 0ULL, grad_p.data(),
-        nullptr, {}, nullptr, nullptr, gh_weights.data());
+    const auto aux = eval.evaluate(wf, gh_walkers.matrix_view(), 1ULL, 0ULL, grad_p.data(), nullptr, {}, nullptr,
+                                   nullptr, gh_weights.data());
 
     const double exact_e = 0.25 * (p0[0] + p0[1] + p0[2]) +
-                           0.25 * (wx * wx / p0[0] + wy * wy / p0[1] + wz * wz / p0[2]) +
-                           0.5 * wx * wx * p0[3] * p0[3];
+                           0.25 * (wx * wx / p0[0] + wy * wy / p0[1] + wz * wz / p0[2]) + 0.5 * wx * wx * p0[3] * p0[3];
     CHECK_NEAR(aux.energy_real, exact_e, 1.0e-12, "Exact continuum GH energy");
     CHECK_NEAR(2.0 * grad_p[0], 0.25 - 0.25 * wx * wx / (p0[0] * p0[0]), 1.0e-12, "Exact d<H>/da_x");
     CHECK_NEAR(2.0 * grad_p[1], 0.25 - 0.25 * wy * wy / (p0[1] * p0[1]), 1.0e-12, "Exact d<H>/da_y");
@@ -999,14 +976,13 @@ void test_loss_evaluators_exact_gradients() {
     core::Tensor<double> O_bar({B, P}, true);
     std::vector<double> eps_bar(B, 0.0);
     std::vector<double> mu_O(P, 0.0);
-    const auto aux = eval.evaluate(
-        wf, walkers.matrix_view(), 42ULL, 0ULL, grad_p.data(),
-        nullptr, O_bar.matrix_view(), eps_bar.data(), mu_O.data());
+    const auto aux = eval.evaluate(wf, walkers.matrix_view(), 42ULL, 0ULL, grad_p.data(), nullptr, O_bar.matrix_view(),
+                                   eps_bar.data(), mu_O.data());
 
     // Reconstruct diff at theta0 and differentiate custom-JVP surrogate functional via 4-pt FD
     std::vector<double> diff(B, 0.0);
-    clip_local_values(aux.local_energy_real.data(), B, aux.energy_real, cfg.clip_local_energy,
-                      cfg.clip_from_median, cfg.center_at_clipped_energy, diff.data());
+    clip_local_values(aux.local_energy_real.data(), B, aux.energy_real, cfg.clip_local_energy, cfg.clip_from_median,
+                      cfg.center_at_clipped_energy, diff.data());
 
     std::vector<double> theta0(P);
     wf.get_params(theta0.data());
@@ -1025,8 +1001,7 @@ void test_loss_evaluators_exact_gradients() {
 
     // Check SPRING identity: O_bar^T * eps_bar == grad_params (since sum(diff) == 0!)
     std::vector<double> spring_grad(P, 0.0);
-    core::linalg::gemv(core::linalg::Transpose::kTrans, O_bar.matrix_view(), eps_bar.data(),
-                       spring_grad.data());
+    core::linalg::gemv(core::linalg::Transpose::kTrans, O_bar.matrix_view(), eps_bar.data(), spring_grad.data());
 
     for (std::size_t p = 0; p < P; ++p) {
       CHECK_NEAR(grad_p[p], fd_grad[p], 1.0e-11, "VmcLossEvaluator real custom-JVP gradient");
@@ -1045,13 +1020,8 @@ void test_loss_evaluators_exact_gradients() {
     ParametricSmoothWavefunction wf(p_init, true);
     const std::size_t P = wf.num_params();
 
-    FullLocalEnergyFn cplx_el = [&](core::ConstMatrixView R,
-                                    core::PCG64&,
-                                    core::Arena& arena,
-                                    double& e_re,
-                                    double& e_im,
-                                    core::MatrixView<double>,
-                                    core::MatrixView<double>) {
+    FullLocalEnergyFn cplx_el = [&](core::ConstMatrixView R, core::PCG64&, core::Arena& arena, double& e_re,
+                                    double& e_im, core::MatrixView<double>, core::MatrixView<double>) {
       double g_re[3]{}, g_im[3]{};
       const auto jet = wf.eval_jet(R, g_re, g_im, arena);
       const double gre2 = g_re[0] * g_re[0] + g_re[1] * g_re[1] + g_re[2] * g_re[2];
@@ -1068,16 +1038,14 @@ void test_loss_evaluators_exact_gradients() {
     std::vector<double> grad_p(P, 0.0);
     core::Tensor<double> O_bar({2 * B, P}, true);
     std::vector<double> eps_bar(2 * B, 0.0);
-    const auto aux = eval.evaluate(
-        wf, walkers.matrix_view(), 55ULL, 0ULL, grad_p.data(),
-        nullptr, O_bar.matrix_view(), eps_bar.data());
+    const auto aux = eval.evaluate(wf, walkers.matrix_view(), 55ULL, 0ULL, grad_p.data(), nullptr, O_bar.matrix_view(),
+                                   eps_bar.data());
 
     std::vector<double> d_re(B, 0.0), d_im(B, 0.0);
     double ce_re = 0.0, ce_im = 0.0;
-    clip_local_values_complex(aux.local_energy_real.data(), aux.local_energy_imag.data(), B,
-                              aux.energy_real, aux.energy_imag, cfg.clip_local_energy,
-                              cfg.clip_from_median, cfg.center_at_clipped_energy,
-                              false, ce_re, ce_im, d_re.data(), d_im.data());
+    clip_local_values_complex(aux.local_energy_real.data(), aux.local_energy_imag.data(), B, aux.energy_real,
+                              aux.energy_imag, cfg.clip_local_energy, cfg.clip_from_median,
+                              cfg.center_at_clipped_energy, false, ce_re, ce_im, d_re.data(), d_im.data());
 
     std::vector<double> theta0(P);
     wf.get_params(theta0.data());
@@ -1132,8 +1100,8 @@ void test_loss_evaluators_exact_gradients() {
           ens_wf.eval_jet(core::ConstMatrixView(r.data(), 2, 3), gt, nullptr, arena);
           return gt[d];
         };
-        lap_fd += (-eval_gd(r0[d] + 2.0 * h) + 8.0 * eval_gd(r0[d] + h) -
-                   8.0 * eval_gd(r0[d] - h) + eval_gd(r0[d] - 2.0 * h)) /
+        lap_fd += (-eval_gd(r0[d] + 2.0 * h) + 8.0 * eval_gd(r0[d] + h) - 8.0 * eval_gd(r0[d] - h) +
+                   eval_gd(r0[d] - 2.0 * h)) /
                   (12.0 * h);
       }
       CHECK_NEAR(jet.lap_log_abs, lap_fd, 1.0e-10, "EnsembleWavefunction eval_jet spatial laplacian");
@@ -1170,10 +1138,7 @@ void test_loss_evaluators_exact_gradients() {
     ParametricSmoothWavefunction wf(p_init, false);
     const std::size_t P = wf.num_params();
 
-    SpatialGradLocalEnergyFn sp_el = [](core::ConstMatrixView R,
-                                        core::PCG64&,
-                                        core::Arena&,
-                                        double& e_re,
+    SpatialGradLocalEnergyFn sp_el = [](core::ConstMatrixView R, core::PCG64&, core::Arena&, double& e_re,
                                         double* grad_r_el) {
       const double x = R.data()[0], y = R.data()[1], z = R.data()[2];
       e_re = 0.5 * (1.2 * x * x + 0.9 * y * y + 1.4 * z * z) + 0.1 * x * y;
@@ -1192,8 +1157,8 @@ void test_loss_evaluators_exact_gradients() {
     const auto aux = weval.evaluate(wf, walkers.matrix_view(), 11ULL, 0ULL, grad_p.data());
 
     std::vector<double> vmc_diff(B, 0.0);
-    clip_local_values(aux.local_energy.data(), B, aux.energy, wcfg.clip_local_energy,
-                      wcfg.clip_from_median, wcfg.center_at_clipped_energy, vmc_diff.data());
+    clip_local_values(aux.local_energy.data(), B, aux.energy, wcfg.clip_local_energy, wcfg.clip_from_median,
+                      wcfg.center_at_clipped_energy, vmc_diff.data());
 
     // Compute exact stop-gradient score-norm outlier mask matching `loss.py` L460-467:
     std::vector<double> snorms(B, 0.0);
@@ -1207,7 +1172,8 @@ void test_loss_evaluators_exact_gradients() {
     }
     const double med_sn = exact_quantile(snorms, 0.5);
     double mad_sn = 0.0;
-    for (double v : snorms) mad_sn += std::abs(v - med_sn);
+    for (double v : snorms)
+      mad_sn += std::abs(v - med_sn);
     mad_sn /= static_cast<double>(B);
     std::vector<double> w_mask(B, 0.0);
     double m_cnt = 0.0;
@@ -1251,18 +1217,14 @@ void test_loss_evaluators_exact_gradients() {
     rng.fill_normal(walkers.data(), walkers.size(), 0.0, 0.75);
 
     TwoStateParametricWavefunction wf({1.1, 0.2, 0.1, 0.95, -2.8, -0.15});
-    StateSpecificLocalEnergyFn st_el = [&](core::ConstMatrixView X,
-                                           core::PCG64&,
-                                           core::Arena& arena,
-                                           double* e_out) {
+    StateSpecificLocalEnergyFn st_el = [&](core::ConstMatrixView X, core::PCG64&, core::Arena& arena, double* e_out) {
       for (int i = 0; i < 2; ++i) {
         core::ConstMatrixView R_i(X.data() + 3 * i, 1, 3);
         JetEvalResult jets[2];
         core::Tensor<double> grads({2, 3}, false);
         wf.eval_states_jet(R_i, jets, grads.matrix_view(), {}, arena);
         const double g2 = grads(i, 0) * grads(i, 0) + grads(i, 1) * grads(i, 1) + grads(i, 2) * grads(i, 2);
-        const double r2 = R_i.data()[0] * R_i.data()[0] + R_i.data()[1] * R_i.data()[1] +
-                          R_i.data()[2] * R_i.data()[2];
+        const double r2 = R_i.data()[0] * R_i.data()[0] + R_i.data()[1] * R_i.data()[1] + R_i.data()[2] * R_i.data()[2];
         e_out[i] = -0.5 * (jets[i].lap_log_abs + g2) + 0.5 * r2;
       }
     };
@@ -1282,13 +1244,16 @@ void test_loss_evaluators_exact_gradients() {
       core::Tensor<double> de({B, 2}, false);
       for (int s = 0; s < 2; ++s) {
         std::vector<double> col(B), diff(B);
-        for (std::size_t b = 0; b < B; ++b) col[b] = aux.local_energy(b, s);
+        for (std::size_t b = 0; b < B; ++b)
+          col[b] = aux.local_energy(b, s);
         if (clip_val > 0.0) {
           clip_local_values(col.data(), B, aux.energy[s], clip_val, true, true, diff.data());
         } else {
-          for (std::size_t b = 0; b < B; ++b) diff[b] = col[b] - aux.energy[s];
+          for (std::size_t b = 0; b < B; ++b)
+            diff[b] = col[b] - aux.energy[s];
         }
-        for (std::size_t b = 0; b < B; ++b) de(b, s) = diff[b];
+        for (std::size_t b = 0; b < B; ++b)
+          de(b, s) = diff[b];
       }
 
       std::vector<double> d_ov_1(B, 0.0);  // j=0 has empty i<j sum; j=1 has i=0
@@ -1298,10 +1263,10 @@ void test_loss_evaluators_exact_gradients() {
           col01[b] = aux.s_ij_local(b, 0, 1);
           col10[b] = aux.s_ij_local(b, 1, 0);
         }
-        const double c01 =
-            clip_local_values(col01.data(), B, aux.mean_s_ij(0, 1), clip_val, true, true, diff01.data());
+        const double c01 = clip_local_values(col01.data(), B, aux.mean_s_ij(0, 1), clip_val, true, true, diff01.data());
         clip_local_values(col10.data(), B, aux.mean_s_ij(1, 0), clip_val, true, true, diff10.data());
-        for (std::size_t b = 0; b < B; ++b) d_ov_1[b] = 2.0 * c01 * diff10[b];
+        for (std::size_t b = 0; b < B; ++b)
+          d_ov_1[b] = 2.0 * c01 * diff10[b];
       } else {
         for (std::size_t b = 0; b < B; ++b) {
           d_ov_1[b] = 2.0 * aux.s_ij_local(b, 0, 1) * (aux.s_ij_local(b, 1, 0) - aux.mean_s_ij(1, 0));
@@ -1354,21 +1319,13 @@ class LinearOrbitalMockWavefunction final : public Wavefunction {
   }
 
   const SystemSpec& system() const noexcept override { return sys_; }
-  std::size_t num_states() const noexcept override {
-    return static_cast<std::size_t>(std::max(k_states_, 1));
-  }
+  std::size_t num_states() const noexcept override { return static_cast<std::size_t>(std::max(k_states_, 1)); }
   std::size_t num_params() const noexcept override { return params_.size(); }
   const std::vector<ParamBlockMeta>& param_blocks() const noexcept override { return blocks_; }
-  void get_params(double* out) const override {
-    std::memcpy(out, params_.data(), params_.size() * sizeof(double));
-  }
-  void set_params(const double* in) override {
-    std::memcpy(params_.data(), in, params_.size() * sizeof(double));
-  }
+  void get_params(double* out) const override { std::memcpy(out, params_.data(), params_.size() * sizeof(double)); }
+  void set_params(const double* in) override { std::memcpy(params_.data(), in, params_.size() * sizeof(double)); }
 
-  void eval_orbitals_with_params(const double* p,
-                                 core::ConstMatrixView R,
-                                 NetworkOrbitals& out) const {
+  void eval_orbitals_with_params(const double* p, core::ConstMatrixView R, NetworkOrbitals& out) const {
     const std::size_t na = static_cast<std::size_t>(na_);
     const std::size_t nb = static_cast<std::size_t>(nb_);
     const std::size_t ne = na + nb;
@@ -1382,7 +1339,8 @@ class LinearOrbitalMockWavefunction final : public Wavefunction {
           const double feat[4] = {1.0, R(i, 0), R(i, 1), R(i, 2)};
           for (std::size_t j = 0; j < ne; ++j) {
             double v = 0.0;
-            for (int f = 0; f < 4; ++f) v += feat[f] * ws[f * ne + j];
+            for (int f = 0; f < 4; ++f)
+              v += feat[f] * ws[f * ne + j];
             out.full_re(s, 0, i, j) = v;
           }
         }
@@ -1393,7 +1351,8 @@ class LinearOrbitalMockWavefunction final : public Wavefunction {
           const double feat[4] = {1.0, R(i, 0), R(i, 1), R(i, 2)};
           for (std::size_t j = 0; j < na; ++j) {
             double v = 0.0;
-            for (int f = 0; f < 4; ++f) v += feat[f] * wa[f * na + j];
+            for (int f = 0; f < 4; ++f)
+              v += feat[f] * wa[f * na + j];
             out.alpha_re(s, 0, i, j) = v;
           }
         }
@@ -1401,7 +1360,8 @@ class LinearOrbitalMockWavefunction final : public Wavefunction {
           const double feat[4] = {1.0, R(na + i, 0), R(na + i, 1), R(na + i, 2)};
           for (std::size_t j = 0; j < nb; ++j) {
             double v = 0.0;
-            for (int f = 0; f < 4; ++f) v += feat[f] * wb[f * nb + j];
+            for (int f = 0; f < 4; ++f)
+              v += feat[f] * wb[f * nb + j];
             out.beta_re(s, 0, i, j) = v;
           }
         }
@@ -1409,9 +1369,7 @@ class LinearOrbitalMockWavefunction final : public Wavefunction {
     }
   }
 
-  void eval_states_log_psi(core::ConstMatrixView R,
-                           PsiVal* states_out,
-                           core::Arena& arena) const override {
+  void eval_states_log_psi(core::ConstMatrixView R, PsiVal* states_out, core::Arena& arena) const override {
     const std::size_t na = static_cast<std::size_t>(na_);
     const std::size_t nb = static_cast<std::size_t>(nb_);
     const std::size_t ne = na + nb;
@@ -1480,8 +1438,7 @@ void test_pretrainer() {
         const double st = static_cast<double>(s + 1);
         for (std::size_t i = 0; i < na_s; ++i) {
           for (std::size_t j = 0; j < na_s; ++j) {
-            out.alpha(s, i, j) =
-                0.3 * static_cast<double>(j + 1) * st + 0.5 * static_cast<double>(j + 1) * R(i, j % 3);
+            out.alpha(s, i, j) = 0.3 * static_cast<double>(j + 1) * st + 0.5 * static_cast<double>(j + 1) * R(i, j % 3);
           }
         }
         for (std::size_t i = 0; i < nb_s; ++i) {
@@ -1495,11 +1452,8 @@ void test_pretrainer() {
 
   // Analytical VJP for LinearOrbitalMockWavefunction
   auto make_analytical_vjp = [](int na, int nb, bool full_det) -> OrbitalVjpFn {
-    return [=](const Wavefunction& wf_base,
-               core::ConstMatrixView R,
-               NetworkOrbitals& fwd,
-               const std::function<void(const NetworkOrbitals&, NetworkOrbitals&)>& make_cot,
-               double* dtheta_acc,
+    return [=](const Wavefunction& wf_base, core::ConstMatrixView R, NetworkOrbitals& fwd,
+               const std::function<void(const NetworkOrbitals&, NetworkOrbitals&)>& make_cot, double* dtheta_acc,
                core::Arena&) {
       const auto& wf = static_cast<const LinearOrbitalMockWavefunction&>(wf_base);
       std::vector<double> p(wf.num_params());
@@ -1519,7 +1473,8 @@ void test_pretrainer() {
               const double feat[4] = {1.0, R(i, 0), R(i, 1), R(i, 2)};
               for (std::size_t j = 0; j < ne; ++j) {
                 const double c = cot.full_re(s, 0, i, j);
-                for (int f = 0; f < 4; ++f) gs[f * ne + j] += feat[f] * c;
+                for (int f = 0; f < 4; ++f)
+                  gs[f * ne + j] += feat[f] * c;
               }
             }
           } else {
@@ -1529,14 +1484,16 @@ void test_pretrainer() {
               const double feat[4] = {1.0, R(i, 0), R(i, 1), R(i, 2)};
               for (std::size_t j = 0; j < na_s; ++j) {
                 const double c = cot.alpha_re(s, 0, i, j);
-                for (int f = 0; f < 4; ++f) ga[f * na_s + j] += feat[f] * c;
+                for (int f = 0; f < 4; ++f)
+                  ga[f * na_s + j] += feat[f] * c;
               }
             }
             for (std::size_t i = 0; i < nb_s; ++i) {
               const double feat[4] = {1.0, R(na_s + i, 0), R(na_s + i, 1), R(na_s + i, 2)};
               for (std::size_t j = 0; j < nb_s; ++j) {
                 const double c = cot.beta_re(s, 0, i, j);
-                for (int f = 0; f < 4; ++f) gb[f * nb_s + j] += feat[f] * c;
+                for (int f = 0; f < 4; ++f)
+                  gb[f * nb_s + j] += feat[f] * c;
               }
             }
           }
@@ -1593,15 +1550,13 @@ void test_pretrainer() {
     pcfg.scf_fraction = 0.5;
     pcfg.mcmc_width = 0.02;
     pcfg.full_det = false;
-    Pretrainer pretrainer(
-        make_target_fn(2, 1, 0),
-        make_analytical_vjp(2, 1, false),
-        pcfg,
-        [](core::ConstMatrixView R, core::Arena&) -> double {
-          double r2 = 0.0;
-          for (std::size_t k = 0; k < R.size(); ++k) r2 += R.data()[k] * R.data()[k];
-          return -0.5 * r2;
-        });
+    Pretrainer pretrainer(make_target_fn(2, 1, 0), make_analytical_vjp(2, 1, false), pcfg,
+                          [](core::ConstMatrixView R, core::Arena&) -> double {
+                            double r2 = 0.0;
+                            for (std::size_t k = 0; k < R.size(); ++k)
+                              r2 += R.data()[k] * R.data()[k];
+                            return -0.5 * r2;
+                          });
 
     const auto hist = pretrainer.run(wf, walkers.matrix_view(), 8080ULL);
     CHECK_TRUE(hist.losses.front() > 0.2, "Initial pretrain MSE is non-trivial");
@@ -1635,12 +1590,11 @@ void test_anchors_dpp_guiding_and_stiefel_maxmin() {
     CHECK_TRUE(ao.uprim_exp.size() == 1, "Unique primitive deduplication merged 4 shells into 1 exp()");
 
     // 7-point probabilist Gauss-Hermite quadrature integrates degree <= 13 polynomials * exp(-2*alpha*r^2) EXACTLY!
-    const std::array<double, 7> gh_x = {
-        -3.7504397177257423, -2.3667594107345413, -1.1544053947399681, 0.0,
-        1.1544053947399681, 2.3667594107345413, 3.7504397177257423};
-    const std::array<double, 7> gh_w = {
-        0.0005482688559722263, 0.03075712396758949, 0.24012317860501292, 0.45714285714285713,
-        0.24012317860501292, 0.03075712396758949, 0.0005482688559722263};
+    const std::array<double, 7> gh_x = {-3.7504397177257423, -2.3667594107345413, -1.1544053947399681, 0.0,
+                                        1.1544053947399681,  2.3667594107345413,  3.7504397177257423};
+    const std::array<double, 7> gh_w = {0.0005482688559722263, 0.03075712396758949, 0.24012317860501292,
+                                        0.45714285714285713,   0.24012317860501292, 0.03075712396758949,
+                                        0.0005482688559722263};
     // Change of variables: exp(-2 * alpha * x^2) dx = sqrt(pi / (2*alpha)) * N(0, 1/(4*alpha))
     const double sig = 1.0 / std::sqrt(4.0 * alpha);
     const double vol_scale = std::pow(kPi / (2.0 * alpha), 1.5);
@@ -1667,16 +1621,15 @@ void test_anchors_dpp_guiding_and_stiefel_maxmin() {
     //  while spherical harmonics Y_{lm} and Y_{l'm'} are ALWAYS orthogonal for (l,m) != (l',m')!)
     for (std::size_t i = 0; i < 16; ++i) {
       for (std::size_t j = 0; j < 16; ++j) {
-        // Check orthogonality whenever i != j and not both (l=0 vs l=0): since Y_{lm} perp Y_{l'm'} for all (l,m)!=(l',m'),
-        // ALL 16 spherical AOs centered on the same atom are mutually orthonormal!
+        // Check orthogonality whenever i != j and not both (l=0 vs l=0): since Y_{lm} perp Y_{l'm'} for all
+        // (l,m)!=(l',m'), ALL 16 spherical AOs centered on the same atom are mutually orthonormal!
         double ov = 0.0;
         for (std::size_t q = 0; q < 343; ++q) {
           // Divide out exp(-2*alpha*r^2) already absorbed into Gaussian measure:
           const double r2 = pts(q, 0) * pts(q, 0) + pts(q, 1) * pts(q, 1) + pts(q, 2) * pts(q, 2);
           ov += w3[q] * std::exp(2.0 * alpha * r2) * ao_vals(q, i) * ao_vals(q, j);
         }
-        CHECK_NEAR(ov, (i == j) ? 1.0 : 0.0, 1.0e-12,
-                   "Real solid harmonic GTO 3D orthonormality (s, p, d, f)");
+        CHECK_NEAR(ov, (i == j) ? 1.0 : 0.0, 1.0e-12, "Real solid harmonic GTO 3D orthonormality (s, p, d, f)");
       }
     }
   }
@@ -1702,10 +1655,8 @@ void test_anchors_dpp_guiding_and_stiefel_maxmin() {
 
     // Unsorted determinants to verify parity sign & deduplication
     const CanonicalDeterminants dets = canonicalize_determinants(
-        {0.8, -0.5, 0.3, 0.2},
-        {{1, 0}, {0, 2}, {3, 1}, {0, 1}},  // {1,0} +0.8 and {0,1} +0.2 -> -0.8 + 0.2 = -0.6!
-        {{0}, {1}, {2}, {0}},
-        2, 1);
+        {0.8, -0.5, 0.3, 0.2}, {{1, 0}, {0, 2}, {3, 1}, {0, 1}},  // {1,0} +0.8 and {0,1} +0.2 -> -0.8 + 0.2 = -0.6!
+        {{0}, {1}, {2}, {0}}, 2, 1);
     CHECK_TRUE(dets.ci_coeffs.size() == 3, "Duplicate unsorted determinant merged with inversion parity");
 
     const RefWavefunctionParams ref = build_ref_params(ao, mo.matrix_view(), mo.matrix_view(), dets);
@@ -1718,7 +1669,8 @@ void test_anchors_dpp_guiding_and_stiefel_maxmin() {
 
     // Swap alpha electrons 0 and 1 -> sign must flip, log_abs identical!
     core::Tensor<double> R_swap = R;
-    for (int d = 0; d < 3; ++d) std::swap(R_swap(0, d), R_swap(1, d));
+    for (int d = 0; d < 3; ++d)
+      std::swap(R_swap(0, d), R_swap(1, d));
     const PsiVal pv_swap = bwf.eval_log_psi(R_swap.matrix_view(), arena);
     CHECK_NEAR(pv_swap.sign_or_phase, -pv_orig.sign_or_phase, 1.0e-15, "Fermion antisymmetry sign flip");
     CHECK_NEAR(pv_swap.log_abs, pv_orig.log_abs, 1.0e-14, "Fermion antisymmetry log|Phi| equality");
@@ -1745,9 +1697,9 @@ void test_anchors_dpp_guiding_and_stiefel_maxmin() {
         bwf.eval_jet(core::ConstMatrixView(r.data(), 3, 3), gt, nullptr, arena);
         return gt[d];
       };
-      lap_fd += (-eval_gd(r0[d] + 2.0 * h) + 8.0 * eval_gd(r0[d] + h) -
-                 8.0 * eval_gd(r0[d] - h) + eval_gd(r0[d] - 2.0 * h)) /
-                (12.0 * h);
+      lap_fd +=
+          (-eval_gd(r0[d] + 2.0 * h) + 8.0 * eval_gd(r0[d] + h) - 8.0 * eval_gd(r0[d] - h) + eval_gd(r0[d] - 2.0 * h)) /
+          (12.0 * h);
     }
     CHECK_NEAR(jet.lap_log_abs, lap_fd, 1.0e-10, "BasisAnchorWavefunction eval_jet spatial laplacian");
   }
@@ -1769,12 +1721,12 @@ void test_anchors_dpp_guiding_and_stiefel_maxmin() {
     };
     const AOBasisParams ho_ao = build_ao_params(ho_sys, ho_shells, false);
     core::Tensor<double> id4({4, 4}, true);
-    for (std::size_t i = 0; i < 4; ++i) id4(i, i) = 1.0;
+    for (std::size_t i = 0; i < 4; ++i)
+      id4(i, i) = 1.0;
 
     const CanonicalDeterminants det_dpp =
         canonicalize_determinants({1.0}, {{0, 3}}, {{0}}, 2, 1);  // alpha: (1s, 2pz), beta: (1s)
-    const RefWavefunctionParams ref_dpp =
-        build_ref_params(ho_ao, id4.matrix_view(), id4.matrix_view(), det_dpp);
+    const RefWavefunctionParams ref_dpp = build_ref_params(ho_ao, id4.matrix_view(), id4.matrix_view(), det_dpp);
 
     const AnchorCache dpp_cache = sample_anchor_cache(ho_sys, ref_dpp, 4096, 20261206ULL, "dpp");
     CHECK_TRUE(dpp_cache.method == "dpp" && dpp_cache.cached_tau_int == 1.0, "DPP cache metadata");
@@ -1808,12 +1760,13 @@ void test_anchors_dpp_guiding_and_stiefel_maxmin() {
     };
     const AOBasisParams ao1 = build_ao_params(ho1, sh1, false);
     core::Tensor<double> id4({4, 4}, true);
-    for (std::size_t i = 0; i < 4; ++i) id4(i, i) = 1.0;
+    for (std::size_t i = 0; i < 4; ++i)
+      id4(i, i) = 1.0;
 
     auto make_ho_state = [&](int orb_idx) {
       const auto d = canonicalize_determinants({1.0}, {{orb_idx}}, {{}}, 1, 0);
-      return std::make_unique<BasisAnchorWavefunction>(
-          ho1, build_ref_params(ao1, id4.matrix_view(), id4.matrix_view(), d));
+      return std::make_unique<BasisAnchorWavefunction>(ho1,
+                                                       build_ref_params(ao1, id4.matrix_view(), id4.matrix_view(), d));
     };
     auto wf_1s = make_ho_state(0);
     auto wf_2px = make_ho_state(1);
@@ -1826,20 +1779,17 @@ void test_anchors_dpp_guiding_and_stiefel_maxmin() {
     // Superposition `psi = cos(theta)*|1s> + sin(theta)*|2p_z>` with huge +150.0 log-scale offset!
     const double theta_mix = 0.6;
     const double scale_150 = std::exp(150.0);
-    LinearCombinationWavefunction psi_mix(
-        {wf_1s.get(), wf_2pz.get()},
-        { std::cos(theta_mix) * scale_150, std::sin(theta_mix) * scale_150 });
+    LinearCombinationWavefunction psi_mix({wf_1s.get(), wf_2pz.get()},
+                                          {std::cos(theta_mix) * scale_150, std::sin(theta_mix) * scale_150});
 
     core::Tensor<double> init_w({64, 3}, false);
     core::PCG64 rng(777ULL, 111ULL);
     rng.fill_normal(init_w.data(), init_w.size(), 0.0, 1.0);
-    auto [psi_pos_3d, acc_psi] =
-        sample_wavefunction_chain(psi_mix, 4096, init_w.matrix_view(), 202ULL, 150, 5, 0.8);
+    auto [psi_pos_3d, acc_psi] = sample_wavefunction_chain(psi_mix, 4096, init_w.matrix_view(), 202ULL, 150, 5, 0.8);
     (void)acc_psi;
     core::ConstMatrixView psi_samples(psi_pos_3d.data(), 4096, 3);
 
-    const OverlapResult ov_two =
-        estimate_overlap_and_fidelity(psi_mix, *wf_1s, psi_samples, cache_1s);
+    const OverlapResult ov_two = estimate_overlap_and_fidelity(psi_mix, *wf_1s, psi_samples, cache_1s);
     CHECK_NEAR(ov_two.fidelity.value, std::cos(theta_mix) * std::cos(theta_mix), 0.03,
                "Two-chain overlap fidelity invariant to exp(+150) scale");
 
@@ -1853,8 +1803,7 @@ void test_anchors_dpp_guiding_and_stiefel_maxmin() {
     core::ConstMatrixView g1_flat(g1_3d.data(), 4096, 3);
     core::ConstMatrixView g2_flat(g2_3d.data(), 4096, 3);
 
-    const OverlapResult ov_guide =
-        estimate_guided_overlap_and_fidelity(psi_mix, *wf_1s, g1_flat, g2_flat, log_w);
+    const OverlapResult ov_guide = estimate_guided_overlap_and_fidelity(psi_mix, *wf_1s, g1_flat, g2_flat, log_w);
     CHECK_NEAR(ov_guide.fidelity.value, std::cos(theta_mix) * std::cos(theta_mix), 0.03,
                "Guided overlap fidelity invariant to exp(+150) scale");
 
@@ -1868,8 +1817,8 @@ void test_anchors_dpp_guiding_and_stiefel_maxmin() {
       const double v3 = std::sin(theta_mix) * p3.sign_or_phase * std::exp(p3.log_abs);
       return (1.5 * v0 + 2.5 * v3) / (v0 + v3);
     };
-    const MultiplierResult mult_guide = estimate_guided_multiplier_squared(
-        psi_mix, *wf_1s, mix_el, g1_flat, g2_flat, /*e_ref=*/2.5, log_w, 404ULL);
+    const MultiplierResult mult_guide =
+        estimate_guided_multiplier_squared(psi_mix, *wf_1s, mix_el, g1_flat, g2_flat, /*e_ref=*/2.5, log_w, 404ULL);
     CHECK_NEAR(mult_guide.mu_squared.value, std::cos(theta_mix) * std::cos(theta_mix), 0.035,
                "Guided multiplier squared mu^2 invariant to exp(+150) scale");
 
@@ -1885,8 +1834,7 @@ void test_anchors_dpp_guiding_and_stiefel_maxmin() {
       return [&target_wf](core::ConstMatrixView R, core::PCG64&, core::Arena& arena) -> double {
         double g[3]{};
         const auto jet = target_wf.eval_jet(R, g, nullptr, arena);
-        const double r2 =
-            R.data()[0] * R.data()[0] + R.data()[1] * R.data()[1] + R.data()[2] * R.data()[2];
+        const double r2 = R.data()[0] * R.data()[0] + R.data()[1] * R.data()[1] + R.data()[2] * R.data()[2];
         return -0.5 * (jet.lap_log_abs + g[0] * g[0] + g[1] * g[1] + g[2] * g[2]) + 0.5 * r2;
       };
     };
@@ -1920,9 +1868,10 @@ void test_anchors_dpp_guiding_and_stiefel_maxmin() {
     // Verify `g0` against 4-pt central FD of exact merged custom-JVP objective (< 1e-12)!
     std::vector<double> ediff(24), pdiff(24), col_p(24);
     clip_local_values(aux0.local_energy.data(), 24, aux0.energy, 5.0, true, true, ediff.data());
-    for (std::size_t n = 0; n < 24; ++n) col_p[n] = aux0.local_fidelities(n, 0);
-    clip_local_values(col_p.data(), 24, aux0.fidelities[0], 5.0, true, true, pdiff.data(),
-                      nullptr, /*use_p95_cap=*/true);
+    for (std::size_t n = 0; n < 24; ++n)
+      col_p[n] = aux0.local_fidelities(n, 0);
+    clip_local_values(col_p.data(), 24, aux0.fidelities[0], 5.0, true, true, pdiff.data(), nullptr,
+                      /*use_p95_cap=*/true);
 
     std::vector<double> th0(7);
     wf_base.get_params(th0.data());
@@ -1968,7 +1917,11 @@ void test_anchors_dpp_guiding_and_stiefel_maxmin() {
           const double quad = -0.5 * (p_[4] * x * x + p_[5] * y * y + p_[6] * z * z);
           return PsiVal{lin > 0.0 ? 1.0 : -1.0, std::log(std::abs(lin)) + quad, false};
         }
-        JetEvalResult eval_jet(core::ConstMatrixView R, double*, double*, core::Arena& a, const double*) const override {
+        JetEvalResult eval_jet(core::ConstMatrixView R,
+                               double*,
+                               double*,
+                               core::Arena& a,
+                               const double*) const override {
           return JetEvalResult{eval_log_psi(R, a), 0.0, 0.0};
         }
         PsiVal eval_param_grad(core::ConstMatrixView R,
@@ -2027,12 +1980,13 @@ void test_anchors_dpp_guiding_and_stiefel_maxmin() {
       const auto pol = stiefel_polar_ascent(U0.matrix_view(), G_rand.matrix_view(), 5.0, 0.20);
       for (const auto& step_res : {cay, pol}) {
         core::Tensor<double> utu({2, 2}, true);
-        core::linalg::gemm(step_res.u_new.matrix_view(), step_res.u_new.matrix_view(),
-                           utu.matrix_view(), 1.0, 0.0,
+        core::linalg::gemm(step_res.u_new.matrix_view(), step_res.u_new.matrix_view(), utu.matrix_view(), 1.0, 0.0,
                            core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans);
-        for (int i = 0; i < 2; ++i) utu(i, i) -= 1.0;
+        for (int i = 0; i < 2; ++i)
+          utu(i, i) -= 1.0;
         double fro2 = 0.0;
-        for (std::size_t m = 0; m < utu.size(); ++m) fro2 += utu[m] * utu[m];
+        for (std::size_t m = 0; m < utu.size(); ++m)
+          fro2 += utu[m] * utu[m];
         CHECK_TRUE(std::sqrt(fro2) < 1.0e-13, "Stiefel retraction U^T U == I_k to < 1e-13");
 
         const auto angs = subspace_principal_angles(U0.matrix_view(), step_res.u_new.matrix_view());
@@ -2072,8 +2026,7 @@ void test_anchors_dpp_guiding_and_stiefel_maxmin() {
       for (const std::string& mode : {std::string("penalty"), std::string("hard")}) {
         const auto mm_res = solve_exact_matrix_maxmin(
             H_mat.matrix_view(), evals, psi_ex.matrix_view(), phi_basis.matrix_view(),
-            /*k_target=*/1, {}, 12.0, {}, /*n_steps=*/90, /*lr_u=*/0.4, 0.25, mode,
-            StiefelRetraction::kCayley);
+            /*k_target=*/1, {}, 12.0, {}, /*n_steps=*/90, /*lr_u=*/0.4, 0.25, mode, StiefelRetraction::kCayley);
         CHECK_TRUE(mm_res.history.front().max_leakage > 0.85, "Initial 65-deg state-flipped leakage > 0.85");
         CHECK_TRUE(mm_res.history.back().orth_err < 1.0e-13, "Matrix Max-Min U^T U == I_k to < 1e-13");
         CHECK_TRUE(mm_res.history.back().max_leakage < 1.0e-9,
@@ -2108,8 +2061,7 @@ void test_anchors_dpp_guiding_and_stiefel_maxmin() {
       u_test(1, 1) = 1.0;
 
       std::vector<double> mg0(7, 0.0), mg220(7, 0.0);
-      const auto maux0 =
-          mme0.evaluate(wf_base, b_walkers.matrix_view(), u_test.matrix_view(), 77ULL, 1ULL, mg0.data());
+      const auto maux0 = mme0.evaluate(wf_base, b_walkers.matrix_view(), u_test.matrix_view(), 77ULL, 1ULL, mg0.data());
       const auto maux220 =
           mme220.evaluate(wf_shift, b_walkers.matrix_view(), u_test.matrix_view(), 77ULL, 1ULL, mg220.data());
 
@@ -2129,11 +2081,9 @@ void test_anchors_dpp_guiding_and_stiefel_maxmin() {
       MaxMinLossConfig mcfg_noclip = mcfg;
       mcfg_noclip.clip_overlap = 0.0;
       MaxMinLossEvaluator mme_noclip(ho_var_el_for(wf_base), sub, {6.0, 4.0}, mcfg_noclip);
-      const auto maux_nc =
-          mme_noclip.evaluate(wf_base, b_walkers.matrix_view(), u_test.matrix_view(), 77ULL, 1ULL);
-      const auto gu_ana = compute_stiefel_u_gradient(
-          u_test.matrix_view(), maux_nc.overlap_matrix_raw.matrix_view(), {6.0, 4.0}, {},
-          StiefelGradMode::kPenalty);
+      const auto maux_nc = mme_noclip.evaluate(wf_base, b_walkers.matrix_view(), u_test.matrix_view(), 77ULL, 1ULL);
+      const auto gu_ana = compute_stiefel_u_gradient(u_test.matrix_view(), maux_nc.overlap_matrix_raw.matrix_view(),
+                                                     {6.0, 4.0}, {}, StiefelGradMode::kPenalty);
 
       std::vector<double> u_flat(u_test.data(), u_test.data() + 6);
       const auto gu_fd = central_fd_4pt(
@@ -2158,17 +2108,18 @@ void test_anchors_dpp_guiding_and_stiefel_maxmin() {
       MaxMinAnchorOptimizer opt_u(3, 2, {6.0, 4.0}, scfg, u_test.matrix_view());
       for (int step = 0; step < 40; ++step) {
         const auto maux =
-            mme0.evaluate(wf_base, b_walkers.matrix_view(), opt_u.current_u(), 88ULL,
-                          static_cast<std::uint64_t>(step));
+            mme0.evaluate(wf_base, b_walkers.matrix_view(), opt_u.current_u(), 88ULL, static_cast<std::uint64_t>(step));
         opt_u.observe_and_maybe_step(step, maux);
       }
       CHECK_TRUE(opt_u.num_u_updates() == 6, "MaxMinAnchorOptimizer executed exact active window updates");
       core::Tensor<double> utu({2, 2}, true);
       core::linalg::gemm(opt_u.current_u(), opt_u.current_u(), utu.matrix_view(), 1.0, 0.0,
                          core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans);
-      for (int i = 0; i < 2; ++i) utu(i, i) -= 1.0;
+      for (int i = 0; i < 2; ++i)
+        utu(i, i) -= 1.0;
       double err2 = 0.0;
-      for (std::size_t m = 0; m < utu.size(); ++m) err2 += utu[m] * utu[m];
+      for (std::size_t m = 0; m < utu.size(); ++m)
+        err2 += utu[m] * utu[m];
       CHECK_TRUE(std::sqrt(err2) < 1.0e-13, "MaxMinAnchorOptimizer final U^T U == I_k to < 1e-13");
     }
   }
@@ -2299,7 +2250,8 @@ void test_point_group_symmetry_constraints() {
             w_imp[b] = std::exp(2.0 * (la - la0[b]));
             w_sum += w_imp[b];
           }
-          for (double& w : w_imp) w /= w_sum;
+          for (double& w : w_imp)
+            w /= w_sum;
 
           double loss_tot = 0.0;
           for (std::size_t g = 0; g < scfg.ops.size(); ++g) {
@@ -2371,7 +2323,8 @@ void test_unr_ghmc_shock_absorber_and_singularity_guard() {
     st.log_psi_prev[0] -= 3.0;
     sampler.step(h1s, walkers.matrix_view(), st, 10ULL, 2ULL);
     double diff0 = 0.0;
-    for (int k = 0; k < 3; ++k) diff0 += std::abs(st.momentum[k] - mom_before[k]);
+    for (int k = 0; k < 3; ++k)
+      diff0 += std::abs(st.momentum[k] - mom_before[k]);
     CHECK_TRUE(diff0 > 1.0e-3, "Moving-node shock absorber refreshes impacted walker momentum");
   }
 
@@ -2423,7 +2376,8 @@ void test_unr_ghmc_shock_absorber_and_singularity_guard() {
     }
     int escaped = 0;
     for (std::size_t b = 0; b < B; ++b) {
-      if (walkers(b, 0) <= 0.0) ++escaped;
+      if (walkers(b, 0) <= 0.0)
+        ++escaped;
     }
     CHECK_TRUE(escaped == static_cast<int>(B), "All corrupted walkers must escape |force| >= 1e15 singularity");
   }
@@ -2450,15 +2404,16 @@ void test_audit_remediation_vmc_regressions() {
     const double center_noclip_ref =
         clip_local_values(el, 5, nan, 5.0, /*clip_from_median=*/true, /*center_at_clipped_value=*/false, diff);
     CHECK_TRUE(std::isfinite(center_noclip_ref), "clip_local_values falls back to clipped_mean when raw mean is NaN");
-    for (double d : diff) CHECK_TRUE(std::isfinite(d), "clip_local_values diff stays finite");
+    for (double d : diff)
+      CHECK_TRUE(std::isfinite(d), "clip_local_values diff stays finite");
 
     // clip_local_values_complex with clip_from_median=true, separate_imag_median=false under NaN/Inf imag:
     const double el_im[5] = {-inf, -0.25, 0.0, nan, 0.25};
     double c_re = 0.0, c_im = 0.0;
     double d_re[5]{}, d_im[5]{};
     clip_local_values_complex(el, el_im, 5, nan, nan, 5.0, /*clip_from_median=*/true,
-                              /*center_at_clipped_value=*/false, /*separate_imag_median=*/false,
-                              c_re, c_im, d_re, d_im, nullptr);
+                              /*center_at_clipped_value=*/false, /*separate_imag_median=*/false, c_re, c_im, d_re, d_im,
+                              nullptr);
     CHECK_TRUE(std::isfinite(c_re) && std::isfinite(c_im), "clip_local_values_complex centers finite under NaN/Inf");
     for (int i = 0; i < 5; ++i) {
       CHECK_TRUE(std::isfinite(d_re[i]) && std::isfinite(d_im[i]),
@@ -2489,9 +2444,14 @@ void test_audit_remediation_vmc_regressions() {
       JetEvalResult eval_jet(core::ConstMatrixView, double*, double*, core::Arena&, const double*) const override {
         return {};
       }
-      PsiVal eval_param_grad(core::ConstMatrixView R, double* dtheta, double*, core::Arena&, KfacBlockAccumulator*) const override {
+      PsiVal eval_param_grad(core::ConstMatrixView R,
+                             double* dtheta,
+                             double*,
+                             core::Arena&,
+                             KfacBlockAccumulator*) const override {
         const double x = R(0, 0);
-        if (dtheta) dtheta[0] = x;
+        if (dtheta)
+          dtheta[0] = x;
         return PsiVal{1.0, theta * x, false};
       }
     };

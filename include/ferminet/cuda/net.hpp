@@ -35,10 +35,7 @@ class GpuFermiNet final : public GpuWavefunction<T> {
   GpuFermiNet(CudaContext& ctx, const net::FermiNetWavefunction& cpu_wf);
 
   /// Construct directly from `(SystemSpec, FermiNetConfig, init_seed)` with identical deterministic init to CPU.
-  GpuFermiNet(CudaContext& ctx,
-              SystemSpec sys,
-              net::FermiNetConfig cfg = {},
-              std::uint64_t init_seed = 42ULL);
+  GpuFermiNet(CudaContext& ctx, SystemSpec sys, net::FermiNetConfig cfg = {}, std::uint64_t init_seed = 42ULL);
 
   const SystemSpec& system() const noexcept override { return sys_; }
   std::size_t num_states() const noexcept override { return orb_spec_.num_states; }
@@ -58,11 +55,7 @@ class GpuFermiNet final : public GpuWavefunction<T> {
   const net::FermiNetConfig& config() const noexcept { return cfg_; }
   void set_state_scale(std::vector<double> scale) { cfg_.state_scale = std::move(scale); }
 
-  void eval_log_psi_batch(CudaContext& ctx,
-                          std::size_t B,
-                          const T* d_R,
-                          T* d_sign,
-                          T* d_log_abs) const override;
+  void eval_log_psi_batch(CudaContext& ctx, std::size_t B, const T* d_R, T* d_sign, T* d_log_abs) const override;
 
   void eval_jet_batch(CudaContext& ctx,
                       std::size_t B,
@@ -91,11 +84,7 @@ class GpuFermiNet final : public GpuWavefunction<T> {
                                       T* d_grad_params_out) const override;
 
  private:
-  void eval_log_psi_chunk(CudaContext& ctx,
-                          std::size_t B_c,
-                          const T* d_R_c,
-                          T* d_sign_c,
-                          T* d_log_abs_c) const;
+  void eval_log_psi_chunk(CudaContext& ctx, std::size_t B_c, const T* d_R_c, T* d_sign_c, T* d_log_abs_c) const;
 
   void eval_jet_chunk(CudaContext& ctx,
                       std::size_t B_c,
@@ -140,10 +129,10 @@ class GpuFermiNet final : public GpuWavefunction<T> {
   std::size_t num_params_ = 0;
   std::vector<ParamBlockMeta> blocks_;
 
-  DeviceBuffer<T> d_params_;   ///< `[num_params_]`
-  DeviceBuffer<T> d_atoms_;    ///< `[N_atom * 3]`
-  DeviceBuffer<T> d_charges_;  ///< `[N_atom]`
-  DeviceBuffer<T> d_kpoints_;  ///< `[N_k * 3]` (for `kPbcMultiwave`)
+  DeviceBuffer<T> d_params_;         ///< `[num_params_]`
+  DeviceBuffer<T> d_atoms_;          ///< `[N_atom * 3]`
+  DeviceBuffer<T> d_charges_;        ///< `[N_atom]`
+  DeviceBuffer<T> d_kpoints_;        ///< `[N_k * 3]` (for `kPbcMultiwave`)
   DeviceBuffer<double> d_z_scales_;  ///< `[N_atom]` (ZORA scaling)
 };
 
@@ -168,11 +157,7 @@ class GpuLapNet final : public GpuWavefunction<T> {
   void upload_params(CudaContext& ctx, const double* h_params) override;
   void download_params(CudaContext& ctx, double* h_params) const override;
 
-  void eval_log_psi_batch(CudaContext& ctx,
-                          std::size_t B,
-                          const T* d_R,
-                          T* d_sign,
-                          T* d_log_abs) const override;
+  void eval_log_psi_batch(CudaContext& ctx, std::size_t B, const T* d_R, T* d_sign, T* d_log_abs) const override;
 
   void eval_jet_batch(CudaContext& ctx,
                       std::size_t B,
@@ -218,14 +203,12 @@ class GpuLapNet final : public GpuWavefunction<T> {
 template <typename T>
 class GpuPsiformer final : public GpuWavefunction<T> {
  public:
-  /// Construct on GPU from an initialized CPU `PsiformerWavefunction` (matching exact parameters, spins & block layout).
+  /// Construct on GPU from an initialized CPU `PsiformerWavefunction` (matching exact parameters, spins & block
+  /// layout).
   GpuPsiformer(CudaContext& ctx, const net::PsiformerWavefunction& cpu_wf);
 
   /// Construct directly from `(SystemSpec, PsiformerConfig, init_seed)` with identical deterministic init to CPU.
-  GpuPsiformer(CudaContext& ctx,
-               SystemSpec sys,
-               net::PsiformerConfig cfg = {},
-               std::uint64_t init_seed = 42ULL);
+  GpuPsiformer(CudaContext& ctx, SystemSpec sys, net::PsiformerConfig cfg = {}, std::uint64_t init_seed = 42ULL);
 
   const SystemSpec& system() const noexcept override { return sys_; }
   std::size_t num_states() const noexcept override { return orb_spec_.num_states; }
@@ -247,11 +230,7 @@ class GpuPsiformer final : public GpuWavefunction<T> {
   const std::vector<double>& spins() const noexcept { return spins_; }
   void set_state_scale(std::vector<double> scale) { cfg_.state_scale = std::move(scale); }
 
-  void eval_log_psi_batch(CudaContext& ctx,
-                          std::size_t B,
-                          const T* d_R,
-                          T* d_sign,
-                          T* d_log_abs) const override;
+  void eval_log_psi_batch(CudaContext& ctx, std::size_t B, const T* d_R, T* d_sign, T* d_log_abs) const override;
 
   void eval_jet_batch(CudaContext& ctx,
                       std::size_t B,
@@ -280,11 +259,7 @@ class GpuPsiformer final : public GpuWavefunction<T> {
                                       T* d_grad_params_out) const override;
 
  private:
-  void eval_log_psi_chunk(CudaContext& ctx,
-                          std::size_t B_c,
-                          const T* d_R_c,
-                          T* d_sign_c,
-                          T* d_log_abs_c) const;
+  void eval_log_psi_chunk(CudaContext& ctx, std::size_t B_c, const T* d_R_c, T* d_sign_c, T* d_log_abs_c) const;
 
   void eval_jet_chunk(CudaContext& ctx,
                       std::size_t B_c,
@@ -327,8 +302,7 @@ class GpuPsiformer final : public GpuWavefunction<T> {
 
   net::PsiformerWavefunction::LinearRef embed_ref_;
   std::vector<net::PsiformerWavefunction::AttentionRef> attn_refs_;
-  std::vector<std::pair<net::PsiformerWavefunction::LayerNormRef,
-                        net::PsiformerWavefunction::LayerNormRef>> ln_refs_;
+  std::vector<std::pair<net::PsiformerWavefunction::LayerNormRef, net::PsiformerWavefunction::LayerNormRef>> ln_refs_;
   net::PsiformerWavefunction::LayerNormRef final_ln_ref_;
   std::vector<std::vector<net::PsiformerWavefunction::LinearRef>> mlp_refs_;
 
@@ -340,10 +314,10 @@ class GpuPsiformer final : public GpuWavefunction<T> {
   std::size_t num_params_ = 0;
   std::vector<ParamBlockMeta> blocks_;
 
-  DeviceBuffer<T> d_params_;   ///< `[num_params_]`
-  DeviceBuffer<T> d_atoms_;    ///< `[N_atom * 3]`
-  DeviceBuffer<T> d_spins_;    ///< `[N_e]`
-  DeviceBuffer<T> d_kpoints_;  ///< `[N_k * 3]` (for `kPbcMultiwave`)
+  DeviceBuffer<T> d_params_;         ///< `[num_params_]`
+  DeviceBuffer<T> d_atoms_;          ///< `[N_atom * 3]`
+  DeviceBuffer<T> d_spins_;          ///< `[N_e]`
+  DeviceBuffer<T> d_kpoints_;        ///< `[N_k * 3]` (for `kPbcMultiwave`)
   DeviceBuffer<double> d_z_scales_;  ///< `[N_atom]` (ZORA scaling)
 };
 
@@ -372,10 +346,7 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
  public:
   GpuNodusFormer(CudaContext& ctx, const net::NodusFormerWavefunction& cpu_wf);
 
-  GpuNodusFormer(CudaContext& ctx,
-                 SystemSpec sys,
-                 net::NodusFormerConfig cfg = {},
-                 std::uint64_t init_seed = 42ULL);
+  GpuNodusFormer(CudaContext& ctx, SystemSpec sys, net::NodusFormerConfig cfg = {}, std::uint64_t init_seed = 42ULL);
 
   ~GpuNodusFormer() override;
 
@@ -402,11 +373,7 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
     cfg_.state_scale = std::move(scale);
   }
 
-  void eval_log_psi_batch(CudaContext& ctx,
-                          std::size_t B,
-                          const T* d_R,
-                          T* d_sign,
-                          T* d_log_abs) const override;
+  void eval_log_psi_batch(CudaContext& ctx, std::size_t B, const T* d_R, T* d_sign, T* d_log_abs) const override;
 
   void eval_states_log_psi_batch(CudaContext& ctx,
                                  std::size_t B,
@@ -528,7 +495,8 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
   ///         `1`  = EMA / anchor params (`* c_b`, `alpha += delta - shift` with `mode=0` live-mean/max parity),
   ///         `2`  = contravariant velocity / step moment (`* c_b`, `alpha *= alpha_vel_scale`),
   ///         `-1` = covariant gradient 1-form (`* c_b^{-1}`, `alpha *= alpha_vel_scale`),
-  ///         `-2` = covariant parameter-space 2nd moment / diagonal Fisher (`* c_b^{-2}`, `alpha *= alpha_vel_scale^2`),
+  ///         `-2` = covariant parameter-space 2nd moment / diagonal Fisher (`* c_b^{-2}`, `alpha *=
+  ///         alpha_vel_scale^2`),
   ///         `-3` = EKFAC eigenbasis diagonal EMA (`* c_b^{-2}` on per-det `Diagonal` / scalar-per-det blocks only).
   void apply_det_gauge_to_buffer(CudaContext& ctx,
                                  T* d_target_params,
@@ -603,21 +571,22 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
     }
 
     std::size_t reusable_bytes() const noexcept {
-      std::size_t total = cap_bytes(positions) + cap_bytes(params) + cap_bytes(features) +
-                          cap_bytes(g0) + cap_bytes(inverse) + cap_bytes(slater_sign) +
-                          cap_bytes(slater_log) + cap_bytes(plr) + cap_bytes(nj_u) +
-                          cap_bytes(weights) + cap_bytes(mismatch);
-      for (const auto& buf : orbitals) total += cap_bytes(buf);
-      for (const auto& buf : lowrank) total += cap_bytes(buf);
+      std::size_t total = cap_bytes(positions) + cap_bytes(params) + cap_bytes(features) + cap_bytes(g0) +
+                          cap_bytes(inverse) + cap_bytes(slater_sign) + cap_bytes(slater_log) + cap_bytes(plr) +
+                          cap_bytes(nj_u) + cap_bytes(weights) + cap_bytes(mismatch);
+      for (const auto& buf : orbitals)
+        total += cap_bytes(buf);
+      for (const auto& buf : lowrank)
+        total += cap_bytes(buf);
       for (const auto& layer : layers) {
         total += cap_bytes(layer.pre) + cap_bytes(layer.post);
-        for (const auto& m : layer.mlp) total += cap_bytes(m);
+        for (const auto& m : layer.mlp)
+          total += cap_bytes(m);
       }
       for (const auto& att : attention) {
-        total += cap_bytes(att.q) + cap_bytes(att.k) + cap_bytes(att.v) +
-                 cap_bytes(att.probabilities) + cap_bytes(att.attn_out) +
-                 cap_bytes(att.attended) + cap_bytes(att.tanh) +
-                 cap_bytes(att.pre) + cap_bytes(att.post);
+        total += cap_bytes(att.q) + cap_bytes(att.k) + cap_bytes(att.v) + cap_bytes(att.probabilities) +
+                 cap_bytes(att.attn_out) + cap_bytes(att.attended) + cap_bytes(att.tanh) + cap_bytes(att.pre) +
+                 cap_bytes(att.post);
       }
       return total;
     }
@@ -658,11 +627,7 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
                                bool all_states = false,
                                std::size_t state_stride = 0) const;
 
-  void eval_log_psi_chunk(CudaContext& ctx,
-                          std::size_t B_c,
-                          const T* d_R_c,
-                          T* d_sign_c,
-                          T* d_log_abs_c) const;
+  void eval_log_psi_chunk(CudaContext& ctx, std::size_t B_c, const T* d_R_c, T* d_sign_c, T* d_log_abs_c) const;
 
   void eval_val_grad_chunk_impl(CudaContext& ctx,
                                 DeviceArena& arena,
@@ -864,11 +829,7 @@ class GpuFirNodusFormer final : public GpuWavefunction<T> {
   std::uint64_t overflow_fallback_count() const noexcept { return overflow_fallback_count_; }
   void reset_overflow_fallback_count() const noexcept { overflow_fallback_count_ = 0; }
 
-  void eval_log_psi_batch(CudaContext& ctx,
-                          std::size_t B,
-                          const T* d_R,
-                          T* d_sign,
-                          T* d_log_abs) const override;
+  void eval_log_psi_batch(CudaContext& ctx, std::size_t B, const T* d_R, T* d_sign, T* d_log_abs) const override;
 
   void eval_val_grad_batch(CudaContext& ctx,
                            std::size_t B,
@@ -956,19 +917,19 @@ class GpuFirNodusFormer final : public GpuWavefunction<T> {
     std::size_t csr_used_bytes = 0;
     cudaStream_t stream = nullptr;
     MatmulPrecision precision{};
-    DeviceBuffer<T> positions;  ///< `[B * 3 * ne]`
-    DeviceBuffer<T> params;     ///< `[num_params_]`
-    DeviceBuffer<int> mismatch; ///< `[1]`
+    DeviceBuffer<T> positions;   ///< `[B * 3 * ne]`
+    DeviceBuffer<T> params;      ///< `[num_params_]`
+    DeviceBuffer<int> mismatch;  ///< `[1]`
     // Backbone tier (hidden MLP activations recomputed on-the-fly in VJP -> 36% smaller!):
-    DeviceBuffer<T> g0;                      ///< `[B * ne * d_g]`
-    std::vector<FirLayerTape> layers;        ///< `[num_layers]`
-    std::vector<DeviceBuffer<T>> a_post;     ///< `[1 + n_dense]` of `[B * ne * d_a]`
-    std::vector<DeviceBuffer<T>> da_prenorm; ///< `[n_dense]` of `[B * ne * d_a]` (if `use_layer_norm`)
+    DeviceBuffer<T> g0;                       ///< `[B * ne * d_g]`
+    std::vector<FirLayerTape> layers;         ///< `[num_layers]`
+    std::vector<DeviceBuffer<T>> a_post;      ///< `[1 + n_dense]` of `[B * ne * d_a]`
+    std::vector<DeviceBuffer<T>> da_prenorm;  ///< `[n_dense]` of `[B * ne * d_a]` (if `use_layer_norm`)
     // Slater tier:
-    DeviceBuffer<T> plr;            ///< `[B * K_det * ne * rank]`
-    DeviceBuffer<T> ainv;           ///< `[B * K_det * ne * ne]` (`(A^{-1})^T`)
-    DeviceBuffer<double> signs_k;   ///< `[B * K_det]`
-    DeviceBuffer<double> logdets_k; ///< `[B * K_det]`
+    DeviceBuffer<T> plr;             ///< `[B * K_det * ne * rank]`
+    DeviceBuffer<T> ainv;            ///< `[B * K_det * ne * ne]` (`(A^{-1})^T`)
+    DeviceBuffer<double> signs_k;    ///< `[B * K_det]`
+    DeviceBuffer<double> logdets_k;  ///< `[B * K_det]`
     // Optional isotropic envelope value caches (skip `env_iso_cutoff_primal` in `eval_param_grad`):
     std::vector<DeviceBuffer<T>> env1;    ///< `[n_ch]` of `[B * ns * K_det * ne]` (`num_states==1`)
     std::vector<DeviceBuffer<T>> env_lr;  ///< `[n_ch]` of `[B * ns * k_tot * rank]`
@@ -982,17 +943,21 @@ class GpuFirNodusFormer final : public GpuWavefunction<T> {
     }
 
     std::size_t reusable_bytes() const noexcept {
-      std::size_t total = cap_bytes(positions) + cap_bytes(params) + cap_bytes(mismatch) +
-                          cap_bytes(g0) + cap_bytes(plr) + cap_bytes(ainv) +
-                          cap_bytes(signs_k) + cap_bytes(logdets_k);
+      std::size_t total = cap_bytes(positions) + cap_bytes(params) + cap_bytes(mismatch) + cap_bytes(g0) +
+                          cap_bytes(plr) + cap_bytes(ainv) + cap_bytes(signs_k) + cap_bytes(logdets_k);
       for (const auto& layer : layers) {
         total += cap_bytes(layer.pre) + cap_bytes(layer.post);
       }
-      for (const auto& a : a_post) total += cap_bytes(a);
-      for (const auto& a : da_prenorm) total += cap_bytes(a);
-      for (const auto& e : env1) total += cap_bytes(e);
-      for (const auto& e : env_lr) total += cap_bytes(e);
-      if (csr_arena) total += csr_arena->total_capacity_bytes();
+      for (const auto& a : a_post)
+        total += cap_bytes(a);
+      for (const auto& a : da_prenorm)
+        total += cap_bytes(a);
+      for (const auto& e : env1)
+        total += cap_bytes(e);
+      for (const auto& e : env_lr)
+        total += cap_bytes(e);
+      if (csr_arena)
+        total += csr_arena->total_capacity_bytes();
       return total;
     }
 
@@ -1047,11 +1012,7 @@ class GpuFirNodusFormer final : public GpuWavefunction<T> {
                                     T* d_sign_c,
                                     T* d_log_abs_c) const;
 
-  void eval_log_psi_chunk(CudaContext& ctx,
-                          std::size_t B_c,
-                          const T* d_R_c,
-                          T* d_sign_c,
-                          T* d_log_abs_c) const;
+  void eval_log_psi_chunk(CudaContext& ctx, std::size_t B_c, const T* d_R_c, T* d_sign_c, T* d_log_abs_c) const;
 
   void eval_val_grad_chunk_impl(CudaContext& ctx,
                                 DeviceArena& arena,

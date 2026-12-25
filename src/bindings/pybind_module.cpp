@@ -29,10 +29,9 @@ PYBIND11_MODULE(ferminet_cpp, m) {
         return 0;
       },
       nullptr);
-  for (const char* soname : {"libmkl_core.so.2", "libmkl_gnu_thread.so.2",
-                             "libmkl_sequential.so.2", "libmkl_intel_lp64.so.2",
-                             "libmkl_core.so", "libmkl_gnu_thread.so",
-                             "libmkl_sequential.so", "libmkl_intel_lp64.so"}) {
+  for (const char* soname :
+       {"libmkl_core.so.2", "libmkl_gnu_thread.so.2", "libmkl_sequential.so.2", "libmkl_intel_lp64.so.2",
+        "libmkl_core.so", "libmkl_gnu_thread.so", "libmkl_sequential.so", "libmkl_intel_lp64.so"}) {
     (void)dlopen(soname, RTLD_NOW | RTLD_NOLOAD | RTLD_GLOBAL);
   }
 #endif
@@ -41,8 +40,9 @@ PYBIND11_MODULE(ferminet_cpp, m) {
 #ifdef FERMINET_HAS_CUDA_TRAIN
   m.def("has_cuda_support", []() { return true; }, "Whether ferminet_cpp was built with CUDA support");
   m.def("cuda_device_count", &ferminet::cuda::device_count, "Number of visible CUDA GPUs");
-  m.def("cuda_device_name", [](int dev) { return ferminet::cuda::query_device_props(dev).name; },
-        py::arg("device_id") = 0);
+  m.def(
+      "cuda_device_name", [](int dev) { return ferminet::cuda::query_device_props(dev).name; },
+      py::arg("device_id") = 0);
 #else
   m.def("has_cuda_support", []() { return false; }, "Whether ferminet_cpp was built with CUDA support");
   m.def("cuda_device_count", []() { return 0; }, "Number of visible CUDA GPUs");

@@ -32,9 +32,12 @@ long double factorial_ld(int n) noexcept {
 }
 
 long double binom_ld(int n, int k) noexcept {
-  if (k < 0 || k > n) return 0.0L;
-  if (k == 0 || k == n) return 1.0L;
-  if (k > n - k) k = n - k;
+  if (k < 0 || k > n)
+    return 0.0L;
+  if (k == 0 || k == n)
+    return 1.0L;
+  if (k > n - k)
+    k = n - k;
   long double res = 1.0L;
   for (int i = 1; i <= k; ++i) {
     res = res * static_cast<long double>(n - k + i) / static_cast<long double>(i);
@@ -63,7 +66,8 @@ std::pair<double, double> clipped_signed_logmeanexp(const double* signs,
                                                     std::size_t n,
                                                     double clip_scale,
                                                     bool clip_from_median) {
-  if (n == 0) return {0.0, kNegInf};
+  if (n == 0)
+    return {0.0, kNegInf};
   if (clip_scale <= 0.0) {
     return signed_logmeanexp(signs, log_abs, n);
   }
@@ -74,10 +78,12 @@ std::pair<double, double> clipped_signed_logmeanexp(const double* signs,
       valid_la.push_back(log_abs[i]);
     }
   }
-  if (valid_la.empty()) return {0.0, kNegInf};
+  if (valid_la.empty())
+    return {0.0, kNegInf};
 
   double med_la = exact_quantile(valid_la, 0.5);
-  if (!std::isfinite(med_la)) med_la = 0.0;
+  if (!std::isfinite(med_la))
+    med_la = 0.0;
 
   std::vector<double> u(n, 0.0);
   double sum_u = 0.0;
@@ -90,10 +96,9 @@ std::pair<double, double> clipped_signed_logmeanexp(const double* signs,
   }
   const double mean_u = sum_u / static_cast<double>(n);
   std::vector<double> diff_dummy(n, 0.0);
-  const double clipped_mean_u = clip_local_values(
-      u.data(), n, mean_u, clip_scale, clip_from_median,
-      /*center_at_clipped_value=*/true, diff_dummy.data(),
-      /*normalized_weights=*/nullptr, /*use_p95_cap=*/true);
+  const double clipped_mean_u = clip_local_values(u.data(), n, mean_u, clip_scale, clip_from_median,
+                                                  /*center_at_clipped_value=*/true, diff_dummy.data(),
+                                                  /*normalized_weights=*/nullptr, /*use_p95_cap=*/true);
 
   if (clipped_mean_u == 0.0 || !std::isfinite(clipped_mean_u)) {
     return {0.0, kNegInf};
@@ -101,10 +106,9 @@ std::pair<double, double> clipped_signed_logmeanexp(const double* signs,
   return {clipped_mean_u > 0.0 ? 1.0 : -1.0, med_la + std::log(std::abs(clipped_mean_u))};
 }
 
-bool prepare_normalized_smc_weights(const double* smc_weights,
-                                    std::size_t B,
-                                    std::vector<double>& p_norm_out) {
-  if (smc_weights == nullptr || B == 0) return false;
+bool prepare_normalized_smc_weights(const double* smc_weights, std::size_t B, std::vector<double>& p_norm_out) {
+  if (smc_weights == nullptr || B == 0)
+    return false;
   p_norm_out.resize(B, 0.0);
   double sum_w = 0.0;
   for (std::size_t b = 0; b < B; ++b) {
@@ -173,8 +177,8 @@ core::Tensor<double> real_solid_harmonic_cart_coeffs(int l) {
   for (std::size_t col = 0; col < n_sph; ++col) {
     const int m = m_list[col];
     const int am = std::abs(m);
-    long double pref = std::sqrt(static_cast<long double>(2 * l + 1) / (4.0L * pi_ld) *
-                                 factorial_ld(l - am) / factorial_ld(l + am));
+    long double pref =
+        std::sqrt(static_cast<long double>(2 * l + 1) / (4.0L * pi_ld) * factorial_ld(l - am) / factorial_ld(l + am));
     if (m != 0) {
       pref *= std::sqrt(2.0L);
     }
@@ -182,20 +186,20 @@ core::Tensor<double> real_solid_harmonic_cart_coeffs(int l) {
 
     for (int k = 0; k <= (l - am) / 2; ++k) {
       const long double sign_k = (k % 2 == 0) ? 1.0L : -1.0L;
-      const long double c_leg = sign_k * binom_ld(l, k) *
-                                factorial_ld(2 * l - 2 * k) /
-                                factorial_ld(l - am - 2 * k);
+      const long double c_leg = sign_k * binom_ld(l, k) * factorial_ld(2 * l - 2 * k) / factorial_ld(l - am - 2 * k);
 
       for (int a = 0; a <= k; ++a) {
         for (int b = 0; b <= k - a; ++b) {
           const int c = k - a - b;
-          const long double mult_r2 =
-              factorial_ld(k) / (factorial_ld(a) * factorial_ld(b) * factorial_ld(c));
+          const long double mult_r2 = factorial_ld(k) / (factorial_ld(a) * factorial_ld(b) * factorial_ld(c));
 
           for (int p = 0; p <= am; ++p) {
-            if (m > 0 && (p % 2 != 0)) continue;
-            if (m < 0 && (p % 2 != 1)) continue;
-            if (m == 0 && p != 0) continue;
+            if (m > 0 && (p % 2 != 0))
+              continue;
+            if (m < 0 && (p % 2 != 1))
+              continue;
+            if (m == 0 && p != 0)
+              continue;
 
             const int half_exp = (m >= 0) ? (p / 2) : ((p - 1) / 2);
             const long double sign_xy = (half_exp % 2 == 0) ? 1.0L : -1.0L;
@@ -245,8 +249,7 @@ BasisShellSpec BasisShellSpec::from_raw_contractions(int atom_idx,
     for (std::size_t p = 0; p < n_prim; ++p) {
       for (std::size_t q = 0; q < n_prim; ++q) {
         const double ratio =
-            2.0 * std::sqrt(spec.exponents[p] * spec.exponents[q]) /
-            (spec.exponents[p] + spec.exponents[q]);
+            2.0 * std::sqrt(spec.exponents[p] * spec.exponents[q]) / (spec.exponents[p] + spec.exponents[q]);
         self_ov += raw_coeffs(p, ic) * raw_coeffs(q, ic) * std::pow(ratio, s);
       }
     }
@@ -263,9 +266,7 @@ BasisShellSpec BasisShellSpec::single_primitive(int atom_idx, int l, double expo
   return from_raw_contractions(atom_idx, l, {exponent}, core::ConstMatrixView(&one, 1, 1));
 }
 
-AOBasisParams build_ao_params(const SystemSpec& sys,
-                              const std::vector<BasisShellSpec>& shells,
-                              bool is_cart) {
+AOBasisParams build_ao_params(const SystemSpec& sys, const std::vector<BasisShellSpec>& shells, bool is_cart) {
   if (shells.empty()) {
     throw std::invalid_argument("build_ao_params: shells must be non-empty");
   }
@@ -312,8 +313,7 @@ AOBasisParams build_ao_params(const SystemSpec& sys,
     tmp.l = sh.angular_momentum;
     tmp.ctr = sh.contractions;
     if (is_cart && sh.angular_momentum <= 1) {
-      const double ang_norm =
-          std::sqrt(static_cast<double>(2 * sh.angular_momentum + 1) / (4.0 * kPi));
+      const double ang_norm = std::sqrt(static_cast<double>(2 * sh.angular_momentum + 1) / (4.0 * kPi));
       for (std::size_t i = 0; i < tmp.ctr.size(); ++i) {
         tmp.ctr[i] *= ang_norm;
       }
@@ -351,7 +351,8 @@ AOBasisParams build_ao_params(const SystemSpec& sys,
     core::Tensor<double> c2s_l;
     if (is_cart) {
       c2s_l.resize({mono_ids.size(), mono_ids.size()}, true);
-      for (std::size_t d = 0; d < mono_ids.size(); ++d) c2s_l(d, d) = 1.0;
+      for (std::size_t d = 0; d < mono_ids.size(); ++d)
+        c2s_l(d, d) = 1.0;
     } else {
       c2s_l = real_solid_harmonic_cart_coeffs(cs.l);
     }
@@ -432,13 +433,11 @@ void eval_ao_raw_cart(const AOBasisParams& ao_params,
     }
 
     for (std::size_t u = 0; u < n_uprim; ++u) {
-      prim_vals[u] = std::exp(-r2[static_cast<std::size_t>(ao_params.uprim_atom[u])] *
-                              ao_params.uprim_exp[u]);
+      prim_vals[u] = std::exp(-r2[static_cast<std::size_t>(ao_params.uprim_atom[u])] * ao_params.uprim_exp[u]);
     }
 
-    core::linalg::gemv(core::linalg::Transpose::kTrans, n_uprim, n_cshell, 1.0,
-                       ao_params.rad_contraction.data(), ao_params.rad_contraction.dim(1),
-                       prim_vals.data(), 0.0, rad_shells.data());
+    core::linalg::gemv(core::linalg::Transpose::kTrans, n_uprim, n_cshell, 1.0, ao_params.rad_contraction.data(),
+                       ao_params.rad_contraction.dim(1), prim_vals.data(), 0.0, rad_shells.data());
 
     double* out_row = ao_cart_out.row_ptr(p);
     for (std::size_t c = 0; c < n_ao_cart; ++c) {
@@ -468,8 +467,7 @@ void eval_ao(const AOBasisParams& ao_params,
   }
   if (scratch != nullptr) {
     core::ArenaScope scope(*scratch);
-    core::MatrixView<double> cart =
-        core::make_arena_matrix<double>(*scratch, n_pts, ao_params.n_ao_cart, false);
+    core::MatrixView<double> cart = core::make_arena_matrix<double>(*scratch, n_pts, ao_params.n_ao_cart, false);
     eval_ao_raw_cart(ao_params, coords_n_x_3, cart);
     core::linalg::gemm(cart, ao_params.cart2ao.matrix_view(), ao_out);
   } else {
@@ -483,7 +481,8 @@ std::vector<std::uint64_t> make_fci_strings(int n_orb, int n_elec) {
   if (n_elec < 0 || n_elec > n_orb || n_orb > 62) {
     throw std::invalid_argument("make_fci_strings: invalid (n_orb, n_elec)");
   }
-  if (n_elec == 0) return {0ULL};
+  if (n_elec == 0)
+    return {0ULL};
   std::vector<std::uint64_t> out;
   std::uint64_t c = (1ULL << n_elec) - 1ULL;
   const std::uint64_t limit = 1ULL << n_orb;
@@ -548,10 +547,12 @@ CanonicalDeterminants canonicalize_determinants(const std::vector<double>& ci_co
 
   for (std::size_t d = 0; d < ci_coeffs.size(); ++d) {
     const double c = ci_coeffs[d];
-    if (c == 0.0) continue;
+    if (c == 0.0)
+      continue;
     auto [sa, pa] = sort_with_parity(occ_alpha_list[d], n_alpha);
     auto [sb, pb] = sort_with_parity(occ_beta_list[d], n_beta);
-    if (pa == 0 || pb == 0) continue;
+    if (pa == 0 || pb == 0)
+      continue;
     const double signed_c = c * static_cast<double>(pa * pb);
     Key key{std::move(sa), std::move(sb)};
     auto it = seen.find(key);
@@ -575,7 +576,8 @@ CanonicalDeterminants canonicalize_determinants(const std::vector<double>& ci_co
   if (keep.empty() && !merged_c.empty()) {
     std::size_t best = 0;
     for (std::size_t i = 1; i < merged_c.size(); ++i) {
-      if (std::abs(merged_c[i]) > std::abs(merged_c[best])) best = i;
+      if (std::abs(merged_c[i]) > std::abs(merged_c[best]))
+        best = i;
     }
     keep.push_back(best);
     norm_sq = merged_c[best] * merged_c[best];
@@ -648,8 +650,8 @@ CanonicalDeterminants determinants_from_ci_matrix(core::ConstMatrixView ci_mat,
     occ_a.push_back(bitstring_to_sorted_orbitals(strings_a[best_a], n_core, n_cas));
     occ_b.push_back(bitstring_to_sorted_orbitals(strings_b[best_b], n_core, n_cas));
   }
-  return canonicalize_determinants(
-      coeffs, occ_a, occ_b, n_core + n_elec_cas_a, n_core + n_elec_cas_b, prune_tol, normalize_ci);
+  return canonicalize_determinants(coeffs, occ_a, occ_b, n_core + n_elec_cas_a, n_core + n_elec_cas_b, prune_tol,
+                                   normalize_ci);
 }
 
 RefWavefunctionParams build_ref_params(const AOBasisParams& ao_params,
@@ -664,11 +666,8 @@ RefWavefunctionParams build_ref_params(const AOBasisParams& ao_params,
   const std::size_t n_cart = ao_params.n_ao_cart;
   const std::size_t nao = ao_params.nao;
 
-  const auto build_spin_sector = [&](const core::Tensor<int>& occ,
-                                     int n_spin,
-                                     core::ConstMatrixView mo_c,
-                                     core::Tensor<double>& cart_to_mo_out,
-                                     core::Tensor<int>& uniq_occ_out,
+  const auto build_spin_sector = [&](const core::Tensor<int>& occ, int n_spin, core::ConstMatrixView mo_c,
+                                     core::Tensor<double>& cart_to_mo_out, core::Tensor<int>& uniq_occ_out,
                                      std::vector<int>& det_map_out) {
     det_map_out.assign(ref.n_det, 0);
     if (n_spin == 0) {
@@ -701,8 +700,7 @@ RefWavefunctionParams build_ref_params(const AOBasisParams& ao_params,
       }
     }
     cart_to_mo_out.resize({n_cart, n_used}, true);
-    core::linalg::gemm(ao_params.cart2ao.matrix_view(), mo_used.matrix_view(),
-                       cart_to_mo_out.matrix_view());
+    core::linalg::gemm(ao_params.cart2ao.matrix_view(), mo_used.matrix_view(), cart_to_mo_out.matrix_view());
 
     // Deduplicate unique occupation tuples across determinants
     std::map<std::vector<int>, int> tuple_to_uid;
@@ -732,10 +730,9 @@ RefWavefunctionParams build_ref_params(const AOBasisParams& ao_params,
   };
 
   core::ConstMatrixView mo_b = mo_coeff_beta.empty() ? mo_coeff_alpha : mo_coeff_beta;
-  build_spin_sector(dets.occ_alpha, ref.n_alpha, mo_coeff_alpha, ref.cart_to_mo_alpha,
-                    ref.uniq_occ_alpha, ref.det_alpha_map);
-  build_spin_sector(dets.occ_beta, ref.n_beta, mo_b, ref.cart_to_mo_beta, ref.uniq_occ_beta,
-                    ref.det_beta_map);
+  build_spin_sector(dets.occ_alpha, ref.n_alpha, mo_coeff_alpha, ref.cart_to_mo_alpha, ref.uniq_occ_alpha,
+                    ref.det_alpha_map);
+  build_spin_sector(dets.occ_beta, ref.n_beta, mo_b, ref.cart_to_mo_beta, ref.uniq_occ_beta, ref.det_beta_map);
 
   ref.ci_signs.resize(ref.n_det);
   ref.log_abs_ci.resize(ref.n_det);
@@ -746,14 +743,12 @@ RefWavefunctionParams build_ref_params(const AOBasisParams& ao_params,
     ref.abs_ci[d] = std::abs(c);
     ref.log_abs_ci[d] = std::log(std::abs(c));
   }
-  ref.log_norm_const = -0.5 * (std::lgamma(static_cast<double>(ref.n_alpha + 1)) +
-                               std::lgamma(static_cast<double>(ref.n_beta + 1)));
+  ref.log_norm_const =
+      -0.5 * (std::lgamma(static_cast<double>(ref.n_alpha + 1)) + std::lgamma(static_cast<double>(ref.n_beta + 1)));
   return ref;
 }
 
-PsiVal eval_ref_phi(const RefWavefunctionParams& ref,
-                    core::ConstMatrixView R_ne_x_3,
-                    core::Arena& arena) {
+PsiVal eval_ref_phi(const RefWavefunctionParams& ref, core::ConstMatrixView R_ne_x_3, core::Arena& arena) {
   const std::size_t na = static_cast<std::size_t>(ref.n_alpha);
   const std::size_t nb = static_cast<std::size_t>(ref.n_beta);
   const std::size_t ne = na + nb;
@@ -761,16 +756,11 @@ PsiVal eval_ref_phi(const RefWavefunctionParams& ref,
   core::ConstMatrixView R_mat(R_ne_x_3.data(), ne, 3);
 
   core::ArenaScope scope(arena);
-  core::MatrixView<double> ao_cart =
-      core::make_arena_matrix<double>(arena, ne, ref.ao_params.n_ao_cart, false);
+  core::MatrixView<double> ao_cart = core::make_arena_matrix<double>(arena, ne, ref.ao_params.n_ao_cart, false);
   eval_ao_raw_cart(ref.ao_params, R_mat, ao_cart);
 
-  const auto eval_sector_dets = [&](std::size_t r0,
-                                    std::size_t ns,
-                                    const core::Tensor<double>& cart_to_mo,
-                                    const core::Tensor<int>& uniq_occ,
-                                    double* signs_out,
-                                    double* logabs_out) {
+  const auto eval_sector_dets = [&](std::size_t r0, std::size_t ns, const core::Tensor<double>& cart_to_mo,
+                                    const core::Tensor<int>& uniq_occ, double* signs_out, double* logabs_out) {
     const std::size_t n_uniq = uniq_occ.dim(0);
     if (ns == 0) {
       for (std::size_t u = 0; u < n_uniq; ++u) {
@@ -831,9 +821,7 @@ PsiVal eval_ref_phi(const RefWavefunctionParams& ref,
   if (sum_scaled == 0.0 || !std::isfinite(sum_scaled)) {
     return PsiVal{0.0, kNegInf, false};
   }
-  return PsiVal{sum_scaled > 0.0 ? 1.0 : -1.0,
-                max_l + std::log(std::abs(sum_scaled)) + ref.log_norm_const,
-                false};
+  return PsiVal{sum_scaled > 0.0 ? 1.0 : -1.0, max_l + std::log(std::abs(sum_scaled)) + ref.log_norm_const, false};
 }
 
 BasisAnchorWavefunction::BasisAnchorWavefunction(SystemSpec sys, RefWavefunctionParams ref_params)
@@ -841,8 +829,7 @@ BasisAnchorWavefunction::BasisAnchorWavefunction(SystemSpec sys, RefWavefunction
   if (sys_.ndim != 3) {
     throw std::invalid_argument("BasisAnchorWavefunction requires 3D systems");
   }
-  if (static_cast<int>(sys_.n_alpha()) != ref_.n_alpha ||
-      static_cast<int>(sys_.n_beta()) != ref_.n_beta) {
+  if (static_cast<int>(sys_.n_alpha()) != ref_.n_alpha || static_cast<int>(sys_.n_beta()) != ref_.n_beta) {
     throw std::invalid_argument("BasisAnchorWavefunction: electron spin counts mismatch");
   }
 }
@@ -885,8 +872,7 @@ JetEvalResult BasisAnchorWavefunction::eval_jet(core::ConstMatrixView R,
   core::ArenaScope scope(arena);
 
   // Build exact 2nd-order Forward-Laplacian Jet of Cartesian AOs `[D + 2, ne, n_cart]`
-  core::jet::JetView<double> ao_cart_jet =
-      core::jet::make_arena_jet<double>(arena, D, ne, n_cart, true);
+  core::jet::JetView<double> ao_cart_jet = core::jet::make_arena_jet<double>(arena, D, ne, n_cart, true);
 
   double* dr = arena.alloc<double>(n_atoms * 3);
   double* r2 = arena.alloc<double>(n_atoms);
@@ -935,21 +921,20 @@ JetEvalResult BasisAnchorWavefunction::eval_jet(core::ConstMatrixView R,
       p_d2[u] = alpha * alpha * ev;
     }
 
-    core::linalg::gemv(core::linalg::Transpose::kTrans, n_uprim, n_cshell, 1.0,
-                       ao.rad_contraction.data(), n_cshell, p_val, 0.0, rad_f);
-    core::linalg::gemv(core::linalg::Transpose::kTrans, n_uprim, n_cshell, 1.0,
-                       ao.rad_contraction.data(), n_cshell, p_d1, 0.0, rad_d1);
-    core::linalg::gemv(core::linalg::Transpose::kTrans, n_uprim, n_cshell, 1.0,
-                       ao.rad_contraction.data(), n_cshell, p_d2, 0.0, rad_d2);
+    core::linalg::gemv(core::linalg::Transpose::kTrans, n_uprim, n_cshell, 1.0, ao.rad_contraction.data(), n_cshell,
+                       p_val, 0.0, rad_f);
+    core::linalg::gemv(core::linalg::Transpose::kTrans, n_uprim, n_cshell, 1.0, ao.rad_contraction.data(), n_cshell,
+                       p_d1, 0.0, rad_d1);
+    core::linalg::gemv(core::linalg::Transpose::kTrans, n_uprim, n_cshell, 1.0, ao.rad_contraction.data(), n_cshell,
+                       p_d2, 0.0, rad_d2);
 
     double M_i[9] = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
     const double* L_i = (metric_chol_LT != nullptr) ? (metric_chol_LT + 9 * i) : nullptr;
     if (L_i != nullptr) {
       for (int r = 0; r < 3; ++r) {
         for (int c = 0; c < 3; ++c) {
-          M_i[3 * r + c] = L_i[3 * r + 0] * L_i[3 * c + 0] +
-                           L_i[3 * r + 1] * L_i[3 * c + 1] +
-                           L_i[3 * r + 2] * L_i[3 * c + 2];
+          M_i[3 * r + c] =
+              L_i[3 * r + 0] * L_i[3 * c + 0] + L_i[3 * r + 1] * L_i[3 * c + 1] + L_i[3 * r + 2] * L_i[3 * c + 2];
         }
       }
     }
@@ -1035,16 +1020,13 @@ JetEvalResult BasisAnchorWavefunction::eval_jet(core::ConstMatrixView R,
         const double hxz = fxz * g + fx * gz + fz * gx + f * gxz;
         const double hyz = fyz * g + fy * gz + fz * gy + f * gyz;
 
-        lap_row[c] = M_i[0] * hxx + M_i[4] * hyy + M_i[8] * hzz +
-                     2.0 * (M_i[1] * hxy + M_i[2] * hxz + M_i[5] * hyz);
+        lap_row[c] = M_i[0] * hxx + M_i[4] * hyy + M_i[8] * hzz + 2.0 * (M_i[1] * hxy + M_i[2] * hxz + M_i[5] * hyz);
       }
     }
   }
 
   // Helper to evaluate unique spin-sector Slater determinant jets
-  const auto eval_spin_jets = [&](std::size_t r0,
-                                  std::size_t ns,
-                                  const core::Tensor<double>& cart_to_mo,
+  const auto eval_spin_jets = [&](std::size_t r0, std::size_t ns, const core::Tensor<double>& cart_to_mo,
                                   const core::Tensor<int>& uniq_occ,
                                   std::vector<core::jet::SlaterSlogdetJetOutput>& sector_outs) {
     const std::size_t n_uniq = uniq_occ.dim(0);
@@ -1060,8 +1042,7 @@ JetEvalResult BasisAnchorWavefunction::eval_jet(core::ConstMatrixView R,
     }
 
     // Slice tokens `[r0 .. r0 + ns)` from `ao_cart_jet` into `sector_cart_jet`
-    core::jet::JetView<double> sector_cart_jet =
-        core::jet::make_arena_jet<double>(arena, D, ns, n_cart, false);
+    core::jet::JetView<double> sector_cart_jet = core::jet::make_arena_jet<double>(arena, D, ns, n_cart, false);
     for (std::size_t p = 0; p < D + 2; ++p) {
       const double* src = ao_cart_jet.data() + (p * ne + r0) * n_cart;
       double* dst = sector_cart_jet.data() + (p * ns) * n_cart;
@@ -1069,20 +1050,17 @@ JetEvalResult BasisAnchorWavefunction::eval_jet(core::ConstMatrixView R,
     }
 
     const std::size_t n_used = cart_to_mo.dim(1);
-    core::jet::JetView<double> mo_jet =
-        core::jet::make_arena_jet<double>(arena, D, ns, n_used, false);
+    core::jet::JetView<double> mo_jet = core::jet::make_arena_jet<double>(arena, D, ns, n_used, false);
     core::jet::linear_jet(sector_cart_jet, cart_to_mo.matrix_view(), nullptr, mo_jet);
 
-    core::jet::JetView<double> det_jet =
-        core::jet::make_arena_jet<double>(arena, D, ns, ns, false);
+    core::jet::JetView<double> det_jet = core::jet::make_arena_jet<double>(arena, D, ns, ns, false);
     for (std::size_t u = 0; u < n_uniq; ++u) {
       for (std::size_t p = 0; p < D + 2; ++p) {
         const double* src_plane = mo_jet.data() + p * ns * n_used;
         double* dst_plane = det_jet.data() + p * ns * ns;
         for (std::size_t i = 0; i < ns; ++i) {
           for (std::size_t j = 0; j < ns; ++j) {
-            dst_plane[i * ns + j] =
-                src_plane[i * n_used + static_cast<std::size_t>(uniq_occ(u, j))];
+            dst_plane[i * ns + j] = src_plane[i * n_used + static_cast<std::size_t>(uniq_occ(u, j))];
           }
         }
       }
@@ -1153,9 +1131,8 @@ std::array<double, 3> normalize_vec3_pg(const std::array<double, 3>& v, const ch
 std::array<double, 9> mirror_mat3_pg(const std::array<double, 3>& axis_in) {
   const auto u = normalize_vec3_pg(axis_in, "PointGroupOpSpec::mirror");
   return {
-      1.0 - 2.0 * u[0] * u[0], -2.0 * u[0] * u[1],      -2.0 * u[0] * u[2],
-      -2.0 * u[1] * u[0],      1.0 - 2.0 * u[1] * u[1], -2.0 * u[1] * u[2],
-      -2.0 * u[2] * u[0],      -2.0 * u[2] * u[1],      1.0 - 2.0 * u[2] * u[2],
+      1.0 - 2.0 * u[0] * u[0], -2.0 * u[0] * u[1], -2.0 * u[0] * u[2], -2.0 * u[1] * u[0],      1.0 - 2.0 * u[1] * u[1],
+      -2.0 * u[1] * u[2],      -2.0 * u[2] * u[0], -2.0 * u[2] * u[1], 1.0 - 2.0 * u[2] * u[2],
   };
 }
 
@@ -1169,9 +1146,8 @@ std::array<double, 9> rodrigues_mat3_pg(const std::array<double, 3>& axis_in, do
   const double omc = 1.0 - c;
   const double ux = u[0], uy = u[1], uz = u[2];
   return {
-      c + omc * ux * ux,      omc * ux * uy - s * uz, omc * ux * uz + s * uy,
-      omc * uy * ux + s * uz, c + omc * uy * uy,      omc * uy * uz - s * ux,
-      omc * uz * ux - s * uy, omc * uz * uy + s * ux, c + omc * uz * uz,
+      c + omc * ux * ux,      omc * ux * uy - s * uz, omc * ux * uz + s * uy, omc * uy * ux + s * uz, c + omc * uy * uy,
+      omc * uy * uz - s * ux, omc * uz * ux - s * uy, omc * uz * uy + s * ux, c + omc * uz * uz,
   };
 }
 
@@ -1179,9 +1155,7 @@ std::array<double, 9> matmul3_pg(const std::array<double, 9>& A, const std::arra
   std::array<double, 9> C{};
   for (int i = 0; i < 3; ++i) {
     for (int j = 0; j < 3; ++j) {
-      C[3 * i + j] = A[3 * i + 0] * B[0 * 3 + j] +
-                     A[3 * i + 1] * B[1 * 3 + j] +
-                     A[3 * i + 2] * B[2 * 3 + j];
+      C[3 * i + j] = A[3 * i + 0] * B[0 * 3 + j] + A[3 * i + 1] * B[1 * 3 + j] + A[3 * i + 2] * B[2 * 3 + j];
     }
   }
   return C;
@@ -1209,7 +1183,8 @@ bool passes_nuclear_op_pg(const SystemSpec& sys,
                           double* worst_err_out = nullptr) {
   const std::size_t na = sys.atoms.size();
   if (na == 0) {
-    if (worst_err_out != nullptr) *worst_err_out = 0.0;
+    if (worst_err_out != nullptr)
+      *worst_err_out = 0.0;
     return true;
   }
   const double q_tol = std::max(1.0e-6, tol);
@@ -1227,7 +1202,8 @@ bool passes_nuclear_op_pg(const SystemSpec& sys,
     double best_d = kPosInf;
     std::size_t best_j = na;
     for (std::size_t j = 0; j < na; ++j) {
-      if (std::abs(ai.charge - sys.atoms[j].charge) > q_tol) continue;
+      if (std::abs(ai.charge - sys.atoms[j].charge) > q_tol)
+        continue;
       const double ex = tx - sys.atoms[j].coords[0];
       const double ey = ty - sys.atoms[j].coords[1];
       const double ez = tz - sys.atoms[j].coords[2];
@@ -1238,26 +1214,30 @@ bool passes_nuclear_op_pg(const SystemSpec& sys,
       }
     }
     if (best_j >= na || !std::isfinite(best_d) || best_d > tol || matched[best_j]) {
-      if (worst_err_out != nullptr) *worst_err_out = best_d;
+      if (worst_err_out != nullptr)
+        *worst_err_out = best_d;
       return false;
     }
     matched[best_j] = true;
     worst = std::max(worst, best_d);
   }
-  if (worst_err_out != nullptr) *worst_err_out = worst;
+  if (worst_err_out != nullptr)
+    *worst_err_out = worst;
   return true;
 }
 
-std::vector<std::array<double, 3>> deduplicate_unit_dirs_pg(
-    const std::vector<std::array<double, 3>>& cands, double tol = 1.0e-5) {
+std::vector<std::array<double, 3>> deduplicate_unit_dirs_pg(const std::vector<std::array<double, 3>>& cands,
+                                                            double tol = 1.0e-5) {
   std::vector<std::array<double, 3>> uniq;
   for (const auto& c : cands) {
     const double nrm = std::sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
-    if (!std::isfinite(nrm) || nrm <= 1.0e-10) continue;
+    if (!std::isfinite(nrm) || nrm <= 1.0e-10)
+      continue;
     std::array<double, 3> u{c[0] / nrm, c[1] / nrm, c[2] / nrm};
     for (int a = 0; a < 3; ++a) {
       if (std::abs(u[a]) > 1.0e-6) {
-        if (u[a] < 0.0) u = {-u[0], -u[1], -u[2]};
+        if (u[a] < 0.0)
+          u = {-u[0], -u[1], -u[2]};
         break;
       }
     }
@@ -1269,20 +1249,21 @@ std::vector<std::array<double, 3>> deduplicate_unit_dirs_pg(
         break;
       }
     }
-    if (!dup) uniq.push_back(u);
+    if (!dup)
+      uniq.push_back(u);
   }
   return uniq;
 }
 
 int cartesian_axis_index_pg(const std::array<double, 3>& u, double tol = 1.0e-6) noexcept {
   for (int a = 0; a < 3; ++a) {
-    if (std::abs(std::abs(u[a]) - 1.0) < tol) return a;
+    if (std::abs(std::abs(u[a]) - 1.0) < tol)
+      return a;
   }
   return -1;
 }
 
-std::vector<std::array<double, 3>> collect_candidate_dirs_pg(const SystemSpec& sys,
-                                                             const std::array<double, 3>& orig) {
+std::vector<std::array<double, 3>> collect_candidate_dirs_pg(const SystemSpec& sys, const std::array<double, 3>& orig) {
   std::vector<std::array<double, 3>> cands = {
       {1.0, 0.0, 0.0},
       {0.0, 1.0, 0.0},
@@ -1305,11 +1286,11 @@ std::vector<std::array<double, 3>> collect_candidate_dirs_pg(const SystemSpec& s
     bool cov_finite = true;
     for (std::size_t i = 0; i < 3; ++i) {
       for (std::size_t j = 0; j < 3; ++j) {
-        if (!std::isfinite(cov(i, j))) cov_finite = false;
+        if (!std::isfinite(cov(i, j)))
+          cov_finite = false;
       }
     }
-    if (!cov_finite ||
-        core::linalg::eigh_symmetric(cov.matrix_view(), evals.data(), evecs.matrix_view()) != 0 ||
+    if (!cov_finite || core::linalg::eigh_symmetric(cov.matrix_view(), evals.data(), evecs.matrix_view()) != 0 ||
         !std::isfinite(evals[0]) || !std::isfinite(evals[1]) || !std::isfinite(evals[2])) {
       throw std::runtime_error("candidate_axes_pg: eigh_symmetric failed");
     }
@@ -1320,15 +1301,11 @@ std::vector<std::array<double, 3>> collect_candidate_dirs_pg(const SystemSpec& s
       for (std::size_t j = i + 1; j < na; ++j) {
         const auto& ai = sys.atoms[i];
         const auto& aj = sys.atoms[j];
-        cands.push_back({ai.coords[0] - aj.coords[0],
-                         ai.coords[1] - aj.coords[1],
-                         ai.coords[2] - aj.coords[2]});
+        cands.push_back({ai.coords[0] - aj.coords[0], ai.coords[1] - aj.coords[1], ai.coords[2] - aj.coords[2]});
         const double ri[3] = {ai.coords[0] - orig[0], ai.coords[1] - orig[1], ai.coords[2] - orig[2]};
         const double rj[3] = {aj.coords[0] - orig[0], aj.coords[1] - orig[1], aj.coords[2] - orig[2]};
         cands.push_back({ri[0] + rj[0], ri[1] + rj[1], ri[2] + rj[2]});
-        cands.push_back({ri[1] * rj[2] - ri[2] * rj[1],
-                         ri[2] * rj[0] - ri[0] * rj[2],
-                         ri[0] * rj[1] - ri[1] * rj[0]});
+        cands.push_back({ri[1] * rj[2] - ri[2] * rj[1], ri[2] * rj[0] - ri[0] * rj[2], ri[0] * rj[1] - ri[1] * rj[0]});
       }
     }
   }
@@ -1360,11 +1337,13 @@ void robust_clip_symm_ratios_pg(std::vector<double>& o_eff,
                                 const std::vector<std::uint8_t>& fin_mask,
                                 double clip_scale,
                                 bool clip_from_median) {
-  if (clip_scale <= 0.0 || o_eff.empty()) return;
+  if (clip_scale <= 0.0 || o_eff.empty())
+    return;
   const std::size_t n = o_eff.size();
   if (clip_from_median) {
     std::vector<double> safe(n, 0.0);
-    for (std::size_t i = 0; i < n; ++i) safe[i] = fin_mask[i] ? o_eff[i] : 0.0;
+    for (std::size_t i = 0; i < n; ++i)
+      safe[i] = fin_mask[i] ? o_eff[i] : 0.0;
     const double center = exact_quantile(safe, 0.5);
     std::vector<double> abs_dev(n, 0.0);
     double tv = 0.0;
@@ -1377,7 +1356,8 @@ void robust_clip_symm_ratios_pg(std::vector<double>& o_eff,
     const double width = (p95 > 0.0) ? std::min(tv, 2.0 * p95) : tv;
     const double lo = center - clip_scale * width;
     const double hi = center + clip_scale * width;
-    for (std::size_t i = 0; i < n; ++i) o_eff[i] = std::clamp(o_eff[i], lo, hi);
+    for (std::size_t i = 0; i < n; ++i)
+      o_eff[i] = std::clamp(o_eff[i], lo, hi);
   } else {
     double sum = 0.0;
     std::size_t n_fin = 0;
@@ -1391,12 +1371,14 @@ void robust_clip_symm_ratios_pg(std::vector<double>& o_eff,
     const double center = sum / denom;
     double width = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
-      if (fin_mask[i]) width += std::abs(o_eff[i] - center);
+      if (fin_mask[i])
+        width += std::abs(o_eff[i] - center);
     }
     width /= denom;
     const double lo = center - clip_scale * width;
     const double hi = center + clip_scale * width;
-    for (std::size_t i = 0; i < n; ++i) o_eff[i] = std::clamp(o_eff[i], lo, hi);
+    for (std::size_t i = 0; i < n; ++i)
+      o_eff[i] = std::clamp(o_eff[i], lo, hi);
   }
 }
 
@@ -1410,12 +1392,14 @@ void resolve_effective_symm_weights_pg(const std::vector<double>& symm_mean,
   const std::size_t n_ops = symm_mean.size();
   wm_out = base_wm;
   wv_out = base_wv;
-  if (!equalize_residuals || n_ops == 0) return;
+  if (!equalize_residuals || n_ops == 0)
+    return;
   double max_res = 0.0;
   for (std::size_t g = 0; g < n_ops; ++g) {
     max_res = std::max(max_res, std::abs(symm_mean[g] - targets[g]));
   }
-  if (max_res <= 1.0e-12) return;
+  if (max_res <= 1.0e-12)
+    return;
   for (std::size_t g = 0; g < n_ops; ++g) {
     const double sc = std::abs(symm_mean[g] - targets[g]) / max_res;
     wm_out[g] *= sc;
@@ -1439,8 +1423,7 @@ std::array<double, 9> PointGroupOpSpec::orthogonal_matrix() const {
       double err_sq = 0.0;
       for (int i = 0; i < 3; ++i) {
         for (int j = 0; j < 3; ++j) {
-          const double dot = matrix[3 * i + 0] * matrix[3 * j + 0] +
-                             matrix[3 * i + 1] * matrix[3 * j + 1] +
+          const double dot = matrix[3 * i + 0] * matrix[3 * j + 0] + matrix[3 * i + 1] * matrix[3 * j + 1] +
                              matrix[3 * i + 2] * matrix[3 * j + 2];
           const double diff = dot - ((i == j) ? 1.0 : 0.0);
           err_sq += diff * diff;
@@ -1455,8 +1438,7 @@ std::array<double, 9> PointGroupOpSpec::orthogonal_matrix() const {
   return {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
 }
 
-std::array<double, 3> PointGroupOpSpec::resolved_origin(
-    const std::array<double, 3>& default_origin) const noexcept {
+std::array<double, 3> PointGroupOpSpec::resolved_origin(const std::array<double, 3>& default_origin) const noexcept {
   return origin.has_value() ? *origin : default_origin;
 }
 
@@ -1471,7 +1453,8 @@ PointGroupOpSpec PointGroupOpSpec::mirror(int axis_idx,
   std::array<double, 3> ax{0.0, 0.0, 0.0};
   ax[static_cast<std::size_t>(axis_idx)] = 1.0;
   constexpr const char* kNames[3] = {"mirror_x", "mirror_y", "mirror_z"};
-  if (name.empty()) name = kNames[axis_idx];
+  if (name.empty())
+    name = kNames[axis_idx];
   return mirror_vec(ax, target, std::move(name), weight, var_weight);
 }
 
@@ -1490,10 +1473,7 @@ PointGroupOpSpec PointGroupOpSpec::mirror_vec(const std::array<double, 3>& axis_
   return op;
 }
 
-PointGroupOpSpec PointGroupOpSpec::inversion(double target,
-                                             std::string name,
-                                             double weight,
-                                             double var_weight) {
+PointGroupOpSpec PointGroupOpSpec::inversion(double target, std::string name, double weight, double var_weight) {
   PointGroupOpSpec op;
   op.kind = PointGroupOpKind::kInversion;
   op.target = target;
@@ -1539,7 +1519,8 @@ PointGroupOpSpec PointGroupOpSpec::rotation_vec(const std::array<double, 3>& axi
   } else {
     op.name = std::move(name);
   }
-  if (op.name.empty()) op.name = std::move(name);
+  if (op.name.empty())
+    op.name = std::move(name);
   op.weight = weight;
   op.var_weight = var_weight;
   return op;
@@ -1580,8 +1561,7 @@ std::vector<double> PointGroupSymmetryConfig::resolved_var_weights() const {
   std::vector<double> out(n, 0.0);
   for (std::size_t i = 0; i < n; ++i) {
     const double base = (i < per_op_omega_symm_var.size()) ? per_op_omega_symm_var[i] : omega_symm_var;
-    if (!std::isfinite(base) || base < 0.0 || !std::isfinite(ops[i].var_weight) ||
-        ops[i].var_weight < 0.0) {
+    if (!std::isfinite(base) || base < 0.0 || !std::isfinite(ops[i].var_weight) || ops[i].var_weight < 0.0) {
       throw std::invalid_argument("PointGroupSymmetryConfig: negative or non-finite omega_symm_var weight");
     }
     out[i] = base * ops[i].var_weight;
@@ -1590,7 +1570,8 @@ std::vector<double> PointGroupSymmetryConfig::resolved_var_weights() const {
 }
 
 std::array<double, 3> nuclear_center_of_charge(const SystemSpec& sys) noexcept {
-  if (sys.atoms.empty()) return {0.0, 0.0, 0.0};
+  if (sys.atoms.empty())
+    return {0.0, 0.0, 0.0};
   double sx = 0.0, sy = 0.0, sz = 0.0, sq = 0.0;
   for (const auto& a : sys.atoms) {
     const double w = (a.charge > 0.0) ? a.charge : 1.0;
@@ -1599,13 +1580,12 @@ std::array<double, 3> nuclear_center_of_charge(const SystemSpec& sys) noexcept {
     sz += w * a.coords[2];
     sq += w;
   }
-  if (sq <= 0.0) return {0.0, 0.0, 0.0};
+  if (sq <= 0.0)
+    return {0.0, 0.0, 0.0};
   return {sx / sq, sy / sq, sz / sq};
 }
 
-std::vector<double> verify_nuclear_invariance(const SystemSpec& sys,
-                                              const PointGroupSymmetryConfig& cfg,
-                                              double tol) {
+std::vector<double> verify_nuclear_invariance(const SystemSpec& sys, const PointGroupSymmetryConfig& cfg, double tol) {
   std::vector<double> errs(cfg.ops.size(), 0.0);
   for (std::size_t g = 0; g < cfg.ops.size(); ++g) {
     const auto& op = cfg.ops[g];
@@ -1613,9 +1593,8 @@ std::vector<double> verify_nuclear_invariance(const SystemSpec& sys,
     const auto orig = op.resolved_origin(cfg.origin);
     double worst = 0.0;
     if (!passes_nuclear_op_pg(sys, R_mat, orig, tol, &worst)) {
-      throw std::invalid_argument(
-          "verify_nuclear_invariance FAILED for op '" + op.name + "' (max error = " +
-          std::to_string(worst) + " Bohr)");
+      throw std::invalid_argument("verify_nuclear_invariance FAILED for op '" + op.name +
+                                  "' (max error = " + std::to_string(worst) + " Bohr)");
     }
     errs[g] = worst;
   }
@@ -1631,13 +1610,21 @@ PointGroupSymmetryConfig build_c2v_symmetry(const SystemSpec& sys,
   const std::string key = strip_state_spin_prefix_pg(irrep);
   double c_c2 = 1.0, c_s1 = 1.0, c_s2 = 1.0;
   if (key == "A1") {
-    c_c2 = +1.0; c_s1 = +1.0; c_s2 = +1.0;
+    c_c2 = +1.0;
+    c_s1 = +1.0;
+    c_s2 = +1.0;
   } else if (key == "A2") {
-    c_c2 = +1.0; c_s1 = -1.0; c_s2 = -1.0;
+    c_c2 = +1.0;
+    c_s1 = -1.0;
+    c_s2 = -1.0;
   } else if (key == "B1") {
-    c_c2 = -1.0; c_s1 = +1.0; c_s2 = -1.0;
+    c_c2 = -1.0;
+    c_s1 = +1.0;
+    c_s2 = -1.0;
   } else if (key == "B2") {
-    c_c2 = -1.0; c_s1 = -1.0; c_s2 = +1.0;
+    c_c2 = -1.0;
+    c_s1 = -1.0;
+    c_s2 = +1.0;
   } else {
     throw std::invalid_argument("build_c2v_symmetry: unknown C2v irrep '" + irrep + "'");
   }
@@ -1654,7 +1641,8 @@ PointGroupSymmetryConfig build_c2v_symmetry(const SystemSpec& sys,
   std::sort(valid_c2.begin(), valid_c2.end(), [](const auto& a, const auto& b) {
     const int ca = cartesian_axis_index_pg(a);
     const int cb = cartesian_axis_index_pg(b);
-    if ((ca >= 0) != (cb >= 0)) return ca >= 0;
+    if ((ca >= 0) != (cb >= 0))
+      return ca >= 0;
     return ca > cb;  // Prefer z (2) over y (1) over x (0)
   });
 
@@ -1668,24 +1656,25 @@ PointGroupSymmetryConfig build_c2v_symmetry(const SystemSpec& sys,
     }
     for (std::size_t i = 0; i < perp_mirrors.size(); ++i) {
       for (std::size_t j = i + 1; j < perp_mirrors.size(); ++j) {
-        const double d12 = std::abs(perp_mirrors[i][0] * perp_mirrors[j][0] +
-                                    perp_mirrors[i][1] * perp_mirrors[j][1] +
+        const double d12 = std::abs(perp_mirrors[i][0] * perp_mirrors[j][0] + perp_mirrors[i][1] * perp_mirrors[j][1] +
                                     perp_mirrors[i][2] * perp_mirrors[j][2]);
         if (d12 < 1.0e-4) {
-          // Order (n1, n2) consistently: for C2 along z, sigma_v(xz) has normal y (1) and sigma_v'(yz) has normal x (0);
-          // in PySCF/Mulliken convention for planar C2v (e.g. H2O in yz plane, x perpendicular to molecular plane):
-          // B1 is antisymmetric wrt molecular plane (normal along out-of-plane axis -> fewer atoms off plane -> sigma_v(xz) normal = y has atoms off plane, normal = x has all atoms in plane).
-          // Specifically, in standard C2v Mulliken convention: sigma_v(xz) is perpendicular to y (normal = y) if molecule lies in yz!
-          // Wait: in Mulliken convention for H2O in yz plane: x is perpendicular to molecular plane, so sigma_v(xz) has normal y, sigma_v(yz) [molecular plane] has normal x:
+          // Order (n1, n2) consistently: for C2 along z, sigma_v(xz) has normal y (1) and sigma_v'(yz) has normal x
+          // (0); in PySCF/Mulliken convention for planar C2v (e.g. H2O in yz plane, x perpendicular to molecular
+          // plane): B1 is antisymmetric wrt molecular plane (normal along out-of-plane axis -> fewer atoms off plane ->
+          // sigma_v(xz) normal = y has atoms off plane, normal = x has all atoms in plane). Specifically, in standard
+          // C2v Mulliken convention: sigma_v(xz) is perpendicular to y (normal = y) if molecule lies in yz! Wait: in
+          // Mulliken convention for H2O in yz plane: x is perpendicular to molecular plane, so sigma_v(xz) has normal
+          // y, sigma_v(yz) [molecular plane] has normal x:
           //   B1 transforms like x: C2(z)=-1, sigma_v(xz)[y -> -y] = +1, sigma_v(yz)[x -> -x] = -1!
           // That means `n1` (`c_s1 = +1` for B1) is the IN-PLANE mirror normal (larger atomic spread `max|rel . n|`),
-          // and `n2` (`c_s2 = -1` for B1) is the MOLECULAR-PLANE normal (smaller `max|rel . n|`, i.e., `x` when H2O is in `yz`)!
+          // and `n2` (`c_s2 = -1` for B1) is the MOLECULAR-PLANE normal (smaller `max|rel . n|`, i.e., `x` when H2O is
+          // in `yz`)!
           auto spread = [&](const std::array<double, 3>& n) {
             double mx = 0.0;
             for (const auto& a : sys.atoms) {
-              const double proj = (a.coords[0] - orig[0]) * n[0] +
-                                  (a.coords[1] - orig[1]) * n[1] +
-                                  (a.coords[2] - orig[2]) * n[2];
+              const double proj =
+                  (a.coords[0] - orig[0]) * n[0] + (a.coords[1] - orig[1]) * n[1] + (a.coords[2] - orig[2]) * n[2];
               mx = std::max(mx, std::abs(proj));
             }
             return mx;
@@ -1743,17 +1732,19 @@ PointGroupSymmetryConfig build_d2h_symmetry(const SystemSpec& sys,
   }
 
   // Handle linear D_inf_h irreps (`SG+`, `SG-`, `SU+`, `SU-`, `DG`, `DU`, `PG`, `PU`):
-  if (key == "SG+" || key == "SG-" || key == "SU+" || key == "SU-" ||
-      key == "DG" || key == "DU" || key == "PG" || key == "PU") {
+  if (key == "SG+" || key == "SG-" || key == "SU+" || key == "SU-" || key == "DG" || key == "DU" || key == "PG" ||
+      key == "PU") {
     if (!cyl_axis.has_value()) {
       throw std::invalid_argument("build_d2h_symmetry: linear irrep '" + irrep + "' requires cylindrical axis");
     }
     const auto ez = *cyl_axis;
     // Build orthonormal `(ex, ey)` perpendicular to `ez`
     std::array<double, 3> ref{1.0, 0.0, 0.0};
-    if (std::abs(ez[0]) > 0.9) ref = {0.0, 1.0, 0.0};
+    if (std::abs(ez[0]) > 0.9)
+      ref = {0.0, 1.0, 0.0};
     const double proj = ref[0] * ez[0] + ref[1] * ez[1] + ref[2] * ez[2];
-    const auto ex = normalize_vec3_pg({ref[0] - proj * ez[0], ref[1] - proj * ez[1], ref[2] - proj * ez[2]}, "d_inf_h_ex");
+    const auto ex =
+        normalize_vec3_pg({ref[0] - proj * ez[0], ref[1] - proj * ez[1], ref[2] - proj * ez[2]}, "d_inf_h_ex");
     const std::array<double, 3> ey{
         ez[1] * ex[2] - ez[2] * ex[1],
         ez[2] * ex[0] - ez[0] * ex[2],
@@ -1769,7 +1760,8 @@ PointGroupSymmetryConfig build_d2h_symmetry(const SystemSpec& sys,
     cfg.point_group = "D_inf_h";
     cfg.irrep = key;
     cfg.ops.push_back(PointGroupOpSpec::inversion(c_inv, "inversion"));
-    cfg.ops.push_back(PointGroupOpSpec::mirror_vec(ez, c_inv * ((key == "PG" || key == "PU") ? -1.0 : +1.0), "sigma_h"));
+    cfg.ops.push_back(
+        PointGroupOpSpec::mirror_vec(ez, c_inv * ((key == "PG" || key == "PU") ? -1.0 : +1.0), "sigma_h"));
     if (key == "SG+" || key == "SU+") {
       cfg.ops.push_back(PointGroupOpSpec::mirror_vec(ex, +1.0, "sigma_v1"));
       cfg.ops.push_back(PointGroupOpSpec::mirror_vec(ey, +1.0, "sigma_v2"));
@@ -1797,16 +1789,13 @@ PointGroupSymmetryConfig build_d2h_symmetry(const SystemSpec& sys,
   }
 
   // Standard 3D `D2h` irreps (`AG, B1G, B2G, B3G, AU, B1U, B2U, B3U`) along Cartesian/principal axes `(x, y, z)`:
-  struct D2hChars { double inv, sx, sy, sz; };
+  struct D2hChars {
+    double inv, sx, sy, sz;
+  };
   std::map<std::string, D2hChars> table = {
-      {"AG",  {+1.0, +1.0, +1.0, +1.0}},
-      {"B1G", {+1.0, -1.0, -1.0, +1.0}},
-      {"B2G", {+1.0, -1.0, +1.0, -1.0}},
-      {"B3G", {+1.0, +1.0, -1.0, -1.0}},
-      {"AU",  {-1.0, -1.0, -1.0, -1.0}},
-      {"B1U", {-1.0, +1.0, +1.0, -1.0}},
-      {"B2U", {-1.0, +1.0, -1.0, +1.0}},
-      {"B3U", {-1.0, -1.0, +1.0, +1.0}},
+      {"AG", {+1.0, +1.0, +1.0, +1.0}},  {"B1G", {+1.0, -1.0, -1.0, +1.0}}, {"B2G", {+1.0, -1.0, +1.0, -1.0}},
+      {"B3G", {+1.0, +1.0, -1.0, -1.0}}, {"AU", {-1.0, -1.0, -1.0, -1.0}},  {"B1U", {-1.0, +1.0, +1.0, -1.0}},
+      {"B2U", {-1.0, +1.0, -1.0, +1.0}}, {"B3U", {-1.0, -1.0, +1.0, +1.0}},
   };
   auto it = table.find(key);
   if (it == table.end()) {
@@ -1815,22 +1804,27 @@ PointGroupSymmetryConfig build_d2h_symmetry(const SystemSpec& sys,
 
   std::vector<std::array<double, 3>> mirrors;
   for (const auto& n : cands) {
-    if (passes_nuclear_op_pg(sys, mirror_mat3_pg(n), orig, tol)) mirrors.push_back(n);
+    if (passes_nuclear_op_pg(sys, mirror_mat3_pg(n), orig, tol))
+      mirrors.push_back(n);
   }
   for (std::size_t i = 0; i < mirrors.size(); ++i) {
     for (std::size_t j = i + 1; j < mirrors.size(); ++j) {
-      if (std::abs(mirrors[i][0] * mirrors[j][0] + mirrors[i][1] * mirrors[j][1] +
-                   mirrors[i][2] * mirrors[j][2]) > 1.0e-4) continue;
+      if (std::abs(mirrors[i][0] * mirrors[j][0] + mirrors[i][1] * mirrors[j][1] + mirrors[i][2] * mirrors[j][2]) >
+          1.0e-4)
+        continue;
       for (std::size_t k = j + 1; k < mirrors.size(); ++k) {
-        if (std::abs(mirrors[i][0] * mirrors[k][0] + mirrors[i][1] * mirrors[k][1] +
-                     mirrors[i][2] * mirrors[k][2]) > 1.0e-4) continue;
-        if (std::abs(mirrors[j][0] * mirrors[k][0] + mirrors[j][1] * mirrors[k][1] +
-                     mirrors[j][2] * mirrors[k][2]) > 1.0e-4) continue;
+        if (std::abs(mirrors[i][0] * mirrors[k][0] + mirrors[i][1] * mirrors[k][1] + mirrors[i][2] * mirrors[k][2]) >
+            1.0e-4)
+          continue;
+        if (std::abs(mirrors[j][0] * mirrors[k][0] + mirrors[j][1] * mirrors[k][1] + mirrors[j][2] * mirrors[k][2]) >
+            1.0e-4)
+          continue;
         std::array<std::array<double, 3>, 3> axes{mirrors[i], mirrors[j], mirrors[k]};
         std::sort(axes.begin(), axes.end(), [](const auto& a, const auto& b) {
           const int ca = cartesian_axis_index_pg(a);
           const int cb = cartesian_axis_index_pg(b);
-          if (ca >= 0 && cb >= 0) return ca < cb;
+          if (ca >= 0 && cb >= 0)
+            return ca < cb;
           return ca > cb;
         });
         const auto ch = it->second;
@@ -1864,9 +1858,11 @@ PointGroupSymmetryConfig build_c3v_symmetry(const SystemSpec& sys,
   const std::string key = strip_state_spin_prefix_pg(irrep);
   double c_c3 = 1.0, c_sv = 1.0;
   if (key == "A1") {
-    c_c3 = +1.0; c_sv = +1.0;
+    c_c3 = +1.0;
+    c_sv = +1.0;
   } else if (key == "A2") {
-    c_c3 = +1.0; c_sv = -1.0;
+    c_c3 = +1.0;
+    c_sv = -1.0;
   } else {
     throw std::invalid_argument("build_c3v_symmetry: expected 1D C3v irrep 'A1' or 'A2', got '" + irrep + "'");
   }
@@ -1876,25 +1872,26 @@ PointGroupSymmetryConfig build_c3v_symmetry(const SystemSpec& sys,
   const std::size_t na = sys.atoms.size();
   for (std::size_t i = 0; i < na; ++i) {
     for (std::size_t j = i + 1; j < na; ++j) {
-      if (std::abs(sys.atoms[i].charge - sys.atoms[j].charge) > 1.0e-5) continue;
+      if (std::abs(sys.atoms[i].charge - sys.atoms[j].charge) > 1.0e-5)
+        continue;
       for (std::size_t k = j + 1; k < na; ++k) {
-        if (std::abs(sys.atoms[i].charge - sys.atoms[k].charge) > 1.0e-5) continue;
+        if (std::abs(sys.atoms[i].charge - sys.atoms[k].charge) > 1.0e-5)
+          continue;
         const double u[3] = {sys.atoms[j].coords[0] - sys.atoms[i].coords[0],
                              sys.atoms[j].coords[1] - sys.atoms[i].coords[1],
                              sys.atoms[j].coords[2] - sys.atoms[i].coords[2]};
         const double v[3] = {sys.atoms[k].coords[0] - sys.atoms[i].coords[0],
                              sys.atoms[k].coords[1] - sys.atoms[i].coords[1],
                              sys.atoms[k].coords[2] - sys.atoms[i].coords[2]};
-        cands.push_back({u[1] * v[2] - u[2] * v[1],
-                         u[2] * v[0] - u[0] * v[2],
-                         u[0] * v[1] - u[1] * v[0]});
+        cands.push_back({u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]});
       }
     }
   }
   cands = deduplicate_unit_dirs_pg(cands);
 
   for (const auto& c3_u : cands) {
-    if (!passes_nuclear_op_pg(sys, rodrigues_mat3_pg(c3_u, 2.0 * kPi / 3.0), orig, tol)) continue;
+    if (!passes_nuclear_op_pg(sys, rodrigues_mat3_pg(c3_u, 2.0 * kPi / 3.0), orig, tol))
+      continue;
     for (const auto& sv_n : cands) {
       const double dot = std::abs(sv_n[0] * c3_u[0] + sv_n[1] * c3_u[1] + sv_n[2] * c3_u[2]);
       if (dot < 1.0e-4 && passes_nuclear_op_pg(sys, mirror_mat3_pg(sv_n), orig, tol)) {
@@ -1939,7 +1936,8 @@ PointGroupSymmetryConfig build_cs_symmetry(const SystemSpec& sys,
   const auto cands = collect_candidate_dirs_pg(sys, orig);
   std::vector<std::array<double, 3>> valid;
   for (const auto& n : cands) {
-    if (passes_nuclear_op_pg(sys, mirror_mat3_pg(n), orig, tol)) valid.push_back(n);
+    if (passes_nuclear_op_pg(sys, mirror_mat3_pg(n), orig, tol))
+      valid.push_back(n);
   }
   if (valid.empty()) {
     throw std::invalid_argument("build_cs_symmetry: could not detect valid mirror plane");
@@ -1947,16 +1945,16 @@ PointGroupSymmetryConfig build_cs_symmetry(const SystemSpec& sys,
   auto spread = [&](const std::array<double, 3>& n) {
     double mx = 0.0;
     for (const auto& a : sys.atoms) {
-      const double proj = (a.coords[0] - orig[0]) * n[0] +
-                          (a.coords[1] - orig[1]) * n[1] +
-                          (a.coords[2] - orig[2]) * n[2];
+      const double proj =
+          (a.coords[0] - orig[0]) * n[0] + (a.coords[1] - orig[1]) * n[1] + (a.coords[2] - orig[2]) * n[2];
       mx = std::max(mx, std::abs(proj));
     }
     return mx;
   };
   std::sort(valid.begin(), valid.end(), [&](const auto& a, const auto& b) {
     const double sa = spread(a), sb = spread(b);
-    if (std::abs(sa - sb) > 1.0e-6) return sa < sb;
+    if (std::abs(sa - sb) > 1.0e-6)
+      return sa < sb;
     return (cartesian_axis_index_pg(a) >= 0) > (cartesian_axis_index_pg(b) >= 0);
   });
 
@@ -1972,18 +1970,18 @@ PointGroupSymmetryConfig build_cs_symmetry(const SystemSpec& sys,
   return cfg;
 }
 
-PointGroupSymmetryReport evaluate_point_group_symmetry_diagnostics(
-    const Wavefunction& wf,
-    core::ConstMatrixView samples_n_x_d,
-    const PointGroupSymmetryConfig& cfg,
-    int n_blocks,
-    core::ThreadArenaPool& pool) {
+PointGroupSymmetryReport evaluate_point_group_symmetry_diagnostics(const Wavefunction& wf,
+                                                                   core::ConstMatrixView samples_n_x_d,
+                                                                   const PointGroupSymmetryConfig& cfg,
+                                                                   int n_blocks,
+                                                                   core::ThreadArenaPool& pool) {
   PointGroupSymmetryReport rep;
   rep.point_group = cfg.point_group;
   rep.irrep = cfg.irrep;
   const std::size_t n = samples_n_x_d.rows();
   const std::size_t n_ops = cfg.n_ops();
-  if (n == 0 || n_ops == 0) return rep;
+  if (n == 0 || n_ops == 0)
+    return rep;
 
   const std::size_t ne = wf.system().num_electrons();
   const std::size_t D = ne * 3;
@@ -2018,9 +2016,8 @@ PointGroupSymmetryReport evaluate_point_group_symmetry_diagnostics(
           const PsiVal pg = wf.eval_log_psi(core::ConstMatrixView(rg, ne, 3), arena);
           const double lr = pg.log_abs - la_base[m];
           if (s_base[m] != 0.0 && pg.sign_or_phase != 0.0 && std::isfinite(lr)) {
-            const double lr_c = (cfg.clip_log_ratio > 0.0)
-                                    ? std::clamp(lr, -cfg.clip_log_ratio, cfg.clip_log_ratio)
-                                    : std::clamp(lr, -80.0, 80.0);
+            const double lr_c = (cfg.clip_log_ratio > 0.0) ? std::clamp(lr, -cfg.clip_log_ratio, cfg.clip_log_ratio)
+                                                           : std::clamp(lr, -80.0, 80.0);
             const double sgn = s_base[m] * pg.sign_or_phase;
             o_vals[m] = sgn * std::exp(lr_c);
             s_o[m] = sgn;
@@ -2031,7 +2028,8 @@ PointGroupSymmetryReport evaluate_point_group_symmetry_diagnostics(
 
     const EstimateWithError est = blocking_estimate_log_domain(s_o.data(), la_o.data(), n, blk_sz);
     double sum_o = 0.0;
-    for (double v : o_vals) sum_o += v;
+    for (double v : o_vals)
+      sum_o += v;
     const double mean_o = sum_o / static_cast<double>(n);
     double var_o = 0.0;
     double msd_o = 0.0;
@@ -2059,13 +2057,13 @@ PointGroupSymmetryReport evaluate_point_group_symmetry_diagnostics(
   return rep;
 }
 
-RydbergExtentStats evaluate_rydberg_extent_stats(const SystemSpec& sys,
-                                                 core::ConstMatrixView samples_n_x_d) {
+RydbergExtentStats evaluate_rydberg_extent_stats(const SystemSpec& sys, core::ConstMatrixView samples_n_x_d) {
   RydbergExtentStats st;
   const std::size_t n = samples_n_x_d.rows();
   const std::size_t ne = sys.num_electrons();
   const std::size_t nd = static_cast<std::size_t>(sys.ndim);
-  if (n == 0 || ne == 0 || samples_n_x_d.cols() < ne * nd) return st;
+  if (n == 0 || ne == 0 || samples_n_x_d.cols() < ne * nd)
+    return st;
 
   const auto orig = nuclear_center_of_charge(sys);
   std::vector<double> sum_r2(n, 0.0);
@@ -2100,7 +2098,8 @@ RydbergExtentStats evaluate_rydberg_extent_stats(const SystemSpec& sys,
   std::vector<double> s_pos(n, 1.0);
   std::vector<double> la_r2(n, kNegInf);
   for (std::size_t m = 0; m < n; ++m) {
-    if (sum_r2[m] > 0.0) la_r2[m] = std::log(sum_r2[m]);
+    if (sum_r2[m] > 0.0)
+      la_r2[m] = std::log(sum_r2[m]);
   }
   const EstimateWithError r2_est = blocking_estimate_log_domain(s_pos.data(), la_r2.data(), n);
   st.se_sum_r2 = std::isfinite(r2_est.std_err) ? r2_est.std_err : 0.0;
@@ -2109,7 +2108,8 @@ RydbergExtentStats evaluate_rydberg_extent_stats(const SystemSpec& sys,
 
 void clamp_jastrow_params_host(Wavefunction& wf, double min_alpha) {
   const std::size_t np = wf.num_params();
-  if (np == 0) return;
+  if (np == 0)
+    return;
   bool any_jastrow = false;
   for (const auto& blk : wf.param_blocks()) {
     if (blk.name.rfind("jastrow", 0) == 0) {
@@ -2117,7 +2117,8 @@ void clamp_jastrow_params_host(Wavefunction& wf, double min_alpha) {
       break;
     }
   }
-  if (!any_jastrow) return;
+  if (!any_jastrow)
+    return;
   std::vector<double> theta(np, 0.0);
   wf.get_params(theta.data());
   bool modified = false;
@@ -2132,7 +2133,8 @@ void clamp_jastrow_params_host(Wavefunction& wf, double min_alpha) {
       }
     }
   }
-  if (modified) wf.set_params(theta.data());
+  if (modified)
+    wf.set_params(theta.data());
 }
 
 double pretrain_to_reference_wf(Wavefunction& wf,
@@ -2145,7 +2147,8 @@ double pretrain_to_reference_wf(Wavefunction& wf,
                                 double max_grad_norm) {
   const std::size_t n_cache = target_cache.signs.size();
   const std::size_t bsz = std::min(batch_size, n_cache);
-  if (bsz == 0 || iterations <= 0) return 0.0;
+  if (bsz == 0 || iterations <= 0)
+    return 0.0;
 
   const std::size_t ne = wf.system().num_electrons();
   const std::size_t ndim = static_cast<std::size_t>(wf.system().ndim);
@@ -2168,10 +2171,12 @@ double pretrain_to_reference_wf(Wavefunction& wf,
     }
   }
   double log_c = init_diffs.empty() ? 0.0 : exact_quantile(init_diffs, 0.5);
-  if (!std::isfinite(log_c)) log_c = 0.0;
+  if (!std::isfinite(log_c))
+    log_c = 0.0;
 
   std::vector<double> params(np, 0.0);
-  if (np > 0) wf.get_params(params.data());
+  if (np > 0)
+    wf.get_params(params.data());
 
   // Adam state for `(params[0..np-1], log_c)`
   std::vector<double> adam_m(np + 1, 0.0);
@@ -2245,7 +2250,8 @@ double pretrain_to_reference_wf(Wavefunction& wf,
     double grad_log_c = 0.0;
 
     for (std::size_t m = 0; m < bsz; ++m) {
-      if (!fin[m]) continue;
+      if (!fin[m])
+        continue;
       const double sm = s_psi[m] * target_cache.signs[batch_idx[m]];
       const double d_sh = diff_la[m] - log_c;
       const auto [ae_val, ae_der] = asinh_exp_val_and_deriv(d_sh);
@@ -2256,8 +2262,7 @@ double pretrain_to_reference_wf(Wavefunction& wf,
       const double z = diff_la[m] - shift;
       if (z > -80.0 && z <= 0.0) {
         const double dloss_du =
-            -(u_mean / (static_cast<double>(bsz) * denom_cs * denom_cs)) *
-            (denom_cs - u_mean * u[m]);
+            -(u_mean / (static_cast<double>(bsz) * denom_cs * denom_cs)) * (denom_cs - u_mean * u[m]);
         g_fid = dloss_du * u[m];
       }
       dl_dla[m] = g_asinh + g_fid;
@@ -2282,13 +2287,15 @@ double pretrain_to_reference_wf(Wavefunction& wf,
       }
       gnorm_sq += grad_p[i] * grad_p[i];
     }
-    if (!all_fin) continue;  // NaN-safe rollback: skip corrupted batch
+    if (!all_fin)
+      continue;  // NaN-safe rollback: skip corrupted batch
 
     if (max_grad_norm > 0.0) {
       const double gnorm = std::sqrt(gnorm_sq);
       if (gnorm > max_grad_norm) {
         const double sc = max_grad_norm / gnorm;
-        for (double& g : grad_p) g *= sc;
+        for (double& g : grad_p)
+          g *= sc;
         grad_log_c *= sc;
       }
     }
@@ -2326,22 +2333,19 @@ double pretrain_to_reference_wf(Wavefunction& wf,
 BasisAnchorEvaluator::BasisAnchorEvaluator(RealLocalEnergyFn local_energy_fn,
                                            std::vector<AnchorSpec> anchors,
                                            BasisAnchoredLossConfig cfg)
-    : local_energy_fn_(std::move(local_energy_fn)),
-      anchors_(std::move(anchors)),
-      cfg_(std::move(cfg)) {}
+    : local_energy_fn_(std::move(local_energy_fn)), anchors_(std::move(anchors)), cfg_(std::move(cfg)) {}
 
-BasisAnchoredAuxData BasisAnchorEvaluator::evaluate(
-    const Wavefunction& wf,
-    core::ConstMatrixView walkers_b_x_d,
-    std::uint64_t base_seed,
-    std::uint64_t step_idx,
-    double* grad_params_out,
-    KfacBlockAccumulator* kfac_acc,
-    core::MatrixView<double> O_bar_out,
-    double* eps_bar_out,
-    double* mu_O_out,
-    const double* smc_weights,
-    core::ThreadArenaPool& pool) const {
+BasisAnchoredAuxData BasisAnchorEvaluator::evaluate(const Wavefunction& wf,
+                                                    core::ConstMatrixView walkers_b_x_d,
+                                                    std::uint64_t base_seed,
+                                                    std::uint64_t step_idx,
+                                                    double* grad_params_out,
+                                                    KfacBlockAccumulator* kfac_acc,
+                                                    core::MatrixView<double> O_bar_out,
+                                                    double* eps_bar_out,
+                                                    double* mu_O_out,
+                                                    const double* smc_weights,
+                                                    core::ThreadArenaPool& pool) const {
   const std::size_t B = walkers_b_x_d.rows();
   const std::size_t k_anc = anchors_.size();
   const std::size_t n_symm = cfg_.symmetry_config.has_value() ? cfg_.symmetry_config->n_ops() : 0;
@@ -2356,7 +2360,8 @@ BasisAnchoredAuxData BasisAnchorEvaluator::evaluate(
   aux.symm_err.assign(n_symm, 0.0);
   aux.symm_var.assign(n_symm, 0.0);
   aux.symm_target_msd.assign(n_symm, 0.0);
-  if (B == 0) return aux;
+  if (B == 0)
+    return aux;
   aux.local_energy.resize({B}, true);
   aux.local_fidelities.resize({B, k_anc}, true);
   aux.local_symm_ratios.resize({B, n_symm}, true);
@@ -2426,16 +2431,16 @@ BasisAnchoredAuxData BasisAnchorEvaluator::evaluate(
           const std::size_t idx = sub_idx[m];
           core::ConstMatrixView r(cache.positions.data() + idx * D, ne, ndim);
           const PsiVal pv = wf.eval_log_psi(r, arena);
-          if (pv.sign_or_phase != 0.0 && cache.signs[idx] != 0.0 &&
-              std::isfinite(pv.log_abs) && std::isfinite(cache.log_abs_phi[idx])) {
+          if (pv.sign_or_phase != 0.0 && cache.signs[idx] != 0.0 && std::isfinite(pv.log_abs) &&
+              std::isfinite(cache.log_abs_phi[idx])) {
             s_r2[m] = pv.sign_or_phase * cache.signs[idx];
             la_r2[m] = pv.log_abs - cache.log_abs_phi[idx];
           }
         },
         pool);
 
-    const auto [s_aj, la_aj] = detail::clipped_signed_logmeanexp(
-        s_r2.data(), la_r2.data(), m_sub, cfg_.clip_overlap, cfg_.clip_from_median);
+    const auto [s_aj, la_aj] =
+        detail::clipped_signed_logmeanexp(s_r2.data(), la_r2.data(), m_sub, cfg_.clip_overlap, cfg_.clip_from_median);
 
     double fid_j = 0.0;
     for (std::size_t n = 0; n < B; ++n) {
@@ -2507,7 +2512,8 @@ BasisAnchoredAuxData BasisAnchorEvaluator::evaluate(
       const double c_g = symm_targets[g];
       double mean_g = 0.0;
       for (std::size_t n = 0; n < B; ++n) {
-        if (!fin_mask[n]) o_eff[n] = c_g;
+        if (!fin_mask[n])
+          o_eff[n] = c_g;
         aux.local_symm_ratios(n, g) = o_eff[n];
         mean_g += (has_smc ? p_norm[n] : inv_b) * o_eff[n];
       }
@@ -2526,8 +2532,8 @@ BasisAnchoredAuxData BasisAnchorEvaluator::evaluate(
       aux.symm_target_msd[g] = msd_g;
     }
 
-    resolve_effective_symm_weights_pg(aux.symm_mean, symm_targets, base_wm, base_wv,
-                                      scfg.equalize_residuals, symm_w_mean_eff, symm_w_var_eff);
+    resolve_effective_symm_weights_pg(aux.symm_mean, symm_targets, base_wm, base_wv, scfg.equalize_residuals,
+                                      symm_w_mean_eff, symm_w_var_eff);
     double sloss = 0.0;
     for (std::size_t g = 0; g < n_symm; ++g) {
       const double dm = aux.symm_mean[g] - symm_targets[g];
@@ -2541,26 +2547,28 @@ BasisAnchoredAuxData BasisAnchorEvaluator::evaluate(
   // 3. Clip `E_L` and each `P_j`, merge live symmetry `(d_all - c_all)`, and run ONE reverse-mode VJP on `|psi|^2`!
   std::vector<double> e_diff(B, 0.0);
   if (cfg_.clip_local_energy > 0.0) {
-    aux.clipped_energy = clip_local_values(
-        aux.local_energy.data(), B, mean_e, cfg_.clip_local_energy,
-        cfg_.clip_from_median, cfg_.center_at_clipped_energy, e_diff.data(), w_ptr);
+    aux.clipped_energy = clip_local_values(aux.local_energy.data(), B, mean_e, cfg_.clip_local_energy,
+                                           cfg_.clip_from_median, cfg_.center_at_clipped_energy, e_diff.data(), w_ptr);
   } else {
     aux.clipped_energy = mean_e;
-    for (std::size_t n = 0; n < B; ++n) e_diff[n] = aux.local_energy[n] - mean_e;
+    for (std::size_t n = 0; n < B; ++n)
+      e_diff[n] = aux.local_energy[n] - mean_e;
   }
 
   std::vector<double> total_diff = e_diff;
   std::vector<double> col_p(B, 0.0);
   std::vector<double> p_diff(B, 0.0);
   for (std::size_t j = 0; j < k_anc; ++j) {
-    if (anchors_[j].penalty_lambda == 0.0) continue;
-    for (std::size_t n = 0; n < B; ++n) col_p[n] = aux.local_fidelities(n, j);
+    if (anchors_[j].penalty_lambda == 0.0)
+      continue;
+    for (std::size_t n = 0; n < B; ++n)
+      col_p[n] = aux.local_fidelities(n, j);
     if (cfg_.clip_overlap > 0.0) {
-      clip_local_values(col_p.data(), B, aux.fidelities[j], cfg_.clip_overlap,
-                        cfg_.clip_from_median, /*center_at_clipped_value=*/true,
-                        p_diff.data(), w_ptr, /*use_p95_cap=*/true);
+      clip_local_values(col_p.data(), B, aux.fidelities[j], cfg_.clip_overlap, cfg_.clip_from_median,
+                        /*center_at_clipped_value=*/true, p_diff.data(), w_ptr, /*use_p95_cap=*/true);
     } else {
-      for (std::size_t n = 0; n < B; ++n) p_diff[n] = col_p[n] - aux.fidelities[j];
+      for (std::size_t n = 0; n < B; ++n)
+        p_diff[n] = col_p[n] - aux.fidelities[j];
     }
     const double lam = anchors_[j].penalty_lambda;
     for (std::size_t n = 0; n < B; ++n) {
@@ -2573,7 +2581,8 @@ BasisAnchoredAuxData BasisAnchorEvaluator::evaluate(
     for (std::size_t g = 0; g < n_symm; ++g) {
       const double wm = symm_w_mean_eff[g];
       const double wv = symm_w_var_eff[g];
-      if (wm <= 0.0 && wv <= 0.0) continue;
+      if (wm <= 0.0 && wv <= 0.0)
+        continue;
       const double c_g = symm_targets[g];
       const double mean_g = aux.symm_mean[g];
       const double msd_g = aux.symm_target_msd[g];
@@ -2633,15 +2642,16 @@ BasisAnchoredAuxData BasisAnchorEvaluator::evaluate(
     if (n_symm > 0 && P > 0) {
       core::Tensor<double> O_rot({B, P}, false);
       for (std::size_t g = 0; g < n_symm; ++g) {
-        if (symm_w_mean_eff[g] <= 0.0 && symm_w_var_eff[g] <= 0.0) continue;
+        if (symm_w_mean_eff[g] <= 0.0 && symm_w_var_eff[g] <= 0.0)
+          continue;
         core::parallel_for_walkers(
             B, base_seed ^ 0x5EBULL, step_idx * 19ULL + g,
             [&](std::size_t n, core::Arena& arena, core::PCG64&) {
               core::ArenaScope scope(arena);
               double* rg = arena.alloc<double>(D);
               transform_walker_coords_pg(walkers_b_x_d.row_ptr(n), ne, symm_mats[g], symm_origs[g], rg);
-              wf.eval_param_grad(core::ConstMatrixView(rg, ne, 3),
-                                 O_rot.matrix_view().row_ptr(n), nullptr, arena, /*kfac_acc=*/nullptr);
+              wf.eval_param_grad(core::ConstMatrixView(rg, ne, 3), O_rot.matrix_view().row_ptr(n), nullptr, arena,
+                                 /*kfac_acc=*/nullptr);
             },
             pool);
         for (std::size_t n = 0; n < B; ++n) {
@@ -2658,7 +2668,8 @@ BasisAnchoredAuxData BasisAnchorEvaluator::evaluate(
     std::vector<double> mu_vec(P, 0.0);
     for (std::size_t n = 0; n < B; ++n) {
       const double pn = has_smc ? p_norm[n] : inv_b;
-      if (P > 0) core::linalg::axpy(P, pn, O_mat.row_ptr(n), mu_vec.data());
+      if (P > 0)
+        core::linalg::axpy(P, pn, O_mat.row_ptr(n), mu_vec.data());
     }
     if (mu_O_out != nullptr && P > 0) {
       std::memcpy(mu_O_out, mu_vec.data(), P * sizeof(double));
@@ -2724,10 +2735,12 @@ double calibrate_guiding_log_w(const Wavefunction& psi_wf,
   std::vector<double> pooled;
   pooled.reserve(n_psi + n_phi);
   for (double d : diffs_1) {
-    if (std::isfinite(d)) pooled.push_back(d);
+    if (std::isfinite(d))
+      pooled.push_back(d);
   }
   for (double d : diffs_2) {
-    if (std::isfinite(d)) pooled.push_back(d);
+    if (std::isfinite(d))
+      pooled.push_back(d);
   }
   const double med = pooled.empty() ? 0.0 : exact_quantile(pooled, 0.5);
   return std::log(std::max(relative_weight, 1.0e-12)) + 2.0 * med;
@@ -2750,9 +2763,8 @@ PostConvergenceReport evaluate_post_convergence_diagnostics(
   const std::size_t ndim = static_cast<std::size_t>(wf.system().ndim);
   const std::size_t D = ne * ndim;
 
-  auto [e_pos_3d, e_acc] = sample_wavefunction_chain(
-      wf, n_energy_samples, psi_walkers_b_x_d, seed ^ 0xE11ULL,
-      burn_in_steps / 2, thin_steps, step_size, pool);
+  auto [e_pos_3d, e_acc] = sample_wavefunction_chain(wf, n_energy_samples, psi_walkers_b_x_d, seed ^ 0xE11ULL,
+                                                     burn_in_steps / 2, thin_steps, step_size, pool);
   (void)e_acc;
 
   std::vector<double> el_s(n_energy_samples, 0.0);
@@ -2774,8 +2786,7 @@ PostConvergenceReport evaluate_post_convergence_diagnostics(
   const core::ConstMatrixView e_flat(e_pos_3d.data(), n_energy_samples, D);
   rep.rydberg_extent = evaluate_rydberg_extent_stats(wf.system(), e_flat);
   if (symmetry_config.has_value() && symmetry_config->n_ops() > 0) {
-    rep.symmetry_report =
-        evaluate_point_group_symmetry_diagnostics(wf, e_flat, *symmetry_config, 32, pool);
+    rep.symmetry_report = evaluate_point_group_symmetry_diagnostics(wf, e_flat, *symmetry_config, 32, pool);
   }
   const double e_star = rep.final_energy.value;
 
@@ -2785,8 +2796,7 @@ PostConvergenceReport evaluate_post_convergence_diagnostics(
 
   for (std::size_t j = 0; j < anchors.size(); ++j) {
     const AnchorSpec& anc = anchors[j];
-    const double log_w =
-        calibrate_guiding_log_w(wf, *anc.phi_wf, psi_walkers_b_x_d, anc.cache, 1.0, pool);
+    const double log_w = calibrate_guiding_log_w(wf, *anc.phi_wf, psi_walkers_b_x_d, anc.cache, 1.0, pool);
     GuidingWavefunction guide_wf(wf, *anc.phi_wf, log_w);
 
     // Build stratified 50/50 initial walkers from `|psi|^2` and `|Phi_j|^2`
@@ -2794,20 +2804,19 @@ PostConvergenceReport evaluate_post_convergence_diagnostics(
     const std::size_t n_w2 = std::min<std::size_t>(n_w1, anc.cache.signs.size());
     core::Tensor<double> init_g({n_w1 + n_w2, D}, false);
     for (std::size_t w = 0; w < n_w1; ++w) {
-      std::memcpy(init_g.matrix_view().row_ptr(w),
-                  psi_walkers_b_x_d.row_ptr(w % psi_walkers_b_x_d.rows()), D * sizeof(double));
+      std::memcpy(init_g.matrix_view().row_ptr(w), psi_walkers_b_x_d.row_ptr(w % psi_walkers_b_x_d.rows()),
+                  D * sizeof(double));
     }
     for (std::size_t w = 0; w < n_w2; ++w) {
-      std::memcpy(init_g.matrix_view().row_ptr(n_w1 + w),
-                  anc.cache.positions.data() + w * D, D * sizeof(double));
+      std::memcpy(init_g.matrix_view().row_ptr(n_w1 + w), anc.cache.positions.data() + w * D, D * sizeof(double));
     }
 
-    auto [g1_3d, acc1] = sample_wavefunction_chain(
-        guide_wf, n_guide_samples, init_g.matrix_view(), seed ^ (0x901ULL + 2 * j),
-        burn_in_steps, thin_steps, step_size, pool);
-    auto [g2_3d, acc2] = sample_wavefunction_chain(
-        guide_wf, n_guide_samples, init_g.matrix_view(), seed ^ (0x902ULL + 2 * j),
-        burn_in_steps, thin_steps, step_size, pool);
+    auto [g1_3d, acc1] =
+        sample_wavefunction_chain(guide_wf, n_guide_samples, init_g.matrix_view(), seed ^ (0x901ULL + 2 * j),
+                                  burn_in_steps, thin_steps, step_size, pool);
+    auto [g2_3d, acc2] =
+        sample_wavefunction_chain(guide_wf, n_guide_samples, init_g.matrix_view(), seed ^ (0x902ULL + 2 * j),
+                                  burn_in_steps, thin_steps, step_size, pool);
     (void)acc1;
     (void)acc2;
 
@@ -2819,9 +2828,8 @@ PostConvergenceReport evaluate_post_convergence_diagnostics(
     diag.penalty_lambda = anc.penalty_lambda;
     diag.guiding_log_w = log_w;
     diag.overlap = estimate_guided_overlap_and_fidelity(wf, *anc.phi_wf, g1_flat, g2_flat, log_w, 32, pool);
-    diag.multiplier = estimate_guided_multiplier_squared(
-        wf, *anc.phi_wf, local_energy_fn, g1_flat, g2_flat, e_star, log_w,
-        seed ^ (0x999ULL + j), 32, pool);
+    diag.multiplier = estimate_guided_multiplier_squared(wf, *anc.phi_wf, local_energy_fn, g1_flat, g2_flat, e_star,
+                                                         log_w, seed ^ (0x999ULL + j), 32, pool);
 
     if (anc.ref_energy.has_value()) {
       const double denom = e_star - *anc.ref_energy;
@@ -2852,4 +2860,3 @@ PostConvergenceReport evaluate_post_convergence_diagnostics(
 }
 
 }  // namespace ferminet::vmc
-

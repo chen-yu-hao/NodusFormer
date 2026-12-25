@@ -216,15 +216,13 @@ struct ExtractedHamTables {
 };
 
 ExtractedHamTables* make_extracted_from_sys(const SystemSpec& sys);
-ExtractedHamTables* make_extracted_from_opts(const SystemSpec& sys,
-                                             const ham::HamiltonianOptions& opts);
+ExtractedHamTables* make_extracted_from_opts(const SystemSpec& sys, const ham::HamiltonianOptions& opts);
 ExtractedHamTables* make_extracted_from_pp(const SystemSpec& sys,
                                            const ham::PPOptions& pp_opts,
                                            const std::string& pp_type,
                                            const std::vector<std::string>& pp_symbols);
 ExtractedHamTables* make_extracted_from_eval(const ham::LocalEnergyEvaluator& cpu_eval);
 void free_extracted_tables(ExtractedHamTables* p) noexcept;
-void update_erased_cpu_eval_fde(std::shared_ptr<void>& cpu_eval_erased,
-                                const ham::FDEPotentialSpec& spec);
+void update_erased_cpu_eval_fde(std::shared_ptr<void>& cpu_eval_erased, const ham::FDEPotentialSpec& spec);
 
 }  // namespace ferminet::cuda::detail

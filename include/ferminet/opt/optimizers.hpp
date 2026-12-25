@@ -63,19 +63,19 @@ struct OptimizerStepStats {
 ///   #R3. SNR-2Way-TR (two-way fast/slow dual-EMA damping + directional-SNR & OOS trust region)
 struct Round2OptConfig {
   // #R1: History-EK-SPRING + Rank-1 Mean-Score Gauge Lock
-  int history_len = 0;                ///< 0 = off; >= 1 enables sliding-window History-EK-SPRING
-  double history_gamma = 0.80;        ///< Geometric per-step decay gamma in (0, 1]
-  double history_sigma_fs = 0.12;     ///< Cumulative FS travel decay scale sigma_FS > 0
-  double gauge_weight = 0.0;          ///< Rank-1 mean-score gauge lock weight gamma_gauge (>= 0; 0 = off)
+  int history_len = 0;             ///< 0 = off; >= 1 enables sliding-window History-EK-SPRING
+  double history_gamma = 0.80;     ///< Geometric per-step decay gamma in (0, 1]
+  double history_sigma_fs = 0.12;  ///< Cumulative FS travel decay scale sigma_FS > 0
+  double gauge_weight = 0.0;       ///< Rank-1 mean-score gauge lock weight gamma_gauge (>= 0; 0 = off)
 
   // #R2: Zero-Extra-Eval Multi-Rung Parallel Tempering + Inverse-Variance Stratified Born
-  int pt_rungs = 0;                   ///< <= 1 disables PT-Tempering; >= 2 splits B into L geometric rungs
-  double pt_gamma_init = 0.90;        ///< Initial geometric rung ratio alpha_l = 2 * gamma^l
-  double pt_gamma_min = 0.70;         ///< Minimum adaptive gamma_pt
-  double pt_target_swap = 0.40;       ///< Target adjacent-rung swap acceptance A_swap^*
-  double pt_ctrl_gain = 0.05;         ///< Feedback controller gain on gamma_pt
-  double pt_anneal_frac = 0.85;       ///< Fraction of horizon before annealing gamma_pt -> 1.0
-  double pt_logw_clip = 6.0;          ///< Median-relative upper log-weight clip on hot rungs (<= 0 disables)
+  int pt_rungs = 0;              ///< <= 1 disables PT-Tempering; >= 2 splits B into L geometric rungs
+  double pt_gamma_init = 0.90;   ///< Initial geometric rung ratio alpha_l = 2 * gamma^l
+  double pt_gamma_min = 0.70;    ///< Minimum adaptive gamma_pt
+  double pt_target_swap = 0.40;  ///< Target adjacent-rung swap acceptance A_swap^*
+  double pt_ctrl_gain = 0.05;    ///< Feedback controller gain on gamma_pt
+  double pt_anneal_frac = 0.85;  ///< Fraction of horizon before annealing gamma_pt -> 1.0
+  double pt_logw_clip = 6.0;     ///< Median-relative upper log-weight clip on hot rungs (<= 0 disables)
 
   // #R3: Two-Way Dual-EMA Damping + Directional-SNR Adaptive Trust Region (SNR-2Way-TR)
   bool two_way_damping = false;       ///< Enable two-way fast/slow dual-EMA damping
@@ -93,9 +93,7 @@ struct Round2OptConfig {
 
   bool history_active() const noexcept { return history_len > 0 || gauge_weight > 0.0; }
   bool pt_active() const noexcept { return pt_rungs >= 2; }
-  bool any_enabled() const noexcept {
-    return history_active() || pt_active() || two_way_damping || snr_trust_region;
-  }
+  bool any_enabled() const noexcept { return history_active() || pt_active() || two_way_damping || snr_trust_region; }
 };
 
 /// Persistent state for #R3 Two-Way Dual-EMA Damping & Directional-SNR Adaptive Trust Region.
@@ -121,9 +119,9 @@ struct Round2AdaptiveState {
 struct RobustOptConfig {
   // #1. PS-Clip / Huber-IRLS Joint Score+Energy Robust Weighting
   bool ps_clip = false;
-  double ps_clip_c_o = 5.0;          ///< Score threshold multiplier on 1.4826*MAD(s)
-  double ps_clip_c_e = 5.0;          ///< Energy threshold multiplier on TV(E_L)
-  double ps_clip_ess_min = 0.85;     ///< Minimum ESS(p_tilde)/B safeguard (raise c_O if lower)
+  double ps_clip_c_o = 5.0;       ///< Score threshold multiplier on 1.4826*MAD(s)
+  double ps_clip_c_e = 5.0;       ///< Energy threshold multiplier on TV(E_L)
+  double ps_clip_ess_min = 0.85;  ///< Minimum ESS(p_tilde)/B safeguard (raise c_O if lower)
 
   // #3a. Multi-Shift LOO/GCV Spectral Filtering (MS-SR)
   bool ms_sr = false;
@@ -133,32 +131,30 @@ struct RobustOptConfig {
 
   // #3b. PRIME-SR Adaptive Momentum
   bool prime_momentum = false;
-  double prime_c0 = 0.25;            ///< Effective-dimension weight c_0 in [0.1, 0.5]
-  double prime_mu_max = 0.985;       ///< Maximum adaptive momentum mu_max
-  double prime_beta = 0.20;          ///< EMA smoothing rate beta_mu
-  double prime_restart_cos = -0.10;  ///< Cosine alignment threshold triggering FS momentum restart
-  double prime_restart_factor = 0.25;///< Momentum decay factor on FS momentum restart
+  double prime_c0 = 0.25;              ///< Effective-dimension weight c_0 in [0.1, 0.5]
+  double prime_mu_max = 0.985;         ///< Maximum adaptive momentum mu_max
+  double prime_beta = 0.20;            ///< EMA smoothing rate beta_mu
+  double prime_restart_cos = -0.10;    ///< Cosine alignment threshold triggering FS momentum restart
+  double prime_restart_factor = 0.25;  ///< Momentum decay factor on FS momentum restart
 
   // #4a. Fubini-Study Preconditioned Langevin Noise (FS-SGLD)
   bool fs_sgld = false;
-  double fs_sgld_sigma0 = 0.35;      ///< Initial FS noise radius fraction of sqrt(nc_t)
-  double fs_sgld_max_radius = 0.03;  ///< Hard safeguard cap on sigma_FS(t)*sqrt(nc_t) (<=0 disables)
-  double fs_sgld_polish_frac = 0.30; ///< Final noiseless polish fraction (when sgdr_cycles <= 1)
+  double fs_sgld_sigma0 = 0.35;                ///< Initial FS noise radius fraction of sqrt(nc_t)
+  double fs_sgld_max_radius = 0.03;            ///< Hard safeguard cap on sigma_FS(t)*sqrt(nc_t) (<=0 disables)
+  double fs_sgld_polish_frac = 0.30;           ///< Final noiseless polish fraction (when sgdr_cycles <= 1)
   std::uint64_t fs_sgld_seed = 0x561D0001ULL;  ///< Base RNG seed for FS-SGLD noise draws
 
   // #4b. Cyclical SGDR Warm-Restart Basin Hopping
-  int sgdr_cycles = 0;               ///< <= 1 disables cyclical SGDR; >= 2 enables M_cyc cosine cycles
-  double sgdr_cycle_mult = 1.5;      ///< Geometric cycle-length growth factor (>= 1.0)
-  double sgdr_lr_min_ratio = 0.10;   ///< Minimum cosine LR ratio at cycle end in [0, 1]
-  bool sgdr_reset_velocity = true;   ///< Reset optimizer velocity/momentum buffer at cycle starts
-  bool sgdr_best_restore = true;     ///< Track best-basin EMA energy and restore if cycle worsened
-  double sgdr_ema_alpha = 0.10;      ///< Running EMA smoothing for per-cycle basin energy tracking
-  int sgdr_eval_warmup = 5;          ///< Minimum steps in cycle before recording best basin
-  std::int64_t total_iterations = 0; ///< Schedule horizon (<=0 uses optim.iterations / run steps)
+  int sgdr_cycles = 0;                ///< <= 1 disables cyclical SGDR; >= 2 enables M_cyc cosine cycles
+  double sgdr_cycle_mult = 1.5;       ///< Geometric cycle-length growth factor (>= 1.0)
+  double sgdr_lr_min_ratio = 0.10;    ///< Minimum cosine LR ratio at cycle end in [0, 1]
+  bool sgdr_reset_velocity = true;    ///< Reset optimizer velocity/momentum buffer at cycle starts
+  bool sgdr_best_restore = true;      ///< Track best-basin EMA energy and restore if cycle worsened
+  double sgdr_ema_alpha = 0.10;       ///< Running EMA smoothing for per-cycle basin energy tracking
+  int sgdr_eval_warmup = 5;           ///< Minimum steps in cycle before recording best basin
+  std::int64_t total_iterations = 0;  ///< Schedule horizon (<=0 uses optim.iterations / run steps)
 
-  bool any_enabled() const noexcept {
-    return ps_clip || ms_sr || prime_momentum || fs_sgld || (sgdr_cycles >= 2);
-  }
+  bool any_enabled() const noexcept { return ps_clip || ms_sr || prime_momentum || fs_sgld || (sgdr_cycles >= 2); }
 };
 
 struct SgdrScheduleInfo {
@@ -177,18 +173,15 @@ inline SgdrScheduleInfo eval_sgdr_schedule(std::int64_t step,
                                            const RobustOptConfig& rcfg) noexcept {
   constexpr double kPi = 3.141592653589793238462643383279502884;
   SgdrScheduleInfo info{};
-  const std::int64_t T = (total_iters > 0)
-                             ? total_iters
-                             : ((rcfg.total_iterations > 0) ? rcfg.total_iterations : 1000);
+  const std::int64_t T = (total_iters > 0) ? total_iters : ((rcfg.total_iterations > 0) ? rcfg.total_iterations : 1000);
   const std::int64_t t = (step < 0) ? 0 : step;
 
   if (rcfg.sgdr_cycles >= 2) {
     const int M = rcfg.sgdr_cycles;
     info.num_cycles = M;
     const double mult = (rcfg.sgdr_cycle_mult >= 1.0) ? rcfg.sgdr_cycle_mult : 1.0;
-    const double lr_min = (rcfg.sgdr_lr_min_ratio < 0.0)
-                              ? 0.0
-                              : ((rcfg.sgdr_lr_min_ratio > 1.0) ? 1.0 : rcfg.sgdr_lr_min_ratio);
+    const double lr_min =
+        (rcfg.sgdr_lr_min_ratio < 0.0) ? 0.0 : ((rcfg.sgdr_lr_min_ratio > 1.0) ? 1.0 : rcfg.sgdr_lr_min_ratio);
 
     double total_w = 0.0;
     double w_cur = 1.0;
@@ -210,15 +203,20 @@ inline SgdrScheduleInfo eval_sgdr_schedule(std::int64_t step,
     for (int c = 0; c < M; ++c) {
       cum_w += w_cur;
       w_cur *= mult_eff;
-      std::int64_t next_b = (c == M - 1) ? T : static_cast<std::int64_t>(std::llround(static_cast<double>(T) * (cum_w / total_w)));
+      std::int64_t next_b =
+          (c == M - 1) ? T : static_cast<std::int64_t>(std::llround(static_cast<double>(T) * (cum_w / total_w)));
       if (T >= M) {
         const std::int64_t min_next = prev_b + 1;
         const std::int64_t max_next = T - static_cast<std::int64_t>(M - 1 - c);
-        if (next_b < min_next) next_b = min_next;
-        if (next_b > max_next) next_b = max_next;
+        if (next_b < min_next)
+          next_b = min_next;
+        if (next_b > max_next)
+          next_b = max_next;
       } else {
-        if (next_b < prev_b) next_b = prev_b;
-        if (next_b > T) next_b = T;
+        if (next_b < prev_b)
+          next_b = prev_b;
+        if (next_b > T)
+          next_b = T;
       }
       if (t < next_b || c == M - 1) {
         found_c = c;
@@ -252,9 +250,8 @@ inline SgdrScheduleInfo eval_sgdr_schedule(std::int64_t step,
   info.num_cycles = 1;
   info.lr_mult = 1.0;
   if (rcfg.fs_sgld && rcfg.fs_sgld_sigma0 > 0.0) {
-    const double pf = (rcfg.fs_sgld_polish_frac < 0.0)
-                          ? 0.0
-                          : ((rcfg.fs_sgld_polish_frac > 1.0) ? 1.0 : rcfg.fs_sgld_polish_frac);
+    const double pf =
+        (rcfg.fs_sgld_polish_frac < 0.0) ? 0.0 : ((rcfg.fs_sgld_polish_frac > 1.0) ? 1.0 : rcfg.fs_sgld_polish_frac);
     const std::int64_t t_noise = static_cast<std::int64_t>(std::floor((1.0 - pf) * static_cast<double>(T)));
     if (t_noise > 0 && t < t_noise) {
       const double tau = (t_noise > 1) ? (static_cast<double>(t) / static_cast<double>(t_noise - 1)) : 0.0;
@@ -385,8 +382,7 @@ struct LambConfig {
 
 class LambOptimizer final : public Optimizer {
  public:
-  explicit LambOptimizer(LambConfig cfg = {},
-                         std::vector<ParamBlockMeta> blocks = {})
+  explicit LambOptimizer(LambConfig cfg = {}, std::vector<ParamBlockMeta> blocks = {})
       : cfg_(cfg), blocks_(std::move(blocks)) {}
 
   const char* name() const noexcept override { return "lamb"; }
@@ -495,9 +491,7 @@ class KfacCurvatureEstimator final : public KfacBlockAccumulator {
   /// Normalize accumulated batch statistics by `num_walkers` and update `WeightedMovingAverage`
   /// factors with `cov_ema_decay` (`ema_old = cov_ema_decay`, `ema_new = 1.0`).
   /// When `center_diag == true`, subtracts `2 * |E[O_i]|^2` on Diagonal/ScaleShift blocks (`2 * Var(O_i)`).
-  void finalize_batch_and_update_ema(std::size_t num_walkers,
-                                     double cov_ema_decay,
-                                     bool center_diag = false);
+  void finalize_batch_and_update_ema(std::size_t num_walkers, double cov_ema_decay, bool center_diag = false);
 
   bool has_centered_diag() const noexcept { return has_centered_diag_; }
 
@@ -520,9 +514,7 @@ class KfacCurvatureEstimator final : public KfacBlockAccumulator {
 
   /// Apply damped forward operator `(F_KFAC + identity_weight * I) * vec_in` -> `fv_out[0..P-1]`
   /// (exact `power = +1` block curvature multiply used by K-SPRING `feff` trust-region metric).
-  void apply_damped_forward(const double* vec_in,
-                            double* fv_out,
-                            double identity_weight) const;
+  void apply_damped_forward(const double* vec_in, double* fv_out, double identity_weight) const;
 
   // --- EKFAC Kronecker Eigenbasis Operations (`ekspring.py` Traps A & B) ---
 
@@ -553,7 +545,8 @@ class KfacCurvatureEstimator final : public KfacBlockAccumulator {
                                 double* m_cross_out,
                                 bool use_centered_ratios = false) const;
 
-  /// Calibrate raw EKFAC diagonal `ekfac_hat` against `kfac_diag` (`TraceMatched` | `FloorKfac` | `Raw` | `CenteredShrink`).
+  /// Calibrate raw EKFAC diagonal `ekfac_hat` against `kfac_diag` (`TraceMatched` | `FloorKfac` | `Raw` |
+  /// `CenteredShrink`).
   void calibrate_ekfac_diag(const double* ekfac_hat,
                             const double* kfac_diag,
                             EkfacMode mode,
@@ -564,8 +557,7 @@ class KfacCurvatureEstimator final : public KfacBlockAccumulator {
   void project_to_eigenbasis(const double* v_in, double* u_out) const;
 
   /// Project batch of `M` rows into Kronecker eigenbasis: `U_out = O_in * P_k` (`[M, P]`).
-  void project_batch_to_eigenbasis(core::ConstMatrixView O_in,
-                                   core::MatrixView<double> U_out) const;
+  void project_batch_to_eigenbasis(core::ConstMatrixView O_in, core::MatrixView<double> U_out) const;
 
   /// Lift vector from Kronecker eigenbasis back to parameter space: `v_out = P_k * u_in` (`[P]`).
   void lift_from_eigenbasis(const double* u_in, double* v_out) const;
@@ -598,10 +590,10 @@ class KfacCurvatureEstimator final : public KfacBlockAccumulator {
     ParamBlockMeta meta;
     std::vector<SubKroneckerState> kron;  ///< Size 1 for Dense/RepeatedDense, `N_atom` for QmcBlockedDense
     WeightedMovingAverage ema_diag;
-    core::Tensor<double> batch_diag_sq;   ///< `sum_b 2 * (dw_re^2 + dw_im^2)`
-    core::Tensor<double> batch_sum_re;    ///< `sum_b dw_re` (for `KfacJaxNaive`)
-    core::Tensor<double> batch_sum_im;    ///< `sum_b dw_im` (for `KfacJaxNaive`)
-    std::vector<double> inv_diag;         ///< `1 / (D + id_weight)`
+    core::Tensor<double> batch_diag_sq;  ///< `sum_b 2 * (dw_re^2 + dw_im^2)`
+    core::Tensor<double> batch_sum_re;   ///< `sum_b dw_re` (for `KfacJaxNaive`)
+    core::Tensor<double> batch_sum_im;   ///< `sum_b dw_im` (for `KfacJaxNaive`)
+    std::vector<double> inv_diag;        ///< `1 / (D + id_weight)`
   };
 
   std::size_t num_params_ = 0;
@@ -634,9 +626,7 @@ struct KfacConfig {
 
 class KfacOptimizer final : public Optimizer {
  public:
-  KfacOptimizer(KfacConfig cfg,
-                const std::vector<ParamBlockMeta>& blocks,
-                std::size_t num_params);
+  KfacOptimizer(KfacConfig cfg, const std::vector<ParamBlockMeta>& blocks, std::size_t num_params);
 
   const char* name() const noexcept override { return "kfac"; }
   bool uses_wavefunction() const noexcept override { return true; }
@@ -653,9 +643,8 @@ class KfacOptimizer final : public Optimizer {
                                             const double* local_energy_re,
                                             const double* local_energy_im,
                                             const OptimizerWavefunctionContext& ctx) override {
-    return step_wavefunction(wf, positions, local_energy_re, local_energy_im,
-                             ctx.clip_local_energy, ctx.clip_from_median,
-                             ctx.center_at_clipped_energy, ctx.num_threads, ctx.smc_weights);
+    return step_wavefunction(wf, positions, local_energy_re, local_energy_im, ctx.clip_local_energy,
+                             ctx.clip_from_median, ctx.center_at_clipped_energy, ctx.num_threads, ctx.smc_weights);
   }
 
   KfacCurvatureEstimator& estimator() noexcept { return estimator_; }
@@ -740,9 +729,7 @@ struct SpringState {
   double prime_mu = -1.0;               ///< Persistent PRIME-SR adaptive momentum (`< 0` uninitialized)
   double last_ms_lambda = 0.0;          ///< Last MS-SR effective shift `bar_lambda`
 
-  void init(std::size_t num_params,
-            const double* init_params = nullptr,
-            bool save_anchor = false) {
+  void init(std::size_t num_params, const double* init_params = nullptr, bool save_anchor = false) {
     step = 0;
     phi.assign(num_params, 0.0);
     diag_fisher_ema.assign(num_params, 0.0);
@@ -759,8 +746,7 @@ struct SpringState {
 
 class SpringOptimizer final : public Optimizer {
  public:
-  explicit SpringOptimizer(SpringConfig cfg = {},
-                           std::vector<ParamBlockMeta> blocks = {});
+  explicit SpringOptimizer(SpringConfig cfg = {}, std::vector<ParamBlockMeta> blocks = {});
 
   const char* name() const noexcept override { return "spring"; }
   bool uses_wavefunction() const noexcept override { return true; }
@@ -769,8 +755,8 @@ class SpringOptimizer final : public Optimizer {
                                             const double* local_energy_re,
                                             const double* local_energy_im,
                                             const OptimizerWavefunctionContext& ctx) override {
-    return step_wavefunction(wf, positions, local_energy_re, local_energy_im,
-                             ctx.smc_weights, ctx.rng, ctx.num_threads);
+    return step_wavefunction(wf, positions, local_energy_re, local_energy_im, ctx.smc_weights, ctx.rng,
+                             ctx.num_threads);
   }
 
   void init(std::size_t num_params, const double* init_params = nullptr);
@@ -873,8 +859,7 @@ class KSpringOptimizer final : public Optimizer {
                                             const double* local_energy_re,
                                             const double* local_energy_im,
                                             const OptimizerWavefunctionContext& ctx) override {
-    return step_wavefunction(wf, positions, local_energy_re, local_energy_im,
-                             ctx.num_threads, ctx.smc_weights);
+    return step_wavefunction(wf, positions, local_energy_re, local_energy_im, ctx.num_threads, ctx.smc_weights);
   }
 
   KfacCurvatureEstimator& estimator() noexcept { return estimator_; }
@@ -929,14 +914,17 @@ enum class SubsampleMode {
 enum class MomentumGainMode {
   Calibrated,  ///< `1 - mu_gain = 1 + rho_t * (1 - mu_t)` (unit gain at `sigma=1`, `1 + 1/(rho*(1-mu))` on `ker(A_r)`)
   Ema,         ///< `1 - mu_gain = 1 - mu_t` (`1/rho` on `ker(A_r)`)
-  UnitEma,     ///< `1 - mu_gain = rho_t * (1 - mu_t)` (`s_g = 1 - mu_t`: exact unit gain on `ker(A_r)` & `(1-mu)/(1+mu)` var reduction)
+  UnitEma,  ///< `1 - mu_gain = rho_t * (1 - mu_t)` (`s_g = 1 - mu_t`: exact unit gain on `ker(A_r)` & `(1-mu)/(1+mu)`
+            ///< var reduction)
 };
 
 struct EkSpringConfig {
   LrScheduleConfig lr{0.05, 1.0, 100000.0};
   double step_scale = 1.0;
-  double lr_damping_coscale = 0.0;          ///< EK-SPRING v3 co-scaling exponent `theta`: `eff_lr *= (lam_base/lam_0)^theta` (`0` = off)
-  double damping_noise_floor_scale = 0.0;   ///< Optional batch-/variance-invariant noise floor `c_sigma * sqrt(ref_var / B)` (`0` = off)
+  double lr_damping_coscale =
+      0.0;  ///< EK-SPRING v3 co-scaling exponent `theta`: `eff_lr *= (lam_base/lam_0)^theta` (`0` = off)
+  double damping_noise_floor_scale =
+      0.0;  ///< Optional batch-/variance-invariant noise floor `c_sigma * sqrt(ref_var / B)` (`0` = off)
 
   std::size_t subsample_size = 128;
   SubsampleMode subsample_mode = SubsampleMode::JitteredStratified;
@@ -955,16 +943,18 @@ struct EkSpringConfig {
   bool use_ekfac = true;
 
   bool should_update_cov(std::int64_t t) const noexcept {
-    if (t < std::max(cov_warmup_steps, 0)) return true;
+    if (t < std::max(cov_warmup_steps, 0))
+      return true;
     return (t % std::max(cov_update_every, 1)) == 0;
   }
 
   bool should_update_eig(std::int64_t t) const noexcept {
     const int e = std::max(eig_update_every, 1);
-    if (t == 0 || e <= 1) return true;
+    if (t == 0 || e <= 1)
+      return true;
     // Cold-start logarithmic eigenbasis refresh (skips t=1 to keep sign-flip tests valid).
-    if (t < e && (t == 2 || t == 4 || t == 8 || t == 16 ||
-                  (centered_marginal_kfac && (t == 32 || t == 64 || t == 128)))) {
+    if (t < e &&
+        (t == 2 || t == 4 || t == 8 || t == 16 || (centered_marginal_kfac && (t == 32 || t == 64 || t == 128)))) {
       return true;
     }
     return (t % e) == 0;
@@ -974,12 +964,16 @@ struct EkSpringConfig {
   bool center_diag = false;           ///< Center Diagonal/ScaleShift KFAC stats (`E[2 O^2] - 2 E[O]^2`) when available
   bool use_pi_damping = true;
   double ekfac_ema_decay = 0.95;
-  bool diag_raw_ekfac = false;               ///< Skip uncentered TraceMatched/pi_damping on Diagonal/ScaleShift blocks (unfreezes Jastrow)
-  double envelope_pi_damping_mult = 1.0;     ///< Additive damping multiplier on `envelope*/pi` Diagonal blocks (`1.0` = off)
-  double envelope_sigma_damping_mult = 1.0;  ///< Additive damping multiplier on `envelope*/sigma` Diagonal blocks (`1.0` = off)
-  double det_weights_damping_mult = 1.0;     ///< Additive damping multiplier on `det_log_weights` Diagonal blocks (`1.0` = off)
-  double lowrank_v_damping_mult = 1.0;       ///< Additive damping multiplier on `lowrank_v` Diagonal blocks (`1.0` = off)
-  double det_weights_wd = 0.0;               ///< Optional decoupled L2 decay rate on `det_log_weights` (`0.0` = off)
+  bool diag_raw_ekfac =
+      false;  ///< Skip uncentered TraceMatched/pi_damping on Diagonal/ScaleShift blocks (unfreezes Jastrow)
+  double envelope_pi_damping_mult =
+      1.0;  ///< Additive damping multiplier on `envelope*/pi` Diagonal blocks (`1.0` = off)
+  double envelope_sigma_damping_mult =
+      1.0;  ///< Additive damping multiplier on `envelope*/sigma` Diagonal blocks (`1.0` = off)
+  double det_weights_damping_mult =
+      1.0;  ///< Additive damping multiplier on `det_log_weights` Diagonal blocks (`1.0` = off)
+  double lowrank_v_damping_mult = 1.0;  ///< Additive damping multiplier on `lowrank_v` Diagonal blocks (`1.0` = off)
+  double det_weights_wd = 0.0;          ///< Optional decoupled L2 decay rate on `det_log_weights` (`0.0` = off)
 
   CosineAnnealConfig norm_anneal{1.0e-3, 1.0e-3, 10000};
   TrustRegionMetric trust_region_mode = TrustRegionMetric::HybridKl;
@@ -1003,14 +997,15 @@ struct EkSpringConfig {
   bool use_geodesic = true;
   double geodesic_max_ratio = 0.5;
   std::int64_t geodesic_warmup_steps = 100;
-  bool geodesic_full_batch_vjp = false;    ///< True: full-batch VJP curvature force + exact Ring Woodbury solve
-  std::size_t geodesic_vjp_batch_size = 0; ///< `0` = full batch `B`; `> 0` = capped VJP batch `min(B, N)`
-  bool geodesic_self_curvature = false;    ///< True: 2-pt exact Riemannian self-curvature `D^2[Delta_1, Delta_1]`
-  bool geodesic_compare_tangent = false;   ///< True: strict tangent vs geodesic guard (`defect2` vs `defect1`)
-  double geodesic_min_fs_norm = 0.0;       ///< Lazy skip gate: run RNC only when FS norm `>= min_fs_norm`
-  double geodesic_clip_mad = 5.0;          ///< Robust median+MAD winsorizing on `f2` before VJP (`<=0` disables)
-  double geodesic_damping = 0.0;           ///< Tikhonov geodesic damping `lam_geo` (`w_j = m_j/(m_j+lam_geo)`) suppressing P/B nullspace noise
-  bool geodesic_oos_guard = false;         ///< Evaluate comparative guard & adaptive FS-TR on disjoint OOS walkers
+  bool geodesic_full_batch_vjp = false;     ///< True: full-batch VJP curvature force + exact Ring Woodbury solve
+  std::size_t geodesic_vjp_batch_size = 0;  ///< `0` = full batch `B`; `> 0` = capped VJP batch `min(B, N)`
+  bool geodesic_self_curvature = false;     ///< True: 2-pt exact Riemannian self-curvature `D^2[Delta_1, Delta_1]`
+  bool geodesic_compare_tangent = false;    ///< True: strict tangent vs geodesic guard (`defect2` vs `defect1`)
+  double geodesic_min_fs_norm = 0.0;        ///< Lazy skip gate: run RNC only when FS norm `>= min_fs_norm`
+  double geodesic_clip_mad = 5.0;           ///< Robust median+MAD winsorizing on `f2` before VJP (`<=0` disables)
+  double geodesic_damping =
+      0.0;  ///< Tikhonov geodesic damping `lam_geo` (`w_j = m_j/(m_j+lam_geo)`) suppressing P/B nullspace noise
+  bool geodesic_oos_guard = false;  ///< Evaluate comparative guard & adaptive FS-TR on disjoint OOS walkers
   RncConfig geodesic_guard{2, 0.5, 0.25, true, 0.85, 0.5, 2, 0.5, 0.25, 100};
 
   // Unified Manifold-Defect Adaptive Fubini-Study Trust Region (identical rule for K=1 and K=2):
@@ -1026,11 +1021,11 @@ struct EkSpringConfig {
 
   // Centered Marginal Kronecker Curvature (`CK-EKFAC`) + Geodesic BF16 Streaming Fisher Ring (`P-I`):
   bool centered_marginal_kfac = false;
-  std::size_t ring_slots = 1;            ///< `<= 1`: single-step; `H > 1`: multi-step whitened Fisher ring
-  double ring_decay = 0.95;              ///< Geometric age decay `gamma in (0, 1]` across ring slots
-  double ring_geodesic_sigma_fs = 0.0;   ///< `> 0`: smooth FS-distance Gaussian kernel `exp(-sum d_FS^2 / (2 sigma^2))`
-  double ring_reset_fs_norm = 0.0;       ///< `> 0`: hard flush threshold when `ring_geodesic_sigma_fs == 0`
-  double ring_vram_budget_gib = 6.0;     ///< Auto-VRAM cap (`min(budget, free_vram/3)`) for BF16 GPU ring
+  std::size_t ring_slots = 1;           ///< `<= 1`: single-step; `H > 1`: multi-step whitened Fisher ring
+  double ring_decay = 0.95;             ///< Geometric age decay `gamma in (0, 1]` across ring slots
+  double ring_geodesic_sigma_fs = 0.0;  ///< `> 0`: smooth FS-distance Gaussian kernel `exp(-sum d_FS^2 / (2 sigma^2))`
+  double ring_reset_fs_norm = 0.0;      ///< `> 0`: hard flush threshold when `ring_geodesic_sigma_fs == 0`
+  double ring_vram_budget_gib = 6.0;    ///< Auto-VRAM cap (`min(budget, free_vram/3)`) for BF16 GPU ring
 };
 
 // =============================================================================
@@ -1045,8 +1040,8 @@ struct EkSpringConfig {
 //     (`rnc_order` = K, default 2; K = 1 disables geodesic) + annealed OOS-FS trust region
 //   - Primal-space sign-flip invariant momentum (`UnitEma`, mu = 0.92)
 struct ResConfig : EkSpringConfig {
-  int rnc_order = 2;                     ///< `K` in {1, 2}: `2` = polarized 2nd-order RNC geodesic; `1` = tangent step
-  bool ck_ekfac = true;                  ///< Centered Kronecker-Marginal EKFAC (`CK-EKFAC`)
+  int rnc_order = 2;     ///< `K` in {1, 2}: `2` = polarized 2nd-order RNC geodesic; `1` = tangent step
+  bool ck_ekfac = true;  ///< Centered Kronecker-Marginal EKFAC (`CK-EKFAC`)
 
   ResConfig() noexcept {
     lr = {0.05, 1.0, 10000.0};
@@ -1070,7 +1065,8 @@ struct ResConfig : EkSpringConfig {
   }
 
   int resolved_eig_update_every() const noexcept {
-    if (eig_update_every > 0) return eig_update_every;
+    if (eig_update_every > 0)
+      return eig_update_every;
     return (ring_slots > 1) ? 500 : 25;
   }
 
@@ -1098,11 +1094,13 @@ inline std::size_t compute_capped_ring_slots(std::size_t requested_slots,
   if (free_vram_bytes > 0) {
     budget_bytes = std::min(budget_bytes, static_cast<double>(free_vram_bytes) / 3.0);
   }
-  const double slot_bytes = static_cast<double>(r_rows) * static_cast<double>(num_params) *
-                            static_cast<double>(elem_bytes);
-  if (slot_bytes <= 0.0 || !std::isfinite(slot_bytes)) return std::max<std::size_t>(requested_slots, 1);
+  const double slot_bytes =
+      static_cast<double>(r_rows) * static_cast<double>(num_params) * static_cast<double>(elem_bytes);
+  if (slot_bytes <= 0.0 || !std::isfinite(slot_bytes))
+    return std::max<std::size_t>(requested_slots, 1);
   const double raw_k = std::floor(budget_bytes / slot_bytes);
-  if (!std::isfinite(raw_k) || raw_k < 1.0) return 1;
+  if (!std::isfinite(raw_k) || raw_k < 1.0)
+    return 1;
   const std::size_t cap_k = static_cast<std::size_t>(std::min(raw_k, static_cast<double>(requested_slots)));
   return std::max<std::size_t>(cap_k, 1);
 }
@@ -1115,7 +1113,8 @@ inline void compute_ring_slot_weights(std::size_t ring_L,
                                       const std::vector<double>& step_fs_sq,
                                       std::vector<double>& sw_out) {
   sw_out.assign(ring_L, 1.0);
-  if (ring_L == 0) return;
+  if (ring_L == 0)
+    return;
   const bool use_geo = (sigma_fs > 0.0);
   const double inv_2sig2 = use_geo ? (0.5 / (sigma_fs * sigma_fs)) : 0.0;
   double cum_fs_sq = 0.0;
@@ -1147,10 +1146,10 @@ struct EkSpringState {
   std::vector<double> kfac_diag;       ///< `[P]` cached KFAC eigenbasis diagonal
   std::vector<double> ekfac_diag_ema;  ///< `[P]` running EMA of eigenbasis squared scores `Lambda_k`
   AdaptiveVarState adaptive_var{};
-  double adaptive_nc = -1.0;           ///< Dynamic FS trust-region radius `nc_dyn` (`<0` = uninitialized)
+  double adaptive_nc = -1.0;  ///< Dynamic FS trust-region radius `nc_dyn` (`<0` = uninitialized)
   std::vector<double> anchor_params;
-  double prime_mu = -1.0;              ///< Persistent PRIME-SR adaptive momentum (`< 0` uninitialized)
-  double last_ms_lambda = 0.0;         ///< Last MS-SR effective shift `bar_rho`
+  double prime_mu = -1.0;       ///< Persistent PRIME-SR adaptive momentum (`< 0` uninitialized)
+  double last_ms_lambda = 0.0;  ///< Last MS-SR effective shift `bar_rho`
 };
 
 class EkSpringOptimizer : public Optimizer {
@@ -1169,8 +1168,8 @@ class EkSpringOptimizer : public Optimizer {
                                             const double* local_energy_re,
                                             const double* local_energy_im,
                                             const OptimizerWavefunctionContext& ctx) override {
-    return step_wavefunction(wf, positions, local_energy_re, local_energy_im,
-                             ctx.seed, ctx.num_threads, ctx.smc_weights);
+    return step_wavefunction(wf, positions, local_energy_re, local_energy_im, ctx.seed, ctx.num_threads,
+                             ctx.smc_weights);
   }
 
   KfacCurvatureEstimator& estimator() noexcept { return estimator_; }
@@ -1210,9 +1209,7 @@ class EkSpringOptimizer : public Optimizer {
   EkSpringState& state() noexcept { return state_; }
   const EkSpringState& state() const noexcept { return state_; }
   std::size_t ring_count() const noexcept { return ring_len_; }
-  std::size_t effective_ring_slots() const noexcept {
-    return std::max<std::size_t>(cfg_.ring_slots, 1);
-  }
+  std::size_t effective_ring_slots() const noexcept { return std::max<std::size_t>(cfg_.ring_slots, 1); }
   void flush_ring() noexcept {
     ring_len_ = 0;
     ring_next_slot_ = 0;
@@ -1258,26 +1255,27 @@ class EkSpringOptimizer : public Optimizer {
 /// `env_sigma_mult` on `envelope*/sigma`, `det_weights_mult` on `det_log_weights`,
 /// `lowrank_v_mult` on `lowrank_v` Diagonal blocks),
 /// and optional `(offset, length)` spans of `det_log_weights` blocks.
-inline void build_ekspring_diag_masks(
-    const std::vector<ParamBlockMeta>& blocks,
-    std::size_t num_params,
-    double env_pi_mult,
-    double env_sigma_mult,
-    std::vector<std::uint8_t>& diag_mask_out,
-    std::vector<double>& damp_mult_out,
-    double det_weights_mult = 1.0,
-    std::vector<std::pair<std::size_t, std::size_t>>* det_weight_spans_out = nullptr,
-    double lowrank_v_mult = 1.0) {
+inline void build_ekspring_diag_masks(const std::vector<ParamBlockMeta>& blocks,
+                                      std::size_t num_params,
+                                      double env_pi_mult,
+                                      double env_sigma_mult,
+                                      std::vector<std::uint8_t>& diag_mask_out,
+                                      std::vector<double>& damp_mult_out,
+                                      double det_weights_mult = 1.0,
+                                      std::vector<std::pair<std::size_t, std::size_t>>* det_weight_spans_out = nullptr,
+                                      double lowrank_v_mult = 1.0) {
   diag_mask_out.assign(num_params, 0u);
   damp_mult_out.assign(num_params, 1.0);
-  if (det_weight_spans_out != nullptr) det_weight_spans_out->clear();
+  if (det_weight_spans_out != nullptr)
+    det_weight_spans_out->clear();
   auto ends_with = [](const std::string& s, const char* suf, std::size_t n) {
     return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
   };
   for (const auto& blk : blocks) {
-    const bool is_diag = (blk.kfac_type == ParamBlockType::Diagonal ||
-                          blk.kfac_type == ParamBlockType::ScaleShiftDiagonal);
-    if (!is_diag || blk.offset >= num_params || blk.size == 0) continue;
+    const bool is_diag =
+        (blk.kfac_type == ParamBlockType::Diagonal || blk.kfac_type == ParamBlockType::ScaleShiftDiagonal);
+    if (!is_diag || blk.offset >= num_params || blk.size == 0)
+      continue;
     const std::size_t end = std::min(blk.offset + blk.size, num_params);
     for (std::size_t j = blk.offset; j < end; ++j) {
       diag_mask_out[j] = 1u;
@@ -1285,28 +1283,27 @@ inline void build_ekspring_diag_masks(
     if (blk.kfac_type == ParamBlockType::Diagonal) {
       std::string lower = blk.name;
       for (char& ch : lower) {
-        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        if (ch >= 'A' && ch <= 'Z')
+          ch = static_cast<char>(ch - 'A' + 'a');
       }
       double mult = 1.0;
       const bool is_det_weights = (lower == "det_log_weights") ||
-                                  (lower.find("det_log_weights") != std::string::npos) ||
-                                  (lower == "det_weights") ||
+                                  (lower.find("det_log_weights") != std::string::npos) || (lower == "det_weights") ||
                                   ends_with(lower, "/det_weights", 12);
-      const bool is_lowrank_v = (lower == "lowrank_v") ||
-                                (lower.find("lowrank_v") != std::string::npos);
+      const bool is_lowrank_v = (lower == "lowrank_v") || (lower.find("lowrank_v") != std::string::npos);
       if (is_det_weights) {
         if (det_weight_spans_out != nullptr) {
           det_weight_spans_out->emplace_back(blk.offset, end - blk.offset);
         }
-        if (det_weights_mult > 0.0) mult = det_weights_mult;
+        if (det_weights_mult > 0.0)
+          mult = det_weights_mult;
       } else if (is_lowrank_v) {
-        if (lowrank_v_mult > 0.0) mult = lowrank_v_mult;
+        if (lowrank_v_mult > 0.0)
+          mult = lowrank_v_mult;
       } else if (lower.find("envelope") != std::string::npos) {
-        const bool is_pi = ends_with(lower, "/pi", 3) ||
-                           (lower.find("/pi/") != std::string::npos) ||
-                           ends_with(lower, "_pi", 3);
-        const bool is_sigma = ends_with(lower, "/sigma", 6) ||
-                              (lower.find("/sigma/") != std::string::npos) ||
+        const bool is_pi =
+            ends_with(lower, "/pi", 3) || (lower.find("/pi/") != std::string::npos) || ends_with(lower, "_pi", 3);
+        const bool is_sigma = ends_with(lower, "/sigma", 6) || (lower.find("/sigma/") != std::string::npos) ||
                               ends_with(lower, "_sigma", 6);
         if (is_pi && env_pi_mult > 0.0) {
           mult = env_pi_mult;
@@ -1337,24 +1334,24 @@ class ProximalEkSpringOptimizer final : public EkSpringOptimizer {
 /// correlation plateaus (`w_t -> 1`), eliminating per-stage and per-molecule `norm_constraint`
 /// tuning while preserving exact EK-SPRING v2 parity at `q_max = 0`.
 struct AdamEkSpringConfig {
-  double b1 = 0.9;                ///< First-moment EMA decay on unit-FS `p_hat = p_t / ||p_t||_{F_eff}`
-  double b2 = 0.99;               ///< Second-moment EMA decay on `p_hat^2`
-  double eps_rel = 1.0e-3;        ///< Scale-invariant relative floor on `sqrt(v_hat_j / v_bar)`
-  double q_max = 0.5;             ///< Max Adam exponent (`0` = exact EK-SPRING v2, `0.5` = full Adam)
-  double rho_0 = 0.065;           ///< Dimensionless FS trust-region threshold `r_ek / sqrt(nc_max)`
-  double rho_ema_decay = 0.90;    ///< EMA smoothing for dimensionless utilization `rho_t`
-  double adam_damping = 1.0e-3;   ///< Target damping floor as `w_t -> 1` (ramped as `w_t^2`)
-  double fs_scale = 1.4;          ///< Target FS radius multiplier on `r_ek` as `w_t -> 1`
-  double oos_fs_scale_adam = 1.2; ///< OOS empirical FS guard multiplier as `w_t -> 1`
-  bool progressive = true;        ///< `true`: auto `w_t in [0, 1]`; `false`: fixed `w_t = 1 - b2^k`
+  double b1 = 0.9;                 ///< First-moment EMA decay on unit-FS `p_hat = p_t / ||p_t||_{F_eff}`
+  double b2 = 0.99;                ///< Second-moment EMA decay on `p_hat^2`
+  double eps_rel = 1.0e-3;         ///< Scale-invariant relative floor on `sqrt(v_hat_j / v_bar)`
+  double q_max = 0.5;              ///< Max Adam exponent (`0` = exact EK-SPRING v2, `0.5` = full Adam)
+  double rho_0 = 0.065;            ///< Dimensionless FS trust-region threshold `r_ek / sqrt(nc_max)`
+  double rho_ema_decay = 0.90;     ///< EMA smoothing for dimensionless utilization `rho_t`
+  double adam_damping = 1.0e-3;    ///< Target damping floor as `w_t -> 1` (ramped as `w_t^2`)
+  double fs_scale = 1.4;           ///< Target FS radius multiplier on `r_ek` as `w_t -> 1`
+  double oos_fs_scale_adam = 1.2;  ///< OOS empirical FS guard multiplier as `w_t -> 1`
+  bool progressive = true;         ///< `true`: auto `w_t in [0, 1]`; `false`: fixed `w_t = 1 - b2^k`
 };
 
 struct AdamEkSpringState {
   std::int64_t adam_step = 0;
   double nat_fs_ratio_ema = -1.0;  ///< `< 0` -> uninitialized
   double last_prog_w = 0.0;
-  std::vector<double> mu;          ///< `[P]` FP64 first moment `m_t`
-  std::vector<double> nu;          ///< `[P]` FP64 second moment `v_t`
+  std::vector<double> mu;  ///< `[P]` FP64 first moment `m_t`
+  std::vector<double> nu;  ///< `[P]` FP64 second moment `v_t`
 };
 
 }  // namespace ferminet::opt

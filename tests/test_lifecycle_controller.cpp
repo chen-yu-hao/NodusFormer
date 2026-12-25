@@ -20,12 +20,12 @@ namespace fopt = ferminet::opt;
 
 int g_fail = 0;
 
-#define CHECK(cond, msg)                                                                   \
-  do {                                                                                     \
-    if (!(cond)) {                                                                         \
-      std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));               \
-      ++g_fail;                                                                            \
-    }                                                                                      \
+#define CHECK(cond, msg)                                                     \
+  do {                                                                       \
+    if (!(cond)) {                                                           \
+      std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); \
+      ++g_fail;                                                              \
+    }                                                                        \
   } while (0)
 
 // -----------------------------------------------------------------------------
@@ -51,18 +51,12 @@ void test_lifecycle_config_and_validation() {
   CHECK(cfg.optim.lifecycle.enabled, "lifecycle_ekspring auto-enables optim.lifecycle.enabled");
   CHECK(std::abs(cfg.optim.lifecycle.homotopy_max_vpe - 500.0) < 1e-12,
         "default homotopy_max_vpe == 500.0 (covers RHF >=6e C/N/O/F systems)");
-  CHECK(cfg.optim.lifecycle.downshift_confirm_steps == 3,
-        "default downshift_confirm_steps == 3");
-  CHECK(std::abs(cfg.optim.lifecycle.steady_fs_thresh - 0.025) < 1e-12,
-        "default steady_fs_thresh == 0.025");
-  CHECK(std::abs(cfg.optim.lifecycle.steady_vpe_ratio_min - 0.90) < 1e-12,
-        "default steady_vpe_ratio_min == 0.90");
-  CHECK(cfg.optim.lifecycle.ps_clip_min_electrons == 6,
-        "default ps_clip_min_electrons == 6");
-  CHECK(std::abs(cfg.optim.lifecycle.plateau_burst_frac - 0.12) < 1e-12,
-        "default plateau_burst_frac == 0.12");
-  CHECK(std::abs(cfg.optim.lifecycle.polish_lr_min_ratio - 0.25) < 1e-12,
-        "default polish_lr_min_ratio == 0.25");
+  CHECK(cfg.optim.lifecycle.downshift_confirm_steps == 3, "default downshift_confirm_steps == 3");
+  CHECK(std::abs(cfg.optim.lifecycle.steady_fs_thresh - 0.025) < 1e-12, "default steady_fs_thresh == 0.025");
+  CHECK(std::abs(cfg.optim.lifecycle.steady_vpe_ratio_min - 0.90) < 1e-12, "default steady_vpe_ratio_min == 0.90");
+  CHECK(cfg.optim.lifecycle.ps_clip_min_electrons == 6, "default ps_clip_min_electrons == 6");
+  CHECK(std::abs(cfg.optim.lifecycle.plateau_burst_frac - 0.12) < 1e-12, "default plateau_burst_frac == 0.12");
+  CHECK(std::abs(cfg.optim.lifecycle.polish_lr_min_ratio - 0.25) < 1e-12, "default polish_lr_min_ratio == 0.25");
 
   // Override all key `optim.lifecycle.*` knobs and verify JSON round-trip:
   cfg.apply_cli_override("optim.lifecycle.probe_steps=16");
@@ -132,8 +126,7 @@ void test_lifecycle_config_and_validation() {
   CHECK(std::abs(rt.optim.lifecycle.temp_alpha_init - 1.80) < 1e-12, "round-trip temp_alpha_init");
   CHECK(std::abs(rt.optim.lifecycle.temp_alpha_min - 1.30) < 1e-12, "round-trip temp_alpha_min");
   CHECK(rt.optim.lifecycle.polish_min_steps == 90, "round-trip polish_min_steps");
-  CHECK(std::abs(rt.optim.lifecycle.polish_lr_min_ratio - 0.35) < 1e-12,
-        "round-trip polish_lr_min_ratio");
+  CHECK(std::abs(rt.optim.lifecycle.polish_lr_min_ratio - 0.35) < 1e-12, "round-trip polish_lr_min_ratio");
   CHECK(std::abs(rt.optim.lifecycle.ps_clip_c_o - 7.5) < 1e-12, "round-trip ps_clip_c_o");
   CHECK(std::abs(rt.optim.lifecycle.ps_clip_c_e - 5.5) < 1e-12, "round-trip ps_clip_c_e");
   CHECK(rt.optim.lifecycle.total_iterations == 5000, "round-trip total_iterations");
@@ -270,24 +263,19 @@ void test_lifecycle_state_machine() {
 
   // 2a. VRAM history cap helper:
   {
-    const int h_benz = fopt::LifecycleController::compute_capped_history_len(
-        4, 128, 1270000, 8, 6.0, 140ULL << 30);
+    const int h_benz = fopt::LifecycleController::compute_capped_history_len(4, 128, 1270000, 8, 6.0, 140ULL << 30);
     CHECK(h_benz == 4, "VRAM cap keeps H=4 on 1.27M FP64 Benzene under 6 GiB budget");
 
-    const int h_big = fopt::LifecycleController::compute_capped_history_len(
-        4, 128, 2500000, 8, 6.0, 140ULL << 30);
+    const int h_big = fopt::LifecycleController::compute_capped_history_len(4, 128, 2500000, 8, 6.0, 140ULL << 30);
     CHECK(h_big == 2, "VRAM cap reduces H=4 -> 2 on 2.5M FP64 model");
 
-    const int h_huge = fopt::LifecycleController::compute_capped_history_len(
-        4, 128, 8000000, 8, 6.0, 140ULL << 30);
+    const int h_huge = fopt::LifecycleController::compute_capped_history_len(4, 128, 8000000, 8, 6.0, 140ULL << 30);
     CHECK(h_huge == 0, "VRAM cap disables history (H=0) when 1 slot exceeds 6 GiB budget");
 
-    const int h_tight = fopt::LifecycleController::compute_capped_history_len(
-        4, 128, 1270000, 4, 6.0, 3ULL << 30);
+    const int h_tight = fopt::LifecycleController::compute_capped_history_len(4, 128, 1270000, 4, 6.0, 3ULL << 30);
     CHECK(h_tight == 1, "VRAM cap honors free_vram/3 safeguard on constrained GPU");
 
-    const int h_tiny_model = fopt::LifecycleController::compute_capped_history_len(
-        4, 1, 1, 4, 16.0, 0);
+    const int h_tiny_model = fopt::LifecycleController::compute_capped_history_len(4, 1, 1, 4, 16.0, 0);
     CHECK(h_tiny_model == 4, "VRAM cap avoids 32-bit int overflow on tiny model / huge budget");
 
     fopt::LifecycleOptConfig pcfg{};
@@ -298,7 +286,8 @@ void test_lifecycle_state_machine() {
       fopt::LifecycleController pc;
       pc.initialize(pcfg, 12, T, 0.20, 128, 100000, 4);
       const std::int64_t ps = pc.polish_steps();
-      if (ps < prev_ps || ps > T / 2) mono_ok = false;
+      if (ps < prev_ps || ps > T / 2)
+        mono_ok = false;
       prev_ps = ps;
     }
     CHECK(mono_ok, "polish_steps() is monotonic and bounded (<= 50%) across T=20..300");
@@ -307,8 +296,8 @@ void test_lifecycle_state_machine() {
       fopt::LifecycleController c_nan;
       c_nan.initialize(pcfg, 12, 2000, 0.20, 128, 100000, 4);
       for (int t = 0; t < 12; ++t) {
-        c_nan.observe_step({t, std::numeric_limits<double>::quiet_NaN(),
-                            std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0, 1.0, false, false});
+        c_nan.observe_step({t, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN(), 0.0,
+                            0.0, 1.0, false, false});
       }
       CHECK(c_nan.phase() == fopt::LifecyclePhase::Descent,
             "all-NaN PROBE routes safely to DESCENT instead of deformed ESCAPE");
@@ -320,8 +309,8 @@ void test_lifecycle_state_machine() {
       }
       CHECK(c_esc.phase() == fopt::LifecyclePhase::Escape, "healthy 12e RHF PROBE enters ESCAPE");
       for (int t = 12; t < 15; ++t) {
-        c_esc.observe_step({t, std::numeric_limits<double>::quiet_NaN(),
-                            std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0, 1.0, false, false});
+        c_esc.observe_step({t, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN(), 0.0,
+                            0.0, 1.0, false, false});
       }
       CHECK(c_esc.phase() == fopt::LifecyclePhase::Descent,
             "ESCAPE aborts cleanly to DESCENT after 3 consecutive non-finite steps");
@@ -344,10 +333,8 @@ void test_lifecycle_state_machine() {
     CHECK(ctrl20k.polish_steps() == 3000, "20k-step horizon gives 15% = 3000 polish steps");
     CHECK(ctrl2k.effective_min_descent_steps() == 250 && ctrl2k.effective_min_steady_steps() == 250,
           "2k-step horizon uses base min_{descent,steady}_steps == 250");
-    CHECK(!ctrl4e.current_control().use_ps_clip,
-          "N_e=4 disables PS-Clip to preserve crisp nuclear cusps");
-    CHECK(ctrl6e.current_control().use_ps_clip && ctrl20k.current_control().use_ps_clip,
-          "N_e>=6 enables PS-Clip(8,6)");
+    CHECK(!ctrl4e.current_control().use_ps_clip, "N_e=4 disables PS-Clip to preserve crisp nuclear cusps");
+    CHECK(ctrl6e.current_control().use_ps_clip && ctrl20k.current_control().use_ps_clip, "N_e>=6 enables PS-Clip(8,6)");
   }
 
   // 2c. Probe classification — converged 42e Benzene checkpoint (with 1 outlier spike):
@@ -406,8 +393,7 @@ void test_lifecycle_state_machine() {
           "14e RHF N2 (vpe=170 Ha^2/e) enters ESCAPE under default homotopy_max_vpe=500");
     CHECK(c_explode.phase() == fopt::LifecyclePhase::Descent,
           "extreme numerical explosion (>= 500 Ha^2/e) skips ESCAPE into DESCENT");
-    CHECK(c_4e.phase() == fopt::LifecyclePhase::Descent,
-          "tiny 4e system (< 6e) skips ESCAPE into DESCENT");
+    CHECK(c_4e.phase() == fopt::LifecyclePhase::Descent, "tiny 4e system (< 6e) skips ESCAPE into DESCENT");
   }
 
   // 2d-bis. False-downshift immunity & consecutive confirmation:
@@ -443,7 +429,8 @@ void test_lifecycle_state_machine() {
     bool downshifted_3 = false;
     for (int k = 0; k < 3; ++k) {
       const auto r = ctrl.observe_step({gstep++, -231.0, 42.0 * 3.0, 0.010, 0.0, 1.0, true, true});
-      if (r.transitioned && r.event.to_phase == fopt::LifecyclePhase::Descent) downshifted_3 = true;
+      if (r.transitioned && r.event.to_phase == fopt::LifecyclePhase::Descent)
+        downshifted_3 = true;
     }
     CHECK(downshifted_3 && ctrl.phase() == fopt::LifecyclePhase::Descent,
           "3 consecutive blown steps reliably trigger emergency downshift");
@@ -482,8 +469,7 @@ void test_lifecycle_state_machine() {
     sanitized.initialize(cfg, /*n_electrons=*/42, /*total_steps=*/1000, 0.20, 128, 1270000, 4, 140ULL << 30);
     CHECK(sanitized.deserialize(corrupt), "deserialize sanitizes corrupted NaN/Inf fields safely");
     CHECK(std::isfinite(sanitized.base_alpha()) && std::isfinite(sanitized.last_cos_ema()) &&
-              std::isfinite(sanitized.current_temp_alpha()) &&
-              std::isfinite(sanitized.current_control().alpha_eff),
+              std::isfinite(sanitized.current_temp_alpha()) && std::isfinite(sanitized.current_control().alpha_eff),
           "all restored control floats remain strictly finite after NaN sanitization");
   }
 
@@ -510,15 +496,15 @@ void test_lifecycle_state_machine() {
       CHECK(c.phase == fopt::LifecyclePhase::Escape, "stays in ESCAPE for escape_duration");
       CHECK(c.vee_scale <= prev_vee + 1e-12 && c.vee_scale >= 1.0 - 1e-12,
             "ESCAPE vee_scale monotonically decreases 1.5 -> 1.0");
-      if (k == 0) CHECK(std::abs(c.vee_scale - 1.5) < 1e-12, "ESCAPE starts at s0 = 1.5");
+      if (k == 0)
+        CHECK(std::abs(c.vee_scale - 1.5) < 1e-12, "ESCAPE starts at s0 = 1.5");
       prev_vee = c.vee_scale;
       CHECK(!c.use_history && std::abs(c.alpha_eff - 0.20) < 1e-12, "ESCAPE keeps Path 2A alpha=0.20");
       CHECK(c.use_two_way_damping && c.hold_rprog_unity && !c.use_snr_tr,
             "ESCAPE holds #R3 r_prog=1 and disables snr_tr expansion");
       CHECK(std::abs(c.nc_max - 1.0e-3) < 1e-12, "ESCAPE holds nc at 1e-3");
       CHECK(!c.tempered_active && std::abs(c.mcmc_alpha - 2.0) < 1e-15, "ESCAPE uses exact Born");
-      const auto res = ctrl.observe_step(
-          {12 + k, -70.0 + 0.01 * k, ne * 0.5, 0.04, 0.6, 1.0, true, true});
+      const auto res = ctrl.observe_step({12 + k, -70.0 + 0.01 * k, ne * 0.5, 0.04, 0.6, 1.0, true, true});
       if (k == esc_expected - 1) {
         reanchored_on_exit = res.request_reanchor_r3;
       }
@@ -539,8 +525,7 @@ void test_lifecycle_state_machine() {
     for (int k = 0; k < 200; ++k) {
       const double plunging_vpe = 0.030 * std::exp(-0.025 * static_cast<double>(k));
       ctrl.observe_step({gstep++, -75.85 - 1e-4 * k, ne * plunging_vpe, 0.008, 0.96, 1.0, true, true});
-      if (ctrl.vpe_slow() <= 0.035 && ctrl.fs_ema() <= 0.025 &&
-          ctrl.vpe_fast() < 0.90 * ctrl.vpe_slow()) {
+      if (ctrl.vpe_slow() <= 0.035 && ctrl.fs_ema() <= 0.025 && ctrl.vpe_fast() < 0.90 * ctrl.vpe_slow()) {
         CHECK(ctrl.phase() == fopt::LifecyclePhase::Descent && ctrl.steady_confirm_count() == 0,
               "variance-deceleration gate holds DESCENT while vpe_fast < 0.90 * vpe_slow");
         observed_plunge_holdback = true;
@@ -561,7 +546,8 @@ void test_lifecycle_state_machine() {
     bool flushed_on_enter = false;
     for (int k = 0; k < 200 && ctrl.phase() == fopt::LifecyclePhase::Descent; ++k) {
       const auto r = ctrl.observe_step({gstep++, -75.9, ne * 0.01, 0.010, 0.96, 1.0, true, true});
-      if (r.transitioned) flushed_on_enter = r.request_flush_history;
+      if (r.transitioned)
+        flushed_on_enter = r.request_flush_history;
     }
     CHECK(ctrl.phase() == fopt::LifecyclePhase::SteadyHistory,
           "50 consecutive quiet steps transition DESCENT -> STEADY_HISTORY even at cos_ema=0.96");
@@ -588,8 +574,7 @@ void test_lifecycle_state_machine() {
     }
     CHECK(downshifted && flushed_on_down,
           "STEADY_HISTORY emergency downshifts to DESCENT and flushes #R1 on >4x VPE explosion");
-    CHECK(std::abs(ctrl.current_control().alpha_eff - 0.20) < 1e-12 &&
-              !ctrl.current_control().use_history,
+    CHECK(std::abs(ctrl.current_control().alpha_eff - 0.20) < 1e-12 && !ctrl.current_control().use_history,
           "after downshift, alpha drops immediately to 0.20 and #R1 is OFF");
   }
 
@@ -639,13 +624,13 @@ void test_lifecycle_state_machine() {
       const auto c2 = ctrl_rt.current_control();
       if (c1.phase != c2.phase || std::abs(c1.alpha_eff - c2.alpha_eff) > 1e-14 ||
           std::abs(c1.mcmc_alpha - c2.mcmc_alpha) > 1e-14 ||
-          std::abs(c1.polish_progress - c2.polish_progress) > 1e-14 ||
-          std::abs(c1.lr_mult - c2.lr_mult) > 1e-14) {
+          std::abs(c1.polish_progress - c2.polish_progress) > 1e-14 || std::abs(c1.lr_mult - c2.lr_mult) > 1e-14) {
         rt_exact_match = false;
       }
       if (c1.phase == fopt::LifecyclePhase::PlateauBreak) {
         saw_plateau_break = true;
-        if (c1.mcmc_alpha < 1.99) saw_tempered_below_2 = true;
+        if (c1.mcmc_alpha < 1.99)
+          saw_tempered_below_2 = true;
         if (!c1.temp_in_ctrl_window && std::abs(c1.mcmc_alpha - 2.0) < 1e-12) {
           saw_exact_born_end_of_burst = true;
         }
@@ -672,8 +657,7 @@ void test_lifecycle_state_machine() {
       }
     }
     CHECK(rt_exact_match, "serialize/deserialize produces bit-for-bit identical 330-step rollout");
-    CHECK(saw_plateau_break && saw_tempered_below_2,
-          "flat plateau triggers PLATEAU_BREAK with tempered alpha < 2.0");
+    CHECK(saw_plateau_break && saw_tempered_below_2, "flat plateau triggers PLATEAU_BREAK with tempered alpha < 2.0");
     CHECK(saw_exact_born_end_of_burst, "last 25% of PLATEAU_BREAK anneals smoothly back to alpha == 2.0");
     CHECK(saw_return_steady, "PLATEAU_BREAK returns cleanly to STEADY_HISTORY on completion");
     CHECK(saw_polish, "final 15% enters POLISH cleanly");
@@ -699,10 +683,13 @@ void test_lifecycle_state_machine() {
       const auto c = ctrl.current_control();
       CHECK(c.use_ps_clip, "12e 20k replay keeps PS-Clip ON");
       if (c.phase != fopt::LifecyclePhase::Polish) {
-        if (std::abs(c.lr_mult - 1.0) > 1e-15) non_polish_lr_unity = false;
+        if (std::abs(c.lr_mult - 1.0) > 1e-15)
+          non_polish_lr_unity = false;
       } else {
-        if (first_polish_lr < 0.0) first_polish_lr = c.lr_mult;
-        if (c.lr_mult > prev_polish_lr + 1e-12) polish_lr_monotonic = false;
+        if (first_polish_lr < 0.0)
+          first_polish_lr = c.lr_mult;
+        if (c.lr_mult > prev_polish_lr + 1e-12)
+          polish_lr_monotonic = false;
         prev_polish_lr = c.lr_mult;
         last_polish_lr = c.lr_mult;
       }
@@ -724,20 +711,17 @@ void test_lifecycle_state_machine() {
       }
       const double sim_ess = c.tempered_active ? 0.68 : 1.0;
       const auto r = ctrl.observe_step({t, e, ne * vpe, fs, 0.95, sim_ess, true, true});
-      if (r.transitioned) seq.push_back(r.event.to_phase);
+      if (r.transitioned)
+        seq.push_back(r.event.to_phase);
     }
     CHECK(non_polish_lr_unity, "lr_mult == 1.0 across all non-POLISH phases (0..4)");
-    CHECK(polish_lr_monotonic && std::abs(first_polish_lr - 1.0) < 1e-12 &&
-              std::abs(last_polish_lr - 0.25) < 1e-12,
+    CHECK(polish_lr_monotonic && std::abs(first_polish_lr - 1.0) < 1e-12 && std::abs(last_polish_lr - 0.25) < 1e-12,
           "POLISH lr_mult monotonically tapers from 1.0 to 0.25 across 20k replay");
     CHECK(seq.size() >= 7, "20k-step replay traverses all 6 phases + return to steady");
     if (seq.size() >= 7) {
-      CHECK(seq[0] == fopt::LifecyclePhase::Probe &&
-                seq[1] == fopt::LifecyclePhase::Escape &&
-                seq[2] == fopt::LifecyclePhase::Descent &&
-                seq[3] == fopt::LifecyclePhase::SteadyHistory &&
-                seq[4] == fopt::LifecyclePhase::PlateauBreak &&
-                seq[5] == fopt::LifecyclePhase::SteadyHistory &&
+      CHECK(seq[0] == fopt::LifecyclePhase::Probe && seq[1] == fopt::LifecyclePhase::Escape &&
+                seq[2] == fopt::LifecyclePhase::Descent && seq[3] == fopt::LifecyclePhase::SteadyHistory &&
+                seq[4] == fopt::LifecyclePhase::PlateauBreak && seq[5] == fopt::LifecyclePhase::SteadyHistory &&
                 seq.back() == fopt::LifecyclePhase::Polish,
             "20k-step replay follows exact PROBE->ESCAPE->DESCENT->STEADY->PLATEAU->STEADY->POLISH sequence");
     }
@@ -747,8 +731,7 @@ void test_lifecycle_state_machine() {
 
   // 2h. Exact POLISH cosine LR taper curve:
   {
-    auto run_polish_curve = [](double r_min, double& lr_0, double& lr_mid, double& lr_1,
-                               bool& all_pre_unity) {
+    auto run_polish_curve = [](double r_min, double& lr_0, double& lr_mid, double& lr_1, bool& all_pre_unity) {
       fopt::LifecycleOptConfig cfg{};
       cfg.enabled = true;
       cfg.allow_plateau_break = false;
@@ -765,11 +748,15 @@ void test_lifecycle_state_machine() {
       for (std::int64_t t = 0; t < 500; ++t) {
         const auto c = ctrl.current_control();
         if (c.phase != fopt::LifecyclePhase::Polish) {
-          if (std::abs(c.lr_mult - 1.0) > 1e-15) all_pre_unity = false;
+          if (std::abs(c.lr_mult - 1.0) > 1e-15)
+            all_pre_unity = false;
         } else {
-          if (std::abs(c.polish_progress - 0.0) < 1e-15) lr_0 = c.lr_mult;
-          if (std::abs(c.polish_progress - 0.5) < 1e-15) lr_mid = c.lr_mult;
-          if (std::abs(c.polish_progress - 1.0) < 1e-15) lr_1 = c.lr_mult;
+          if (std::abs(c.polish_progress - 0.0) < 1e-15)
+            lr_0 = c.lr_mult;
+          if (std::abs(c.polish_progress - 0.5) < 1e-15)
+            lr_mid = c.lr_mult;
+          if (std::abs(c.polish_progress - 1.0) < 1e-15)
+            lr_1 = c.lr_mult;
         }
         ctrl.observe_step({t, -232.226, 0.25, 0.010, 0.0, 1.0, true, true});
       }
@@ -786,8 +773,7 @@ void test_lifecycle_state_machine() {
     double lr1_0 = 0.0, lr1_mid = 0.0, lr1_1 = 0.0;
     bool pre1_ok = false;
     run_polish_curve(1.0, lr1_0, lr1_mid, lr1_1, pre1_ok);
-    CHECK(pre1_ok && std::abs(lr1_0 - 1.0) < 1e-12 && std::abs(lr1_mid - 1.0) < 1e-12 &&
-              std::abs(lr1_1 - 1.0) < 1e-12,
+    CHECK(pre1_ok && std::abs(lr1_0 - 1.0) < 1e-12 && std::abs(lr1_mid - 1.0) < 1e-12 && std::abs(lr1_1 - 1.0) < 1e-12,
           "polish_lr_min_ratio=1.0 keeps lr_mult == 1.0 throughout POLISH");
   }
 }

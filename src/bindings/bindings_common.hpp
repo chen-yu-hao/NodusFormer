@@ -45,7 +45,8 @@ namespace py = pybind11;
 using F64Array = py::array_t<double, py::array::c_style | py::array::forcecast>;
 
 inline core::ConstMatrixView as_matrix(const F64Array& a, std::size_t cols) {
-  if (cols == 0) throw std::invalid_argument("expected positive column width");
+  if (cols == 0)
+    throw std::invalid_argument("expected positive column width");
   const py::ssize_t nd = a.ndim();
   const std::size_t n = static_cast<std::size_t>(a.size());
   if (nd == 2) {
@@ -65,7 +66,8 @@ inline core::ConstMatrixView as_matrix(const F64Array& a, std::size_t cols) {
 class InplaceWalkerBuffer {
  public:
   InplaceWalkerBuffer(py::array& arr, std::size_t cols) : cols_(cols) {
-    if (cols_ == 0) throw std::invalid_argument("expected positive column width");
+    if (cols_ == 0)
+      throw std::invalid_argument("expected positive column width");
     if (!arr.writeable()) {
       throw std::invalid_argument("walkers array must be writeable for in-place MCMC step");
     }
@@ -102,9 +104,7 @@ class InplaceWalkerBuffer {
     }
   }
 
-  core::MatrixView<double> view() noexcept {
-    return core::MatrixView<double>(f64_ptr_, rows_, cols_);
-  }
+  core::MatrixView<double> view() noexcept { return core::MatrixView<double>(f64_ptr_, rows_, cols_); }
 
   void commit() noexcept {
     if (f32_ptr_ != nullptr) {
@@ -178,11 +178,14 @@ inline F64Array tensor_to_np(const core::Tensor<double>& t) {
     shape.push_back(static_cast<py::ssize_t>(t.dim(i)));
   }
   F64Array out(shape);
-  if (t.size() > 0) std::copy(t.data(), t.data() + t.size(), out.mutable_data());
+  if (t.size() > 0)
+    std::copy(t.data(), t.data() + t.size(), out.mutable_data());
   return out;
 }
 
-inline std::size_t walker_width(const Wavefunction& wf) { return wf.system().coord_dim(); }
+inline std::size_t walker_width(const Wavefunction& wf) {
+  return wf.system().coord_dim();
+}
 
 inline std::size_t checked_coord_ndim(const SystemSpec& sys) {
   if (sys.ndim <= 0) {
@@ -253,8 +256,8 @@ inline py::dict step_stats_dict(const train::TrainStepStats& s) {
   }
   if (s.lifecycle_phase >= 0) {
     d["lifecycle_phase"] = s.lifecycle_phase;
-    d["lifecycle_phase_name"] = std::string(
-        opt::lifecycle_phase_name(static_cast<opt::LifecyclePhase>(s.lifecycle_phase)));
+    d["lifecycle_phase_name"] =
+        std::string(opt::lifecycle_phase_name(static_cast<opt::LifecyclePhase>(s.lifecycle_phase)));
   }
   return d;
 }
@@ -325,57 +328,79 @@ inline py::dict bench_report_dict(const train::BenchmarkReport& r) {
 }
 
 inline net::EnvelopeKind parse_envelope(const std::string& n) {
-  if (n == "isotropic") return net::EnvelopeKind::kIsotropic;
-  if (n == "diagonal") return net::EnvelopeKind::kDiagonal;
-  if (n == "full") return net::EnvelopeKind::kFull;
-  if (n == "bottleneck") return net::EnvelopeKind::kBottleneck;
-  if (n == "null") return net::EnvelopeKind::kNull;
-  if (n == "sto") return net::EnvelopeKind::kSto;
-  if (n == "sto_poly") return net::EnvelopeKind::kStoPoly;
-  if (n == "multiwave") return net::EnvelopeKind::kPbcMultiwave;
+  if (n == "isotropic")
+    return net::EnvelopeKind::kIsotropic;
+  if (n == "diagonal")
+    return net::EnvelopeKind::kDiagonal;
+  if (n == "full")
+    return net::EnvelopeKind::kFull;
+  if (n == "bottleneck")
+    return net::EnvelopeKind::kBottleneck;
+  if (n == "null")
+    return net::EnvelopeKind::kNull;
+  if (n == "sto")
+    return net::EnvelopeKind::kSto;
+  if (n == "sto_poly")
+    return net::EnvelopeKind::kStoPoly;
+  if (n == "multiwave")
+    return net::EnvelopeKind::kPbcMultiwave;
   throw std::invalid_argument("unknown envelope: " + n);
 }
 
 inline net::JastrowKind parse_jastrow(const std::string& n) {
-  if (n == "spatial_ee") return net::JastrowKind::kSpatialEE;
-  if (n == "simple_ee") return net::JastrowKind::kSimpleEE;
-  if (n == "none") return net::JastrowKind::kNone;
+  if (n == "spatial_ee")
+    return net::JastrowKind::kSpatialEE;
+  if (n == "simple_ee")
+    return net::JastrowKind::kSimpleEE;
+  if (n == "none")
+    return net::JastrowKind::kNone;
   throw std::invalid_argument("unknown jastrow: " + n);
 }
 
 inline std::string envelope_kind_str(net::EnvelopeKind k) {
   switch (k) {
-    case net::EnvelopeKind::kIsotropic: return "isotropic";
-    case net::EnvelopeKind::kDiagonal: return "diagonal";
-    case net::EnvelopeKind::kFull: return "full";
-    case net::EnvelopeKind::kBottleneck: return "bottleneck";
-    case net::EnvelopeKind::kNull: return "null";
-    case net::EnvelopeKind::kSto: return "sto";
-    case net::EnvelopeKind::kStoPoly: return "sto_poly";
-    case net::EnvelopeKind::kPbcMultiwave: return "multiwave";
+    case net::EnvelopeKind::kIsotropic:
+      return "isotropic";
+    case net::EnvelopeKind::kDiagonal:
+      return "diagonal";
+    case net::EnvelopeKind::kFull:
+      return "full";
+    case net::EnvelopeKind::kBottleneck:
+      return "bottleneck";
+    case net::EnvelopeKind::kNull:
+      return "null";
+    case net::EnvelopeKind::kSto:
+      return "sto";
+    case net::EnvelopeKind::kStoPoly:
+      return "sto_poly";
+    case net::EnvelopeKind::kPbcMultiwave:
+      return "multiwave";
   }
   return "isotropic";
 }
 
 inline std::string jastrow_kind_str(net::JastrowKind k) {
   switch (k) {
-    case net::JastrowKind::kNone: return "none";
-    case net::JastrowKind::kSimpleEE: return "simple_ee";
-    case net::JastrowKind::kSpatialEE: return "spatial_ee";
+    case net::JastrowKind::kNone:
+      return "none";
+    case net::JastrowKind::kSimpleEE:
+      return "simple_ee";
+    case net::JastrowKind::kSpatialEE:
+      return "spatial_ee";
   }
   return "simple_ee";
 }
 
-inline bool param_blocks_equal(const std::vector<ParamBlockMeta>& a,
-                               const std::vector<ParamBlockMeta>& b) {
-  if (a.size() != b.size()) return false;
+inline bool param_blocks_equal(const std::vector<ParamBlockMeta>& a, const std::vector<ParamBlockMeta>& b) {
+  if (a.size() != b.size())
+    return false;
   for (std::size_t i = 0; i < a.size(); ++i) {
     const auto& x = a[i];
     const auto& y = b[i];
-    if (x.name != y.name || x.offset != y.offset || x.size != y.size ||
-        x.in_dim != y.in_dim || x.out_dim != y.out_dim || x.repeat_count != y.repeat_count ||
-        x.has_bias != y.has_bias || x.bias_offset != y.bias_offset ||
-        x.weight_decay != y.weight_decay || x.kfac_type != y.kfac_type || x.shape != y.shape) {
+    if (x.name != y.name || x.offset != y.offset || x.size != y.size || x.in_dim != y.in_dim ||
+        x.out_dim != y.out_dim || x.repeat_count != y.repeat_count || x.has_bias != y.has_bias ||
+        x.bias_offset != y.bias_offset || x.weight_decay != y.weight_decay || x.kfac_type != y.kfac_type ||
+        x.shape != y.shape) {
       return false;
     }
   }
@@ -401,29 +426,23 @@ inline py::dict det_diagnostics_dict(const cuda::GpuDetDiagnostics& r) {
 #endif
 
 #ifdef FERMINET_HAS_CUDA_TRAIN
-inline std::shared_ptr<cuda::CudaContext> ensure_ctx(std::shared_ptr<cuda::CudaContext> ctx,
-                                                     int device_id = 0) {
-  if (ctx) return ctx;
+inline std::shared_ptr<cuda::CudaContext> ensure_ctx(std::shared_ptr<cuda::CudaContext> ctx, int device_id = 0) {
+  if (ctx)
+    return ctx;
   return std::make_shared<cuda::CudaContext>(device_id, 256ULL * 1024ULL * 1024ULL,
                                              cuda::MatmulPrecision::kDefaultFp32);
 }
 
-inline void check_same_cuda_device(const cuda::CudaContext& a,
-                                   const cuda::CudaContext& b,
-                                   const char* op) {
+inline void check_same_cuda_device(const cuda::CudaContext& a, const cuda::CudaContext& b, const char* op) {
   if (a.device_id() != b.device_id()) {
-    throw std::invalid_argument(std::string(op) + ": CUDA device_id mismatch (" +
-                                std::to_string(a.device_id()) + " vs " +
-                                std::to_string(b.device_id()) + ")");
+    throw std::invalid_argument(std::string(op) + ": CUDA device_id mismatch (" + std::to_string(a.device_id()) +
+                                " vs " + std::to_string(b.device_id()) + ")");
   }
 }
 
 class ScopedCudaContextLock {
  public:
-  explicit ScopedCudaContextLock(const cuda::CudaContext& ctx)
-      : lock_(ctx.mutex()) {
-    ctx.bind_device();
-  }
+  explicit ScopedCudaContextLock(const cuda::CudaContext& ctx) : lock_(ctx.mutex()) { ctx.bind_device(); }
 
   ScopedCudaContextLock(const ScopedCudaContextLock&) = delete;
   ScopedCudaContextLock& operator=(const ScopedCudaContextLock&) = delete;
@@ -451,29 +470,26 @@ inline void lock_two_contexts_and_bind(const cuda::CudaContext& a,
 }
 
 template <typename T>
-inline void upload_from_f64(cuda::CudaContext& ctx,
-                            const double* src,
-                            std::size_t n,
-                            cuda::DeviceBuffer<T>& dst) {
-  if (n == 0) return;
+inline void upload_from_f64(cuda::CudaContext& ctx, const double* src, std::size_t n, cuda::DeviceBuffer<T>& dst) {
+  if (n == 0)
+    return;
   ScopedCudaContextLock lk(ctx);
   if constexpr (std::is_same_v<T, double>) {
     dst.upload(src, n, ctx.stream());
     ctx.synchronize();
   } else {
     T* stg = ctx.staging_ptr<T>(n);
-    for (std::size_t i = 0; i < n; ++i) stg[i] = static_cast<T>(src[i]);
+    for (std::size_t i = 0; i < n; ++i)
+      stg[i] = static_cast<T>(src[i]);
     dst.upload(stg, n, ctx.stream());
     ctx.synchronize();
   }
 }
 
 template <typename T>
-inline void download_to_f64(cuda::CudaContext& ctx,
-                            const cuda::DeviceBuffer<T>& src,
-                            std::size_t n,
-                            double* dst) {
-  if (n == 0) return;
+inline void download_to_f64(cuda::CudaContext& ctx, const cuda::DeviceBuffer<T>& src, std::size_t n, double* dst) {
+  if (n == 0)
+    return;
   ScopedCudaContextLock lk(ctx);
   if constexpr (std::is_same_v<T, double>) {
     src.download(dst, n, ctx.stream());
@@ -482,7 +498,8 @@ inline void download_to_f64(cuda::CudaContext& ctx,
     T* stg = ctx.staging_ptr<T>(n);
     src.download(stg, n, ctx.stream());
     ctx.synchronize();
-    for (std::size_t i = 0; i < n; ++i) dst[i] = static_cast<double>(stg[i]);
+    for (std::size_t i = 0; i < n; ++i)
+      dst[i] = static_cast<double>(stg[i]);
   }
 }
 
@@ -524,15 +541,14 @@ inline std::size_t checked_nonneg_size(const py::handle& val, const char* key) {
   return static_cast<std::size_t>(v);
 }
 
-inline void populate_nodusformer_config_from_kwargs(
-    const py::kwargs& kwargs,
-    net::NodusFormerConfig& c,
-    std::uint64_t& seed_out
+inline void populate_nodusformer_config_from_kwargs(const py::kwargs& kwargs,
+                                                    net::NodusFormerConfig& c,
+                                                    std::uint64_t& seed_out
 #ifdef FERMINET_HAS_CUDA_TRAIN
-    ,
-    bool allow_cuda_args = false,
-    std::shared_ptr<cuda::CudaContext>* ctx_out = nullptr,
-    int* device_id_out = nullptr
+                                                    ,
+                                                    bool allow_cuda_args = false,
+                                                    std::shared_ptr<cuda::CudaContext>* ctx_out = nullptr,
+                                                    int* device_id_out = nullptr
 #endif
 ) {
   for (auto item : kwargs) {
@@ -569,7 +585,8 @@ inline void populate_nodusformer_config_from_kwargs(
       c.mlp_hidden_dims.clear();
       c.mlp_hidden_dims.reserve(dims.size());
       for (long long d : dims) {
-        if (d < 0) throw std::invalid_argument("mlp_hidden_dims entries must be >= 0");
+        if (d < 0)
+          throw std::invalid_argument("mlp_hidden_dims entries must be >= 0");
         c.mlp_hidden_dims.push_back(static_cast<std::size_t>(d));
       }
     } else if (key == "dense_steps") {
@@ -580,7 +597,8 @@ inline void populate_nodusformer_config_from_kwargs(
         std::vector<std::size_t> out;
         out.reserve(steps.size());
         for (long long s : steps) {
-          if (s < 0) throw std::invalid_argument("dense_steps entries must be >= 0");
+          if (s < 0)
+            throw std::invalid_argument("dense_steps entries must be >= 0");
           out.push_back(static_cast<std::size_t>(s));
         }
         c.dense_steps = std::move(out);
@@ -639,7 +657,8 @@ inline void populate_nodusformer_config_from_kwargs(
         *ctx_out = val.is_none() ? nullptr : val.cast<std::shared_ptr<cuda::CudaContext>>();
       }
     } else if (allow_cuda_args && key == "device_id") {
-      if (device_id_out != nullptr) *device_id_out = val.cast<int>();
+      if (device_id_out != nullptr)
+        *device_id_out = val.cast<int>();
 #endif
     } else {
       throw py::type_error("NodusFormer: unexpected keyword argument '" + key + "'");

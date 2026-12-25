@@ -48,28 +48,18 @@ class GpuNuclearSingularityWavefunction final : public GpuWavefunction<T> {
   std::size_t determinants() const noexcept override { return inner_->determinants(); }
 
   std::size_t num_params() const noexcept override { return inner_->num_params(); }
-  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override {
-    return inner_->param_blocks();
-  }
+  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override { return inner_->param_blocks(); }
 
   T* d_params() noexcept override { return inner_->d_params(); }
   const T* d_params() const noexcept override { return inner_->d_params(); }
 
-  void upload_params(CudaContext& ctx, const double* h_params) override {
-    inner_->upload_params(ctx, h_params);
-  }
-  void download_params(CudaContext& ctx, double* h_params) const override {
-    inner_->download_params(ctx, h_params);
-  }
+  void upload_params(CudaContext& ctx, const double* h_params) override { inner_->upload_params(ctx, h_params); }
+  void download_params(CudaContext& ctx, double* h_params) const override { inner_->download_params(ctx, h_params); }
 
   GpuWavefunction<T>& inner() noexcept { return *inner_; }
   const GpuWavefunction<T>& inner() const noexcept { return *inner_; }
 
-  void eval_log_psi_batch(CudaContext& ctx,
-                          std::size_t B,
-                          const T* d_R,
-                          T* d_sign,
-                          T* d_log_abs) const override;
+  void eval_log_psi_batch(CudaContext& ctx, std::size_t B, const T* d_R, T* d_sign, T* d_log_abs) const override;
 
   void eval_jet_batch(CudaContext& ctx,
                       std::size_t B,
@@ -96,8 +86,7 @@ class GpuNuclearSingularityWavefunction final : public GpuWavefunction<T> {
                                       const T* d_target_alpha,
                                       const T* d_target_beta,
                                       T* d_grad_params_out) const override {
-    return inner_->eval_orbitals_mse_grad_batch(
-        ctx, B, d_R, d_target_alpha, d_target_beta, d_grad_params_out);
+    return inner_->eval_orbitals_mse_grad_batch(ctx, B, d_R, d_target_alpha, d_target_beta, d_grad_params_out);
   }
 
  private:
@@ -149,9 +138,7 @@ class GpuSpinorWavefunction final : public GpuWavefunction<T> {
   std::size_t determinants() const noexcept override { return ref_wf_.effective_determinants(); }
 
   std::size_t num_params() const noexcept override { return ref_wf_.num_params(); }
-  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override {
-    return ref_wf_.param_blocks();
-  }
+  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override { return ref_wf_.param_blocks(); }
 
   T* d_params() noexcept override { return d_params_.data(); }
   const T* d_params() const noexcept override { return d_params_.data(); }
@@ -287,11 +274,7 @@ class GpuSpinorWavefunction final : public GpuWavefunction<T> {
                                           T* d_grad_params_out) const;
 
   // `GpuWavefunction<T>` base interface (uses internal `d_spins_`):
-  void eval_log_psi_batch(CudaContext& ctx,
-                          std::size_t B,
-                          const T* d_R,
-                          T* d_sign,
-                          T* d_log_abs) const override;
+  void eval_log_psi_batch(CudaContext& ctx, std::size_t B, const T* d_R, T* d_sign, T* d_log_abs) const override;
 
   void eval_jet_batch(CudaContext& ctx,
                       std::size_t B,

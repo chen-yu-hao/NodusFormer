@@ -14,9 +14,7 @@ namespace ferminet::opt {
 // Flyvbjerg-Petersen Reblocking (`utils/analysis_tools.py`)
 // =============================================================================
 
-ReblockSummary reblock_flyvbjerg_petersen(const double* series,
-                                          std::size_t length,
-                                          std::size_t burn_in) {
+ReblockSummary reblock_flyvbjerg_petersen(const double* series, std::size_t length, std::size_t burn_in) {
   ReblockSummary out;
   if (series == nullptr || burn_in >= length) {
     return out;
@@ -26,7 +24,8 @@ ReblockSummary reblock_flyvbjerg_petersen(const double* series,
   std::vector<double> cur(series + burn_in, series + length);
 
   double sum0 = 0.0;
-  for (double x : cur) sum0 += x;
+  for (double x : cur)
+    sum0 += x;
   out.mean = sum0 / static_cast<double>(n0);
 
   std::size_t iter = 0;
@@ -34,7 +33,8 @@ ReblockSummary reblock_flyvbjerg_petersen(const double* series,
   while (cur.size() >= 2) {
     const std::size_t nb = cur.size();
     double m = 0.0;
-    for (double x : cur) m += x;
+    for (double x : cur)
+      m += x;
     m /= static_cast<double>(nb);
 
     double sq = 0.0;
@@ -63,7 +63,8 @@ ReblockSummary reblock_flyvbjerg_petersen(const double* series,
 
     // Pairwise block transformation:
     const std::size_t next_nb = nb / 2;
-    if (next_nb < 2) break;
+    if (next_nb < 2)
+      break;
     std::vector<double> next(next_nb, 0.0);
     for (std::size_t i = 0; i < next_nb; ++i) {
       next[i] = 0.5 * (cur[2 * i] + cur[2 * i + 1]);
@@ -110,44 +111,38 @@ ReblockSummary reblock_flyvbjerg_petersen(const double* series,
 // CsvStatsWriter (`train_stats.csv`)
 // =============================================================================
 
-CsvStatsWriter::CsvStatsWriter(const std::string& csv_path,
-                               const TrainStatsSchema& schema,
-                               bool append_if_exists) {
+CsvStatsWriter::CsvStatsWriter(const std::string& csv_path, const TrainStatsSchema& schema, bool append_if_exists) {
   open(csv_path, schema, append_if_exists);
 }
 
-void CsvStatsWriter::open(const std::string& csv_path,
-                          const TrainStatsSchema& schema,
-                          bool append_if_exists) {
+void CsvStatsWriter::open(const std::string& csv_path, const TrainStatsSchema& schema, bool append_if_exists) {
   schema_ = schema;
   columns_ = {"step", "energy"};
-  if (schema_.is_complex) columns_.push_back("energy_imag");
+  if (schema_.is_complex)
+    columns_.push_back("energy_imag");
   columns_.insert(columns_.end(), {"ewmean", "ewvar", "pmove", "variance", "mcmc_width"});
 
   if (schema_.modern_sampler) {
     columns_.push_back("mcmc_step_size");
     columns_.push_back("msjd");
-    if (schema_.smc_enabled) columns_.push_back("smc_ess");
+    if (schema_.smc_enabled)
+      columns_.push_back("smc_ess");
   }
 
   if (schema_.optimizer == "spring") {
-    columns_.insert(columns_.end(), {
-        "spring_damping", "spring_momentum", "spring_lr", "spring_trust_scale",
-        "spring_fs_norm_sq", "spring_precond_norm_sq", "spring_rnc_alpha",
-        "spring_rnc_ess", "spring_rnc_defect", "spring_rnc_backtracks"});
+    columns_.insert(columns_.end(), {"spring_damping", "spring_momentum", "spring_lr", "spring_trust_scale",
+                                     "spring_fs_norm_sq", "spring_precond_norm_sq", "spring_rnc_alpha",
+                                     "spring_rnc_ess", "spring_rnc_defect", "spring_rnc_backtracks"});
   } else if (schema_.optimizer == "kspring") {
-    columns_.insert(columns_.end(), {
-        "kspring_damping", "kspring_alpha", "kspring_lr", "kspring_trust_scale",
-        "kspring_feff_norm_sq", "kspring_fs_norm_sq", "kspring_rnc_alpha",
-        "kspring_rnc_ess", "kspring_rnc_defect"});
+    columns_.insert(columns_.end(),
+                    {"kspring_damping", "kspring_alpha", "kspring_lr", "kspring_trust_scale", "kspring_feff_norm_sq",
+                     "kspring_fs_norm_sq", "kspring_rnc_alpha", "kspring_rnc_ess", "kspring_rnc_defect"});
   } else if (schema_.optimizer == "ekspring" || schema_.optimizer == "res" ||
-             schema_.optimizer == "proximal_ekspring" ||
-             schema_.optimizer == "adam_ekspring" || schema_.optimizer == "lifecycle_ekspring") {
-    columns_.insert(columns_.end(), {
-        "ekspring_damping", "ekspring_alpha", "ekspring_momentum", "ekspring_lr",
-        "ekspring_clip_scale", "ekspring_buf_scale", "ekspring_nc",
-        "ekspring_metric_sq", "ekspring_oos_fs_norm", "ekspring_geo_scale",
-        "ekspring_ess", "ekspring_defect"});
+             schema_.optimizer == "proximal_ekspring" || schema_.optimizer == "adam_ekspring" ||
+             schema_.optimizer == "lifecycle_ekspring") {
+    columns_.insert(columns_.end(), {"ekspring_damping", "ekspring_alpha", "ekspring_momentum", "ekspring_lr",
+                                     "ekspring_clip_scale", "ekspring_buf_scale", "ekspring_nc", "ekspring_metric_sq",
+                                     "ekspring_oos_fs_norm", "ekspring_geo_scale", "ekspring_ess", "ekspring_defect"});
   }
 
   for (std::size_t s = 0; s < schema_.num_states; ++s) {
@@ -155,7 +150,8 @@ void CsvStatsWriter::open(const std::string& csv_path,
     columns_.push_back("variance_" + std::to_string(s));
   }
 
-  if (schema_.has_s2) columns_.push_back("s2");
+  if (schema_.has_s2)
+    columns_.push_back("s2");
   if (schema_.has_dipole) {
     columns_.insert(columns_.end(), {"dipole_x", "dipole_y", "dipole_z"});
   }
@@ -168,8 +164,10 @@ void CsvStatsWriter::open(const std::string& csv_path,
     }
   }
 
-  if (schema_.has_spin_pmove) columns_.push_back("spin_pmove");
-  if (schema_.has_ema_energy) columns_.push_back("ema_energy");
+  if (schema_.has_spin_pmove)
+    columns_.push_back("spin_pmove");
+  if (schema_.has_ema_energy)
+    columns_.push_back("ema_energy");
   if (schema_.has_zora_scaled) {
     columns_.insert(columns_.end(), {"zora_d_ibp", "zora_d", "zora_scaled_energy"});
   }
@@ -201,7 +199,8 @@ void CsvStatsWriter::open(const std::string& csv_path,
   }
   if (!exists_nonempty) {
     for (std::size_t i = 0; i < columns_.size(); ++i) {
-      if (i > 0) ofs_ << ',';
+      if (i > 0)
+        ofs_ << ',';
       ofs_ << columns_[i];
     }
     ofs_ << '\n';
@@ -210,35 +209,35 @@ void CsvStatsWriter::open(const std::string& csv_path,
 }
 
 void CsvStatsWriter::write_row(const TrainStatsRow& r, bool flush_now) {
-  if (!ofs_.is_open()) return;
+  if (!ofs_.is_open())
+    return;
   ofs_ << std::setprecision(16);
   ofs_ << r.step << ',' << r.energy;
-  if (schema_.is_complex) ofs_ << ',' << r.energy_imag;
-  ofs_ << ',' << r.ewmean << ',' << r.ewvar << ',' << r.pmove
-       << ',' << r.variance << ',' << r.mcmc_width;
+  if (schema_.is_complex)
+    ofs_ << ',' << r.energy_imag;
+  ofs_ << ',' << r.ewmean << ',' << r.ewvar << ',' << r.pmove << ',' << r.variance << ',' << r.mcmc_width;
 
   if (schema_.modern_sampler) {
     ofs_ << ',' << r.mcmc_step_size << ',' << r.msjd;
-    if (schema_.smc_enabled) ofs_ << ',' << r.smc_ess;
+    if (schema_.smc_enabled)
+      ofs_ << ',' << r.smc_ess;
   }
 
   if (schema_.optimizer == "spring") {
-    ofs_ << ',' << r.opt.damping << ',' << r.opt.momentum << ',' << r.opt.learning_rate
-         << ',' << r.opt.trust_scale << ',' << r.opt.fs_norm_sq << ',' << r.opt.precond_norm_sq
-         << ',' << r.opt.rnc.step_fraction << ',' << r.opt.rnc.ess
-         << ',' << r.opt.rnc.defect << ',' << r.opt.rnc.backtracks;
+    ofs_ << ',' << r.opt.damping << ',' << r.opt.momentum << ',' << r.opt.learning_rate << ',' << r.opt.trust_scale
+         << ',' << r.opt.fs_norm_sq << ',' << r.opt.precond_norm_sq << ',' << r.opt.rnc.step_fraction << ','
+         << r.opt.rnc.ess << ',' << r.opt.rnc.defect << ',' << r.opt.rnc.backtracks;
   } else if (schema_.optimizer == "kspring") {
-    ofs_ << ',' << r.opt.damping << ',' << r.opt.alpha << ',' << r.opt.learning_rate
-         << ',' << r.opt.trust_scale << ',' << r.opt.precond_norm_sq << ',' << r.opt.fs_norm_sq
-         << ',' << r.opt.rnc.step_fraction << ',' << r.opt.rnc.ess << ',' << r.opt.rnc.defect;
+    ofs_ << ',' << r.opt.damping << ',' << r.opt.alpha << ',' << r.opt.learning_rate << ',' << r.opt.trust_scale << ','
+         << r.opt.precond_norm_sq << ',' << r.opt.fs_norm_sq << ',' << r.opt.rnc.step_fraction << ',' << r.opt.rnc.ess
+         << ',' << r.opt.rnc.defect;
   } else if (schema_.optimizer == "ekspring" || schema_.optimizer == "res" ||
-             schema_.optimizer == "proximal_ekspring" ||
-             schema_.optimizer == "adam_ekspring" || schema_.optimizer == "lifecycle_ekspring") {
-    ofs_ << ',' << r.opt.damping << ',' << r.opt.alpha << ',' << r.opt.momentum
-         << ',' << r.opt.learning_rate << ',' << r.opt.trust_scale << ',' << r.opt.buffer_scale
-         << ',' << r.opt.norm_constraint << ',' << r.opt.precond_norm_sq
-         << ',' << r.opt.oos_fs_norm << ',' << r.opt.rnc.accel_scale
-         << ',' << r.opt.rnc.ess << ',' << r.opt.rnc.defect;
+             schema_.optimizer == "proximal_ekspring" || schema_.optimizer == "adam_ekspring" ||
+             schema_.optimizer == "lifecycle_ekspring") {
+    ofs_ << ',' << r.opt.damping << ',' << r.opt.alpha << ',' << r.opt.momentum << ',' << r.opt.learning_rate << ','
+         << r.opt.trust_scale << ',' << r.opt.buffer_scale << ',' << r.opt.norm_constraint << ','
+         << r.opt.precond_norm_sq << ',' << r.opt.oos_fs_norm << ',' << r.opt.rnc.accel_scale << ',' << r.opt.rnc.ess
+         << ',' << r.opt.rnc.defect;
   }
 
   for (std::size_t s = 0; s < schema_.num_states; ++s) {
@@ -247,7 +246,8 @@ void CsvStatsWriter::write_row(const TrainStatsRow& r, bool flush_now) {
     ofs_ << ',' << es << ',' << vs;
   }
 
-  if (schema_.has_s2) ofs_ << ',' << r.s2;
+  if (schema_.has_s2)
+    ofs_ << ',' << r.s2;
   if (schema_.has_dipole) {
     ofs_ << ',' << r.dipole[0] << ',' << r.dipole[1] << ',' << r.dipole[2];
   }
@@ -257,8 +257,10 @@ void CsvStatsWriter::write_row(const TrainStatsRow& r, bool flush_now) {
       ofs_ << ',' << (i < r.symm_weights.size() ? r.symm_weights[i] : 0.0);
     }
   }
-  if (schema_.has_spin_pmove) ofs_ << ',' << r.spin_pmove;
-  if (schema_.has_ema_energy) ofs_ << ',' << r.ema_energy;
+  if (schema_.has_spin_pmove)
+    ofs_ << ',' << r.spin_pmove;
+  if (schema_.has_ema_energy)
+    ofs_ << ',' << r.ema_energy;
   if (schema_.has_zora_scaled) {
     ofs_ << ',' << r.zora_d_ibp << ',' << r.zora_d << ',' << r.zora_scaled_energy;
   }
@@ -269,26 +271,29 @@ void CsvStatsWriter::write_row(const TrainStatsRow& r, bool flush_now) {
     ofs_ << ',' << r.bp_sso << ',' << r.bp_soo << ',' << r.bp_so_2e;
   }
   if (schema_.has_breit_pauli) {
-    ofs_ << ',' << r.bp_mv << ',' << r.bp_d1 << ',' << r.bp_d2
-         << ',' << r.bp_ssc << ',' << r.bp_oo << ',' << r.bp_total;
+    ofs_ << ',' << r.bp_mv << ',' << r.bp_d1 << ',' << r.bp_d2 << ',' << r.bp_ssc << ',' << r.bp_oo << ','
+         << r.bp_total;
   }
   if (schema_.has_core_hole) {
-    ofs_ << ',' << r.core_hole_e_h << ',' << r.core_hole_n_chi << ',' << r.core_hole_var_e_h
-         << ',' << r.core_hole_var_lam_n << ',' << r.core_hole_max_chi_excl << ',' << r.core_hole_lam;
+    ofs_ << ',' << r.core_hole_e_h << ',' << r.core_hole_n_chi << ',' << r.core_hole_var_e_h << ','
+         << r.core_hole_var_lam_n << ',' << r.core_hole_max_chi_excl << ',' << r.core_hole_lam;
   }
   if (schema_.has_lifecycle) {
     ofs_ << ',' << r.lifecycle_phase;
   }
   ofs_ << '\n';
-  if (flush_now) ofs_.flush();
+  if (flush_now)
+    ofs_.flush();
 }
 
 void CsvStatsWriter::flush() {
-  if (ofs_.is_open()) ofs_.flush();
+  if (ofs_.is_open())
+    ofs_.flush();
 }
 
 void CsvStatsWriter::close() {
-  if (ofs_.is_open()) ofs_.close();
+  if (ofs_.is_open())
+    ofs_.close();
 }
 
 // =============================================================================
@@ -305,10 +310,12 @@ std::vector<std::uint8_t> make_npy_header(const std::vector<std::size_t>& shape,
   std::ostringstream dict;
   dict << "{'descr': '<f8', 'fortran_order': False, 'shape': (";
   for (std::size_t i = 0; i < shape.size(); ++i) {
-    if (i > 0) dict << ", ";
+    if (i > 0)
+      dict << ", ";
     dict << shape[i];
   }
-  if (shape.size() == 1) dict << ",";
+  if (shape.size() == 1)
+    dict << ",";
   dict << "), }";
 
   std::string body = dict.str();
@@ -366,15 +373,13 @@ NpyHeaderInfo parse_npy_header_prefix(const std::uint8_t* bytes, std::size_t num
   std::size_t hdr_offset = 10;
   std::size_t hdr_len = 0;
   if (info.major == 1) {
-    hdr_len = static_cast<std::size_t>(bytes[8]) |
-              (static_cast<std::size_t>(bytes[9]) << 8U);
+    hdr_len = static_cast<std::size_t>(bytes[8]) | (static_cast<std::size_t>(bytes[9]) << 8U);
     hdr_offset = 10;
   } else if (info.major == 2) {
-    if (num_bytes < 12) throw std::runtime_error("Truncated .npy v2 header");
-    hdr_len = static_cast<std::size_t>(bytes[8]) |
-              (static_cast<std::size_t>(bytes[9]) << 8U) |
-              (static_cast<std::size_t>(bytes[10]) << 16U) |
-              (static_cast<std::size_t>(bytes[11]) << 24U);
+    if (num_bytes < 12)
+      throw std::runtime_error("Truncated .npy v2 header");
+    hdr_len = static_cast<std::size_t>(bytes[8]) | (static_cast<std::size_t>(bytes[9]) << 8U) |
+              (static_cast<std::size_t>(bytes[10]) << 16U) | (static_cast<std::size_t>(bytes[11]) << 24U);
     hdr_offset = 12;
   } else {
     throw std::runtime_error("Unsupported .npy format major version: " + std::to_string(info.major));
@@ -389,10 +394,8 @@ NpyHeaderInfo parse_npy_header_prefix(const std::uint8_t* bytes, std::size_t num
   const std::size_t dpos = hdr_str.find("descr");
   if (dpos != std::string::npos) {
     const std::size_t col = hdr_str.find(':', dpos + 5);
-    const std::size_t q1 =
-        (col != std::string::npos) ? hdr_str.find_first_of("'\"", col + 1) : std::string::npos;
-    const std::size_t q2 =
-        (q1 != std::string::npos) ? hdr_str.find_first_of("'\"", q1 + 1) : std::string::npos;
+    const std::size_t q1 = (col != std::string::npos) ? hdr_str.find_first_of("'\"", col + 1) : std::string::npos;
+    const std::size_t q2 = (q1 != std::string::npos) ? hdr_str.find_first_of("'\"", q1 + 1) : std::string::npos;
     if (q1 != std::string::npos && q2 != std::string::npos) {
       info.descr = hdr_str.substr(q1 + 1, q2 - q1 - 1);
     }
@@ -422,10 +425,13 @@ NpyHeaderInfo parse_npy_header_prefix(const std::uint8_t* bytes, std::size_t num
       const std::string tup = hdr_str.substr(lp + 1, rp - lp - 1);
       std::size_t idx = 0;
       while (idx < tup.size()) {
-        while (idx < tup.size() && !std::isdigit(static_cast<unsigned char>(tup[idx]))) ++idx;
-        if (idx >= tup.size()) break;
+        while (idx < tup.size() && !std::isdigit(static_cast<unsigned char>(tup[idx])))
+          ++idx;
+        if (idx >= tup.size())
+          break;
         std::size_t e = idx;
-        while (e < tup.size() && std::isdigit(static_cast<unsigned char>(tup[e]))) ++e;
+        while (e < tup.size() && std::isdigit(static_cast<unsigned char>(tup[e])))
+          ++e;
         info.shape.push_back(static_cast<std::size_t>(std::stoull(tup.substr(idx, e - idx))));
         idx = e;
       }
@@ -436,11 +442,12 @@ NpyHeaderInfo parse_npy_header_prefix(const std::uint8_t* bytes, std::size_t num
 
 }  // namespace
 
-std::vector<std::uint8_t> encode_npy_f64(const double* data,
-                                         const std::vector<std::size_t>& shape) {
+std::vector<std::uint8_t> encode_npy_f64(const double* data, const std::vector<std::size_t>& shape) {
   std::size_t count = 1;
-  for (std::size_t d : shape) count *= d;
-  if (shape.empty()) count = 1;  // 0D scalar `.npy`
+  for (std::size_t d : shape)
+    count *= d;
+  if (shape.empty())
+    count = 1;  // 0D scalar `.npy`
 
   std::vector<std::uint8_t> out = make_npy_header(shape);
   const std::size_t hdr_sz = out.size();
@@ -459,9 +466,7 @@ core::Tensor<double> decode_npy_to_f64(const std::uint8_t* bytes, std::size_t nu
     throw std::runtime_error("Big-endian .npy dtype descr is not supported: " + descr);
   }
   const std::string dtype_body =
-      (!descr.empty() && (descr[0] == '<' || descr[0] == '|' || descr[0] == '='))
-          ? descr.substr(1)
-          : descr;
+      (!descr.empty() && (descr[0] == '<' || descr[0] == '|' || descr[0] == '=')) ? descr.substr(1) : descr;
   const bool fortran_order = info.fortran_order;
   std::vector<std::size_t> shape = std::move(info.shape);
   if (shape.empty()) {
@@ -478,7 +483,8 @@ core::Tensor<double> decode_npy_to_f64(const std::uint8_t* bytes, std::size_t nu
 
   auto decode_elements = [&](auto type_tag, const char* err_msg) {
     using SrcT = decltype(type_tag);
-    if (count > avail / sizeof(SrcT)) throw std::runtime_error(err_msg);
+    if (count > avail / sizeof(SrcT))
+      throw std::runtime_error(err_msg);
     double* dst = raw_out.data();
     for (std::size_t i = 0; i < count; ++i) {
       SrcT v{};
@@ -488,8 +494,10 @@ core::Tensor<double> decode_npy_to_f64(const std::uint8_t* bytes, std::size_t nu
   };
 
   if (dtype_body == "f8") {
-    if (count > avail / sizeof(double)) throw std::runtime_error("Truncated <f8 .npy payload");
-    if (count > 0) std::memcpy(raw_out.data(), payload, count * sizeof(double));
+    if (count > avail / sizeof(double))
+      throw std::runtime_error("Truncated <f8 .npy payload");
+    if (count > 0)
+      std::memcpy(raw_out.data(), payload, count * sizeof(double));
   } else if (dtype_body == "f4") {
     decode_elements(float{}, "Truncated <f4 .npy payload");
   } else if (dtype_body == "i8") {
@@ -539,9 +547,7 @@ NpyStreamAppender::NpyStreamAppender(const std::string& path,
   open(path, item_shape, truncate);
 }
 
-void NpyStreamAppender::open(const std::string& path,
-                             const std::vector<std::size_t>& item_shape,
-                             bool truncate) {
+void NpyStreamAppender::open(const std::string& path, const std::vector<std::size_t>& item_shape, bool truncate) {
   path_ = path;
   item_shape_ = item_shape;
   item_elems_ = 1;
@@ -580,17 +586,14 @@ void NpyStreamAppender::open(const std::string& path,
       std::size_t hdr_offset = 10;
       std::size_t hdr_len = 0;
       if (major == 1) {
-        hdr_len = static_cast<std::uint8_t>(prefix[8]) |
-                  (static_cast<std::size_t>(prefix[9]) << 8U);
+        hdr_len = static_cast<std::uint8_t>(prefix[8]) | (static_cast<std::size_t>(prefix[9]) << 8U);
         hdr_offset = 10;
       } else if (major == 2) {
         if (prefix_read < 12) {
           throw std::runtime_error("NpyStreamAppender: truncated .npy v2 header in " + path_);
         }
-        hdr_len = static_cast<std::size_t>(prefix[8]) |
-                  (static_cast<std::size_t>(prefix[9]) << 8U) |
-                  (static_cast<std::size_t>(prefix[10]) << 16U) |
-                  (static_cast<std::size_t>(prefix[11]) << 24U);
+        hdr_len = static_cast<std::size_t>(prefix[8]) | (static_cast<std::size_t>(prefix[9]) << 8U) |
+                  (static_cast<std::size_t>(prefix[10]) << 16U) | (static_cast<std::size_t>(prefix[11]) << 24U);
         hdr_offset = 12;
       } else {
         throw std::runtime_error("NpyStreamAppender: unsupported .npy version in " + path_);
@@ -608,8 +611,8 @@ void NpyStreamAppender::open(const std::string& path,
         throw std::runtime_error("NpyStreamAppender: Fortran-order .npy not supported for append: " + path_);
       }
       if (info.descr != "<f8" && info.descr != "=f8") {
-        throw std::runtime_error("NpyStreamAppender: dtype mismatch in " + path_ +
-                                 " (expected '<f8', got '" + info.descr + "')");
+        throw std::runtime_error("NpyStreamAppender: dtype mismatch in " + path_ + " (expected '<f8', got '" +
+                                 info.descr + "')");
       }
       if (info.shape.size() != 1 + item_shape_.size()) {
         throw std::runtime_error("NpyStreamAppender: rank mismatch in " + path_);
@@ -620,15 +623,13 @@ void NpyStreamAppender::open(const std::string& path,
         }
       }
       const std::size_t rows = info.shape[0];
-      if (row_bytes > 0 &&
-          rows > ((std::numeric_limits<std::size_t>::max)() - info.data_offset) / row_bytes) {
+      if (row_bytes > 0 && rows > ((std::numeric_limits<std::size_t>::max)() - info.data_offset) / row_bytes) {
         throw std::runtime_error("NpyStreamAppender: .npy data payload size overflow in " + path_);
       }
       const std::size_t expected_data_bytes = rows * row_bytes;
       if (file_size != info.data_offset + expected_data_bytes) {
-        throw std::runtime_error(
-            "NpyStreamAppender: .npy file size mismatch (truncated or trailing partial row) in " +
-            path_);
+        throw std::runtime_error("NpyStreamAppender: .npy file size mismatch (truncated or trailing partial row) in " +
+                                 path_);
       }
       if (info.data_offset < kFixedNpyTotalHeader) {
         std::vector<char> payload(expected_data_bytes);
@@ -645,8 +646,7 @@ void NpyStreamAppender::open(const std::string& path,
         if (!ofs) {
           throw std::runtime_error("NpyStreamAppender: cannot rewrite .npy header in " + path_);
         }
-        ofs.write(reinterpret_cast<const char*>(hdr.data()),
-                  static_cast<std::streamsize>(hdr.size()));
+        ofs.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
         if (expected_data_bytes > 0) {
           ofs.write(payload.data(), static_cast<std::streamsize>(expected_data_bytes));
         }
@@ -667,7 +667,8 @@ void NpyStreamAppender::open(const std::string& path,
 
   if (write_fresh_header) {
     std::ofstream ofs(path_, std::ios::binary | std::ios::trunc);
-    if (!ofs) throw std::runtime_error("Cannot create streaming .npy file: " + path_);
+    if (!ofs)
+      throw std::runtime_error("Cannot create streaming .npy file: " + path_);
     std::vector<std::size_t> full_shape{0};
     full_shape.insert(full_shape.end(), item_shape_.begin(), item_shape_.end());
     const auto hdr = make_npy_header(full_shape, data_offset_, header_major_);
@@ -685,7 +686,8 @@ void NpyStreamAppender::rewrite_header() {
     throw std::runtime_error("NpyStreamAppender header exceeded fixed header reservation");
   }
   std::fstream fs(path_, std::ios::in | std::ios::out | std::ios::binary);
-  if (!fs) throw std::runtime_error("Cannot rewrite header of .npy file: " + path_);
+  if (!fs)
+    throw std::runtime_error("Cannot rewrite header of .npy file: " + path_);
   fs.seekp(0, std::ios::beg);
   fs.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
 }
@@ -693,9 +695,9 @@ void NpyStreamAppender::rewrite_header() {
 void NpyStreamAppender::append(const double* item_data) {
   {
     std::ofstream ofs(path_, std::ios::binary | std::ios::app);
-    if (!ofs) throw std::runtime_error("Cannot append to .npy file: " + path_);
-    ofs.write(reinterpret_cast<const char*>(item_data),
-              static_cast<std::streamsize>(item_elems_ * sizeof(double)));
+    if (!ofs)
+      throw std::runtime_error("Cannot append to .npy file: " + path_);
+    ofs.write(reinterpret_cast<const char*>(item_data), static_cast<std::streamsize>(item_elems_ * sizeof(double)));
   }
   ++count_;
   rewrite_header();

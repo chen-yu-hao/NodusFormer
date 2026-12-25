@@ -39,7 +39,8 @@ void accumulate_kronecker_stats(ConstMatrixView X,
   const std::size_t T = X.rows();
   const std::size_t C_in = X.cols();
   const std::size_t C_out = dY_re.cols();
-  if (T == 0) return;
+  if (T == 0)
+    return;
 
   const std::size_t d_a = C_in + (has_bias ? 1 : 0);
   assert(dY_re.rows() == T);
@@ -68,12 +69,10 @@ void accumulate_kronecker_stats(ConstMatrixView X,
   }
 
   // 2. Accumulate G: (2 / T) * (dY_re^T * dY_re + dY_im^T * dY_im)
-  linalg::gemm(dY_re, dY_re, G_acc, inv_t_g, 1.0,
-               linalg::Transpose::kTrans, linalg::Transpose::kNoTrans);
+  linalg::gemm(dY_re, dY_re, G_acc, inv_t_g, 1.0, linalg::Transpose::kTrans, linalg::Transpose::kNoTrans);
   if (!dY_im.empty()) {
     assert(dY_im.rows() == T && dY_im.cols() == C_out);
-    linalg::gemm(dY_im, dY_im, G_acc, inv_t_g, 1.0,
-                 linalg::Transpose::kTrans, linalg::Transpose::kNoTrans);
+    linalg::gemm(dY_im, dY_im, G_acc, inv_t_g, 1.0, linalg::Transpose::kTrans, linalg::Transpose::kNoTrans);
   }
 }
 
@@ -101,8 +100,7 @@ void linear_vjp(ConstMatrixView X,
   // Parameter gradients BEFORE dX (in case caller ever aliases, though X and dX are distinct):
   if (!dW.empty()) {
     assert(dW.rows() == W.rows() && dW.cols() == C_out);
-    linalg::gemm(X, dY, dW, 1.0, accumulate_params ? 1.0 : 0.0,
-                 linalg::Transpose::kTrans, linalg::Transpose::kNoTrans);
+    linalg::gemm(X, dY, dW, 1.0, accumulate_params ? 1.0 : 0.0, linalg::Transpose::kTrans, linalg::Transpose::kNoTrans);
   }
 
   if (db != nullptr) {
@@ -116,13 +114,11 @@ void linear_vjp(ConstMatrixView X,
 
   if (!dX.empty()) {
     assert(dX.rows() == T && dX.cols() == W.rows());
-    linalg::gemm(dY, W, dX, 1.0, accumulate_dx ? 1.0 : 0.0,
-                 linalg::Transpose::kNoTrans, linalg::Transpose::kTrans);
+    linalg::gemm(dY, W, dX, 1.0, accumulate_dx ? 1.0 : 0.0, linalg::Transpose::kNoTrans, linalg::Transpose::kTrans);
   }
 }
 
-void tanh_vjp(const double* x, const double* dy, double* dx, std::size_t n,
-              bool accumulate_dx) noexcept {
+void tanh_vjp(const double* x, const double* dy, double* dx, std::size_t n, bool accumulate_dx) noexcept {
   if (accumulate_dx) {
     for (std::size_t i = 0; i < n; ++i) {
       const double t = std::tanh(x[i]);
@@ -136,8 +132,7 @@ void tanh_vjp(const double* x, const double* dy, double* dx, std::size_t n,
   }
 }
 
-void tanh_vjp_from_output(const double* y, const double* dy, double* dx, std::size_t n,
-                          bool accumulate_dx) noexcept {
+void tanh_vjp_from_output(const double* y, const double* dy, double* dx, std::size_t n, bool accumulate_dx) noexcept {
 #if defined(__AVX512F__)
   const __m512d vone = _mm512_set1_pd(1.0);
   const std::size_t vec_end = n & ~std::size_t(7);
@@ -166,15 +161,16 @@ void tanh_vjp_from_output(const double* y, const double* dy, double* dx, std::si
   }
 #else
   if (accumulate_dx) {
-    for (std::size_t i = 0; i < n; ++i) dx[i] = std::fma(dy[i], 1.0 - y[i] * y[i], dx[i]);
+    for (std::size_t i = 0; i < n; ++i)
+      dx[i] = std::fma(dy[i], 1.0 - y[i] * y[i], dx[i]);
   } else {
-    for (std::size_t i = 0; i < n; ++i) dx[i] = dy[i] * (1.0 - y[i] * y[i]);
+    for (std::size_t i = 0; i < n; ++i)
+      dx[i] = dy[i] * (1.0 - y[i] * y[i]);
   }
 #endif
 }
 
-void silu_vjp(const double* x, const double* dy, double* dx, std::size_t n,
-              bool accumulate_dx) noexcept {
+void silu_vjp(const double* x, const double* dy, double* dx, std::size_t n, bool accumulate_dx) noexcept {
   for (std::size_t i = 0; i < n; ++i) {
     const double xi = x[i];
     const double s = stable_sigmoid(xi);
@@ -183,8 +179,7 @@ void silu_vjp(const double* x, const double* dy, double* dx, std::size_t n,
   }
 }
 
-void gelu_vjp(const double* x, const double* dy, double* dx, std::size_t n,
-              bool accumulate_dx) noexcept {
+void gelu_vjp(const double* x, const double* dy, double* dx, std::size_t n, bool accumulate_dx) noexcept {
   constexpr double kInvSqrt2 = 0.70710678118654752440084436210485;
   constexpr double kInvSqrt2Pi = 0.39894228040143267793994605993438;
   for (std::size_t i = 0; i < n; ++i) {
@@ -196,16 +191,14 @@ void gelu_vjp(const double* x, const double* dy, double* dx, std::size_t n,
   }
 }
 
-void softplus_vjp(const double* x, const double* dy, double* dx, std::size_t n,
-                  bool accumulate_dx) noexcept {
+void softplus_vjp(const double* x, const double* dy, double* dx, std::size_t n, bool accumulate_dx) noexcept {
   for (std::size_t i = 0; i < n; ++i) {
     const double s = stable_sigmoid(x[i]);
     dx[i] = accumulate_dx ? std::fma(dy[i], s, dx[i]) : (dy[i] * s);
   }
 }
 
-void exp_vjp(const double* x, const double* dy, double* dx, std::size_t n,
-             bool accumulate_dx) noexcept {
+void exp_vjp(const double* x, const double* dy, double* dx, std::size_t n, bool accumulate_dx) noexcept {
   for (std::size_t i = 0; i < n; ++i) {
     const double e = std::exp(x[i]);
     dx[i] = accumulate_dx ? std::fma(dy[i], e, dx[i]) : (dy[i] * e);
@@ -227,11 +220,14 @@ void layernorm_vjp(ConstMatrixView X,
   if (!dX.empty()) {
     assert(dX.rows() == T && dX.cols() == C);
   }
-  if (C == 0) return;
+  if (C == 0)
+    return;
 
   if (!accumulate_params) {
-    if (dgamma != nullptr) std::memset(dgamma, 0, C * sizeof(double));
-    if (dbeta != nullptr) std::memset(dbeta, 0, C * sizeof(double));
+    if (dgamma != nullptr)
+      std::memset(dgamma, 0, C * sizeof(double));
+    if (dbeta != nullptr)
+      std::memset(dbeta, 0, C * sizeof(double));
   }
 
   const double inv_c = 1.0 / static_cast<double>(C);
@@ -251,7 +247,8 @@ void layernorm_vjp(ConstMatrixView X,
     const double* dyr = dY.row_ptr(t);
 
     double mean = 0.0;
-    for (std::size_t c = 0; c < C; ++c) mean += xr[c];
+    for (std::size_t c = 0; c < C; ++c)
+      mean += xr[c];
     mean *= inv_c;
 
     double var = 0.0;
@@ -268,8 +265,10 @@ void layernorm_vjp(ConstMatrixView X,
       const double xh = (xr[c] - mean) * s;
       const double dyc = dyr[c];
       xhat[c] = xh;
-      if (dgamma != nullptr) dgamma[c] = std::fma(dyc, xh, dgamma[c]);
-      if (dbeta != nullptr) dbeta[c] += dyc;
+      if (dgamma != nullptr)
+        dgamma[c] = std::fma(dyc, xh, dgamma[c]);
+      if (dbeta != nullptr)
+        dbeta[c] += dyc;
 
       const double dxh = (gamma != nullptr) ? (dyc * gamma[c]) : dyc;
       dxhat[c] = dxh;
@@ -308,7 +307,8 @@ void rmsnorm_vjp(ConstMatrixView X,
   if (!dX.empty()) {
     assert(dX.rows() == T && dX.cols() == C);
   }
-  if (C == 0) return;
+  if (C == 0)
+    return;
 
   if (!accumulate_params && dgamma != nullptr) {
     std::memset(dgamma, 0, C * sizeof(double));
@@ -342,7 +342,8 @@ void rmsnorm_vjp(ConstMatrixView X,
       const double xh = xr[c] * s;
       const double dyc = dyr[c];
       xhat[c] = xh;
-      if (dgamma != nullptr) dgamma[c] = std::fma(dyc, xh, dgamma[c]);
+      if (dgamma != nullptr)
+        dgamma[c] = std::fma(dyc, xh, dgamma[c]);
       const double dxh = (gamma != nullptr) ? (dyc * gamma[c]) : dyc;
       dxhat[c] = dxh;
       mean_dxhat_xhat = std::fma(dxh, xh, mean_dxhat_xhat);
@@ -364,15 +365,13 @@ void rmsnorm_vjp(ConstMatrixView X,
   }
 }
 
-void softmax_vjp(ConstMatrixView S,
-                 ConstMatrixView dP,
-                 MatrixView<double> dS,
-                 bool accumulate_ds) {
+void softmax_vjp(ConstMatrixView S, ConstMatrixView dP, MatrixView<double> dS, bool accumulate_ds) {
   const std::size_t T = S.rows();
   const std::size_t K = S.cols();
   assert(dP.rows() == T && dP.cols() == K);
   assert(dS.rows() == T && dS.cols() == K);
-  if (T == 0 || K == 0) return;
+  if (T == 0 || K == 0)
+    return;
 
   constexpr std::size_t kSmallBuf = 256;
   std::array<double, kSmallBuf> stack_p{};
@@ -389,7 +388,8 @@ void softmax_vjp(ConstMatrixView S,
 
     double max_s = sr[0];
     for (std::size_t k = 1; k < K; ++k) {
-      if (sr[k] > max_s) max_s = sr[k];
+      if (sr[k] > max_s)
+        max_s = sr[k];
     }
     double sum_e = 0.0;
     for (std::size_t k = 0; k < K; ++k) {
@@ -415,10 +415,7 @@ void softmax_vjp(ConstMatrixView S,
   }
 }
 
-void softmax_vjp_from_probs(ConstMatrixView P,
-                            ConstMatrixView dP,
-                            MatrixView<double> dS,
-                            bool accumulate_ds) noexcept {
+void softmax_vjp_from_probs(ConstMatrixView P, ConstMatrixView dP, MatrixView<double> dS, bool accumulate_ds) noexcept {
   const std::size_t T = P.rows();
   const std::size_t K = P.cols();
   assert(dP.rows() == T && dP.cols() == K);
@@ -432,9 +429,11 @@ void softmax_vjp_from_probs(ConstMatrixView P,
       dot_p_dp = std::fma(pr[k], dpr[k], dot_p_dp);
     }
     if (accumulate_ds) {
-      for (std::size_t k = 0; k < K; ++k) dsr[k] = std::fma(pr[k], dpr[k] - dot_p_dp, dsr[k]);
+      for (std::size_t k = 0; k < K; ++k)
+        dsr[k] = std::fma(pr[k], dpr[k] - dot_p_dp, dsr[k]);
     } else {
-      for (std::size_t k = 0; k < K; ++k) dsr[k] = pr[k] * (dpr[k] - dot_p_dp);
+      for (std::size_t k = 0; k < K; ++k)
+        dsr[k] = pr[k] * (dpr[k] - dot_p_dp);
     }
   }
 }
@@ -465,7 +464,8 @@ void scaled_dot_product_attention_vjp(ConstMatrixView Q,
     dK.set_zero();
     dV.set_zero();
   }
-  if (T_q == 0 || T_kv == 0 || qkv_dim == 0) return;
+  if (T_q == 0 || T_kv == 0 || qkv_dim == 0)
+    return;
 
   const double eff_scale = (scale > 0.0) ? scale : (1.0 / std::sqrt(static_cast<double>(head_dim)));
 
@@ -496,7 +496,8 @@ void scaled_dot_product_attention_vjp(ConstMatrixView Q,
       double* pr = P.row_ptr(t);
       double max_s = sr[0];
       for (std::size_t j = 1; j < T_kv; ++j) {
-        if (sr[j] > max_s) max_s = sr[j];
+        if (sr[j] > max_s)
+          max_s = sr[j];
       }
       double sum_e = 0.0;
       for (std::size_t j = 0; j < T_kv; ++j) {
@@ -504,7 +505,8 @@ void scaled_dot_product_attention_vjp(ConstMatrixView Q,
         sum_e += pr[j];
       }
       const double inv_sum = 1.0 / sum_e;
-      for (std::size_t j = 0; j < T_kv; ++j) pr[j] *= inv_sum;
+      for (std::size_t j = 0; j < T_kv; ++j)
+        pr[j] *= inv_sum;
     }
 
     // 2. Backprop through Ah = P * Vh:
@@ -519,10 +521,8 @@ void scaled_dot_product_attention_vjp(ConstMatrixView Q,
     // 4. Backprop through S = eff_scale * Qh * Kh^T:
     //    dQh += eff_scale * dS * Kh
     //    dKh += eff_scale * dS^T * Qh
-    linalg::gemm(dS, Kh, dQh, eff_scale, 1.0,
-                 linalg::Transpose::kNoTrans, linalg::Transpose::kNoTrans);
-    linalg::gemm(dS, Qh, dKh, eff_scale, 1.0,
-                 linalg::Transpose::kTrans, linalg::Transpose::kNoTrans);
+    linalg::gemm(dS, Kh, dQh, eff_scale, 1.0, linalg::Transpose::kNoTrans, linalg::Transpose::kNoTrans);
+    linalg::gemm(dS, Qh, dKh, eff_scale, 1.0, linalg::Transpose::kTrans, linalg::Transpose::kNoTrans);
   }
 }
 
@@ -585,7 +585,8 @@ void attention_vjp(ConstMatrixView query,
       double* pr = P.row_ptr(t);
       double max_s = sr[0];
       for (std::size_t j = 1; j < T_kv; ++j) {
-        if (sr[j] > max_s) max_s = sr[j];
+        if (sr[j] > max_s)
+          max_s = sr[j];
       }
       double sum_e = 0.0;
       for (std::size_t j = 0; j < T_kv; ++j) {
@@ -593,29 +594,31 @@ void attention_vjp(ConstMatrixView query,
         sum_e += pr[j];
       }
       const double inv_sum = 1.0 / sum_e;
-      for (std::size_t j = 0; j < T_kv; ++j) pr[j] *= inv_sum;
+      for (std::size_t j = 0; j < T_kv; ++j)
+        pr[j] *= inv_sum;
     }
     linalg::gemm(P, Vh, Ah, 1.0, 0.0);
   }
 
   // 1. Backprop output projection `out = attn_concat * W_out`:
   MatrixView<double> dAttn = make_arena_matrix<double>(arena, T_q, qkv_dim, false);
-  linear_vjp(attn_concat, W_out, dOut, dAttn, dW_out, nullptr,
-             accumulate_params, false, kfac_sink, out_block_idx);
+  linear_vjp(attn_concat, W_out, dOut, dAttn, dW_out, nullptr, accumulate_params, false, kfac_sink, out_block_idx);
 
   // 2. Backprop scaled dot-product attention -> dQ, dK, dV:
   MatrixView<double> dQ = make_arena_matrix<double>(arena, T_q, qkv_dim, false);
   MatrixView<double> dK = make_arena_matrix<double>(arena, T_kv, qkv_dim, false);
   MatrixView<double> dV = make_arena_matrix<double>(arena, T_kv, qkv_dim, false);
-  scaled_dot_product_attention_vjp(Q, K, V, dAttn, num_heads, head_dim,
-                                   dQ, dK, dV, &arena, eff_scale, false);
+  scaled_dot_product_attention_vjp(Q, K, V, dAttn, num_heads, head_dim, dQ, dK, dV, &arena, eff_scale, false);
 
   // 3. Zero d_query/d_key/d_value first if `!accumulate_dx`, then accumulate (`+=`) all 3 so
   //    self-attention (`d_query == d_key == d_value == dX`) sums `dQ*W_q^T + dK*W_k^T + dV*W_v^T`!
   if (!accumulate_dx) {
-    if (!d_query.empty()) d_query.set_zero();
-    if (!d_key.empty()) d_key.set_zero();
-    if (!d_value.empty()) d_value.set_zero();
+    if (!d_query.empty())
+      d_query.set_zero();
+    if (!d_key.empty())
+      d_key.set_zero();
+    if (!d_value.empty())
+      d_value.set_zero();
   }
 
   linear_vjp(query, W_q, dQ, d_query, dW_q, nullptr, accumulate_params, true, kfac_sink, q_block_idx);
@@ -703,9 +706,7 @@ linalg::SlogdetResult logdet_matmul_vjp(const double* signs,
     }
   }
 
-  return linalg::SlogdetResult{sum_c > 0.0 ? 1.0 : -1.0,
-                               max_log + std::log(std::abs(sum_c)),
-                               0};
+  return linalg::SlogdetResult{sum_c > 0.0 ? 1.0 : -1.0, max_log + std::log(std::abs(sum_c)), 0};
 }
 
 }  // namespace ferminet::core::vjp

@@ -26,7 +26,8 @@ __global__ void reduce_finalize_f64_kernel(const double* partials,
 }
 __global__ void set_scaled_identity_f64_kernel(double* M, std::size_t n, double diag_val) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= n * n) return;
+  if (idx >= n * n)
+    return;
   M[idx] = ((idx / n) == (idx % n)) ? diag_val : 0.0;
 }
 
@@ -42,7 +43,8 @@ __global__ void check_chol_lower_f64_kernel(const double* chol_lower,
   }
   __syncthreads();
   if (s_bad != 0) {
-    if (threadIdx.x == 0) *d_ok_out = 0;
+    if (threadIdx.x == 0)
+      *d_ok_out = 0;
     return;
   }
 
@@ -71,7 +73,8 @@ __global__ void scale_eigvecs_inv_f64_kernel(const double* V,
                                              double min_eig_clamp,
                                              double add_damping) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= n * n) return;
+  if (idx >= n * n)
+    return;
   const std::size_t c = idx % n;
   const double clamped = fmax(eigs[c], min_eig_clamp);
   const double inv_e = scale_out / fmax(clamped + add_damping, 1.0e-30);
@@ -84,8 +87,7 @@ void launch_reduce_finalize_f64(CudaContext& ctx,
                                 std::size_t num_blocks,
                                 std::size_t num_metrics,
                                 double* d_out_metrics) {
-  reduce_finalize_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
-      d_partials, num_blocks, num_metrics, d_out_metrics);
+  reduce_finalize_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(d_partials, num_blocks, num_metrics, d_out_metrics);
   FERMINET_CUDA_LAUNCH_CHECK();
 }
 
@@ -95,8 +97,8 @@ void launch_check_chol_lower_f64(CudaContext& ctx,
                                  double min_pivot,
                                  const int* d_cusolver_info,
                                  int* d_ok_out) {
-  check_chol_lower_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
-      d_chol_lower, n, min_pivot, d_cusolver_info, d_ok_out);
+  check_chol_lower_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(d_chol_lower, n, min_pivot, d_cusolver_info,
+                                                                     d_ok_out);
   FERMINET_CUDA_LAUNCH_CHECK();
 }
 
@@ -108,10 +110,11 @@ void launch_scale_eigvecs_inv_f64(CudaContext& ctx,
                                   double scale_out,
                                   double min_eig_clamp,
                                   double add_damping) {
-  if (n == 0) return;
+  if (n == 0)
+    return;
   const unsigned int blk = static_cast<unsigned int>((n * n + kBlockThreads - 1) / kBlockThreads);
-  scale_eigvecs_inv_f64_kernel<<<blk, kBlockThreads, 0, ctx.stream()>>>(
-      d_V, d_eigs, d_V_scaled, n, scale_out, min_eig_clamp, add_damping);
+  scale_eigvecs_inv_f64_kernel<<<blk, kBlockThreads, 0, ctx.stream()>>>(d_V, d_eigs, d_V_scaled, n, scale_out,
+                                                                        min_eig_clamp, add_damping);
   FERMINET_CUDA_LAUNCH_CHECK();
 }
 template <typename T>
@@ -122,14 +125,15 @@ void invert_psd_scaled_fp64_on_gpu(CudaContext& ctx,
                                    DeviceBuffer<T>& d_inv_out,
                                    DeviceBuffer<int>& d_info_buf) {
   d_inv_out.resize(n * n, false, ctx.stream());
-  if (n == 0) return;
-  if (d_info_buf.size() < 2) d_info_buf.resize(2, false, ctx.stream());
+  if (n == 0)
+    return;
+  if (d_info_buf.size() < 2)
+    d_info_buf.resize(2, false, ctx.stream());
 
   DeviceArenaScope scope(ctx.arena());
   if (n == 1) {
     double h_m = 0.0;
-    FERMINET_CUDA_CHECK(
-        cudaMemcpyAsync(&h_m, d_M_f64, sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(&h_m, d_M_f64, sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
     ctx.synchronize();
     T* stg = ctx.staging_ptr<T>(1);
     stg[0] = static_cast<T>(scale_out / std::max(h_m, 1.0e-30));
@@ -139,23 +143,20 @@ void invert_psd_scaled_fp64_on_gpu(CudaContext& ctx,
   }
 
   double* d_chol = ctx.arena().alloc<double>(n * n);
-  FERMINET_CUDA_CHECK(
-      cudaMemcpyAsync(d_chol, d_M_f64, n * n * sizeof(double), cudaMemcpyDeviceToDevice, ctx.stream()));
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_chol, d_M_f64, n * n * sizeof(double), cudaMemcpyDeviceToDevice, ctx.stream()));
 
   const int ni = static_cast<int>(n);
   int lwork = 0;
-  FERMINET_CUSOLVER_CHECK(
-      cusolverDnDpotrf_bufferSize(ctx.cusolver(), CUBLAS_FILL_MODE_UPPER, ni, d_chol, ni, &lwork));
+  FERMINET_CUSOLVER_CHECK(cusolverDnDpotrf_bufferSize(ctx.cusolver(), CUBLAS_FILL_MODE_UPPER, ni, d_chol, ni, &lwork));
   double* d_work = ctx.arena().alloc<double>(static_cast<std::size_t>(std::max(lwork, 1)));
-  FERMINET_CUSOLVER_CHECK(cusolverDnDpotrf(ctx.cusolver(), CUBLAS_FILL_MODE_UPPER, ni, d_chol, ni,
-                                           d_work, lwork, d_info_buf.data()));
+  FERMINET_CUSOLVER_CHECK(
+      cusolverDnDpotrf(ctx.cusolver(), CUBLAS_FILL_MODE_UPPER, ni, d_chol, ni, d_work, lwork, d_info_buf.data()));
 
-  check_chol_lower_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
-      d_chol, n, 1.0e-30, d_info_buf.data(), d_info_buf.data() + 1);
+  check_chol_lower_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(d_chol, n, 1.0e-30, d_info_buf.data(),
+                                                                     d_info_buf.data() + 1);
   FERMINET_CUDA_LAUNCH_CHECK();
   int h_ok = 0;
-  FERMINET_CUDA_CHECK(cudaMemcpyAsync(&h_ok, d_info_buf.data() + 1, sizeof(int),
-                                      cudaMemcpyDeviceToHost, ctx.stream()));
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(&h_ok, d_info_buf.data() + 1, sizeof(int), cudaMemcpyDeviceToHost, ctx.stream()));
   ctx.synchronize();
 
   double* d_X = ctx.arena().alloc<double>(n * n);
@@ -164,12 +165,10 @@ void invert_psd_scaled_fp64_on_gpu(CudaContext& ctx,
     set_scaled_identity_f64_kernel<<<blk, kBlockThreads, 0, ctx.stream()>>>(d_X, n, scale_out);
     FERMINET_CUDA_LAUNCH_CHECK();
     const double one = 1.0;
-    FERMINET_CUBLAS_CHECK(cublasDtrsm(ctx.cublas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER,
-                                      CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT, ni, ni, &one, d_chol, ni,
-                                      d_X, ni));
-    FERMINET_CUBLAS_CHECK(cublasDtrsm(ctx.cublas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER,
-                                      CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT, ni, ni, &one, d_chol, ni,
-                                      d_X, ni));
+    FERMINET_CUBLAS_CHECK(cublasDtrsm(ctx.cublas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N,
+                                      CUBLAS_DIAG_NON_UNIT, ni, ni, &one, d_chol, ni, d_X, ni));
+    FERMINET_CUBLAS_CHECK(cublasDtrsm(ctx.cublas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_T,
+                                      CUBLAS_DIAG_NON_UNIT, ni, ni, &one, d_chol, ni, d_X, ni));
     symmetrize_cast_f64_to_T_kernel<T><<<blk, kBlockThreads, 0, ctx.stream()>>>(d_X, d_inv_out.data(), n);
     FERMINET_CUDA_LAUNCH_CHECK();
     return;
@@ -181,11 +180,10 @@ void invert_psd_scaled_fp64_on_gpu(CudaContext& ctx,
   double* d_Vs = ctx.arena().alloc<double>(n * n);
   blas::syevd_device<double>(ctx, ConstDeviceMatrixView<double>(d_M_f64, n, n, n), d_eigs,
                              DeviceMatrixView<double>(d_V, n, n, n));
-  scale_eigvecs_inv_f64_kernel<<<blk, kBlockThreads, 0, ctx.stream()>>>(
-      d_V, d_eigs, d_Vs, n, scale_out, 1.0e-30, 0.0);
+  scale_eigvecs_inv_f64_kernel<<<blk, kBlockThreads, 0, ctx.stream()>>>(d_V, d_eigs, d_Vs, n, scale_out, 1.0e-30, 0.0);
   FERMINET_CUDA_LAUNCH_CHECK();
-  blas::gemm<double>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, n, n, n, 1.0, d_Vs, n,
-                     d_V, n, 0.0, d_X, n);
+  blas::gemm<double>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, n, n, n, 1.0, d_Vs, n, d_V, n, 0.0, d_X,
+                     n);
   symmetrize_cast_f64_to_T_kernel<T><<<blk, kBlockThreads, 0, ctx.stream()>>>(d_X, d_inv_out.data(), n);
   FERMINET_CUDA_LAUNCH_CHECK();
 }
@@ -198,12 +196,14 @@ __global__ void ozaki_quantize_rows_f64_kernel(const double* __restrict__ X,
                                                std::int8_t* __restrict__ X_q,
                                                int* __restrict__ s_row) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x);
-  if (i >= rows_p) return;
+  if (i >= rows_p)
+    return;
   const std::size_t slice_stride = rows_p * K_p;
   const std::size_t row_off = i * K_p;
   if (i >= rows) {
     for (std::size_t k = threadIdx.x; k < K_p; k += blockDim.x) {
-      for (int s = 0; s < ozaki::kOzakiS; ++s) X_q[static_cast<std::size_t>(s) * slice_stride + row_off + k] = 0;
+      for (int s = 0; s < ozaki::kOzakiS; ++s)
+        X_q[static_cast<std::size_t>(s) * slice_stride + row_off + k] = 0;
     }
     return;
   }
@@ -266,7 +266,8 @@ __global__ void ozaki_quantize_cols_f64_kernel(const double* __restrict__ X,
   if (ty == 0u) {
     double tot = 0.0;
 #pragma unroll
-    for (int w = 0; w < 8; ++w) tot += s_partial[w][tx];
+    for (int w = 0; w < 8; ++w)
+      tot += s_partial[w][tx];
     const double nrm = sqrt(tot);
     int sh = 0;
     if (!isfinite(tot) || !isfinite(nrm)) {
@@ -275,7 +276,8 @@ __global__ void ozaki_quantize_cols_f64_kernel(const double* __restrict__ X,
       sh = ozaki::kOzakiBits - (ilogb(nrm) + 1);
     }
     s_sh[tx] = sh;
-    if (j_col < cols) s_col[j_col] = sh;
+    if (j_col < cols)
+      s_col[j_col] = sh;
   }
   __syncthreads();
 
@@ -316,7 +318,8 @@ __global__ void ozaki_crt_fixed96_f64_kernel(const std::int32_t* __restrict__ C_
                                              std::size_t ldc) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t total = M * N;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
   const std::size_t i = idx / N;
   const std::size_t j = idx - i * N;
   const int sa = s_A[i];
@@ -325,20 +328,19 @@ __global__ void ozaki_crt_fixed96_f64_kernel(const std::int32_t* __restrict__ C_
     C_out[i * ldc + j] = nan("");
     return;
   }
-  const double val = ozaki::oz_crt_reconstruct_15_f64(
-      C_q, M_p * N_p, i * N_p + j, sa + sb);
+  const double val = ozaki::oz_crt_reconstruct_15_f64(C_q, M_p * N_p, i * N_p + j, sa + sb);
   double& dst = C_out[i * ldc + j];
   dst = (beta == 0.0) ? val : fma(beta, dst, val);
 }
 
 void ozaki_fp64_gram_aat(CudaContext& ctx,
-                                const double* d_A,
-                                std::size_t N,
-                                std::size_t K,
-                                std::size_t lda,
-                                double beta,
-                                double* d_C,
-                                std::size_t ldc) {
+                         const double* d_A,
+                         std::size_t N,
+                         std::size_t K,
+                         std::size_t lda,
+                         double beta,
+                         double* d_C,
+                         std::size_t ldc) {
   const std::size_t N_p = ((N + 15u) / 16u) * 16u;
   // Bound INT32 accumulator (K_chunk <= 65536) and INT8 scratch (<= 64 MiB):
   const std::size_t max_k_mem =
@@ -358,28 +360,26 @@ void ozaki_fp64_gram_aat(CudaContext& ctx,
         d_A + k0, N, kc, lda, N_p, kc_p, d_Aq, d_sA);
     FERMINET_CUDA_LAUNCH_CHECK();
     FERMINET_CUBLAS_CHECK(cublasGemmStridedBatchedEx(
-        ctx.cublas(), CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(N_p), static_cast<int>(N_p),
-        static_cast<int>(kc_p), &ialpha, d_Aq, CUDA_R_8I, static_cast<int>(kc_p),
-        static_cast<long long>(N_p * kc_p), d_Aq, CUDA_R_8I, static_cast<int>(kc_p),
-        static_cast<long long>(N_p * kc_p), &ibeta, d_Gq, CUDA_R_32I, static_cast<int>(N_p),
-        static_cast<long long>(N_p * N_p), ozaki::kOzakiS, CUBLAS_COMPUTE_32I,
-        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        ctx.cublas(), CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(N_p), static_cast<int>(N_p), static_cast<int>(kc_p),
+        &ialpha, d_Aq, CUDA_R_8I, static_cast<int>(kc_p), static_cast<long long>(N_p * kc_p), d_Aq, CUDA_R_8I,
+        static_cast<int>(kc_p), static_cast<long long>(N_p * kc_p), &ibeta, d_Gq, CUDA_R_32I, static_cast<int>(N_p),
+        static_cast<long long>(N_p * N_p), ozaki::kOzakiS, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     const unsigned int nb = static_cast<unsigned int>((N * N + kBlockThreads - 1) / kBlockThreads);
     const double cur_beta = (k0 == 0) ? beta : 1.0;
-    ozaki_crt_fixed96_f64_kernel<<<nb, kBlockThreads, 0, ctx.stream()>>>(
-        d_Gq, N, N, N_p, N_p, d_sA, d_sA, cur_beta, d_C, ldc);
+    ozaki_crt_fixed96_f64_kernel<<<nb, kBlockThreads, 0, ctx.stream()>>>(d_Gq, N, N, N_p, N_p, d_sA, d_sA, cur_beta,
+                                                                         d_C, ldc);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
 void ozaki_fp64_kron_pair(CudaContext& ctx,
-                                 std::size_t d_a,
-                                 std::size_t d_g,
-                                 std::size_t M,
-                                 const double* d_Q_A,
-                                 const double* d_Q_G,
-                                 double* d_V_amg,
-                                 double* d_tmp_amg) {
+                          std::size_t d_a,
+                          std::size_t d_g,
+                          std::size_t M,
+                          const double* d_Q_A,
+                          const double* d_Q_G,
+                          double* d_V_amg,
+                          double* d_tmp_amg) {
   const std::size_t da_p = ((d_a + 15u) / 16u) * 16u;
   const std::size_t dg_p = ((d_g + 15u) / 16u) * 16u;
   const std::int32_t ialpha = 1, ibeta = 0;
@@ -389,15 +389,16 @@ void ozaki_fp64_kron_pair(CudaContext& ctx,
     DeviceArenaScope qa_scope(ctx.arena());
     auto* d_QAq = ctx.arena().alloc<std::int8_t>(static_cast<std::size_t>(ozaki::kOzakiS) * da_p * da_p);
     int* d_sQA = ctx.arena().alloc<int>(d_a);
-    ozaki_quantize_cols_f64_kernel<<<static_cast<unsigned int>((da_p + 31u) / 32u), dim3(32, 8), 0,
-                                     ctx.stream()>>>(d_Q_A, d_a, d_a, d_a, da_p, da_p, d_QAq, d_sQA);
+    ozaki_quantize_cols_f64_kernel<<<static_cast<unsigned int>((da_p + 31u) / 32u), dim3(32, 8), 0, ctx.stream()>>>(
+        d_Q_A, d_a, d_a, d_a, da_p, da_p, d_QAq, d_sQA);
     FERMINET_CUDA_LAUNCH_CHECK();
 
     const std::size_t N_tot = M * d_g;
     // Keep C_q <= ~32 MiB on large-L2 GPUs (L4 48 MB) and <= ~64 MiB VRAM on all GPUs:
     const std::size_t target_cq = (ctx.props().l2_cache_bytes >= (16ULL << 20)) ? (32ULL << 20) : (64ULL << 20);
     const std::size_t N_chunk = std::max<std::size_t>(
-        256u, std::min<std::size_t>(N_tot, (target_cq / (static_cast<std::size_t>(ozaki::kOzakiS) * da_p * 4u)) & ~15ULL));
+        256u,
+        std::min<std::size_t>(N_tot, (target_cq / (static_cast<std::size_t>(ozaki::kOzakiS) * da_p * 4u)) & ~15ULL));
     for (std::size_t j0 = 0; j0 < N_tot; j0 += N_chunk) {
       DeviceArenaScope scope(ctx.arena());
       const std::size_t nc = std::min(N_chunk, N_tot - j0);
@@ -405,20 +406,18 @@ void ozaki_fp64_kron_pair(CudaContext& ctx,
       auto* d_Bq = ctx.arena().alloc<std::int8_t>(static_cast<std::size_t>(ozaki::kOzakiS) * nc_p * da_p);
       auto* d_Cq = ctx.arena().alloc<std::int32_t>(static_cast<std::size_t>(ozaki::kOzakiS) * da_p * nc_p);
       int* d_sB = ctx.arena().alloc<int>(nc);
-      ozaki_quantize_cols_f64_kernel<<<static_cast<unsigned int>((nc_p + 31u) / 32u), dim3(32, 8), 0,
-                                       ctx.stream()>>>(
+      ozaki_quantize_cols_f64_kernel<<<static_cast<unsigned int>((nc_p + 31u) / 32u), dim3(32, 8), 0, ctx.stream()>>>(
           d_V_amg + j0, d_a, nc, N_tot, da_p, nc_p, d_Bq, d_sB);
       FERMINET_CUDA_LAUNCH_CHECK();
       FERMINET_CUBLAS_CHECK(cublasGemmStridedBatchedEx(
           ctx.cublas(), CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(nc_p), static_cast<int>(da_p),
-          static_cast<int>(da_p), &ialpha, d_Bq, CUDA_R_8I, static_cast<int>(da_p),
-          static_cast<long long>(nc_p * da_p), d_QAq, CUDA_R_8I, static_cast<int>(da_p),
-          static_cast<long long>(da_p * da_p), &ibeta, d_Cq, CUDA_R_32I, static_cast<int>(nc_p),
-          static_cast<long long>(da_p * nc_p), ozaki::kOzakiS, CUBLAS_COMPUTE_32I,
+          static_cast<int>(da_p), &ialpha, d_Bq, CUDA_R_8I, static_cast<int>(da_p), static_cast<long long>(nc_p * da_p),
+          d_QAq, CUDA_R_8I, static_cast<int>(da_p), static_cast<long long>(da_p * da_p), &ibeta, d_Cq, CUDA_R_32I,
+          static_cast<int>(nc_p), static_cast<long long>(da_p * nc_p), ozaki::kOzakiS, CUBLAS_COMPUTE_32I,
           CUBLAS_GEMM_DEFAULT_TENSOR_OP));
       const unsigned int nb = static_cast<unsigned int>((d_a * nc + kBlockThreads - 1) / kBlockThreads);
-      ozaki_crt_fixed96_f64_kernel<<<nb, kBlockThreads, 0, ctx.stream()>>>(
-          d_Cq, d_a, nc, da_p, nc_p, d_sQA, d_sB, 0.0, d_tmp_amg + j0, N_tot);
+      ozaki_crt_fixed96_f64_kernel<<<nb, kBlockThreads, 0, ctx.stream()>>>(d_Cq, d_a, nc, da_p, nc_p, d_sQA, d_sB, 0.0,
+                                                                           d_tmp_amg + j0, N_tot);
       FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
@@ -428,14 +427,15 @@ void ozaki_fp64_kron_pair(CudaContext& ctx,
     DeviceArenaScope qg_scope(ctx.arena());
     auto* d_QGq = ctx.arena().alloc<std::int8_t>(static_cast<std::size_t>(ozaki::kOzakiS) * dg_p * dg_p);
     int* d_sQG = ctx.arena().alloc<int>(d_g);
-    ozaki_quantize_cols_f64_kernel<<<static_cast<unsigned int>((dg_p + 31u) / 32u), dim3(32, 8), 0,
-                                     ctx.stream()>>>(d_Q_G, d_g, d_g, d_g, dg_p, dg_p, d_QGq, d_sQG);
+    ozaki_quantize_cols_f64_kernel<<<static_cast<unsigned int>((dg_p + 31u) / 32u), dim3(32, 8), 0, ctx.stream()>>>(
+        d_Q_G, d_g, d_g, d_g, dg_p, dg_p, d_QGq, d_sQG);
     FERMINET_CUDA_LAUNCH_CHECK();
 
     const std::size_t M_tot = d_a * M;
     const std::size_t target_cq = (ctx.props().l2_cache_bytes >= (16ULL << 20)) ? (32ULL << 20) : (64ULL << 20);
     const std::size_t M_chunk = std::max<std::size_t>(
-        256u, std::min<std::size_t>(M_tot, (target_cq / (static_cast<std::size_t>(ozaki::kOzakiS) * dg_p * 4u)) & ~15ULL));
+        256u,
+        std::min<std::size_t>(M_tot, (target_cq / (static_cast<std::size_t>(ozaki::kOzakiS) * dg_p * 4u)) & ~15ULL));
     for (std::size_t m0 = 0; m0 < M_tot; m0 += M_chunk) {
       DeviceArenaScope scope(ctx.arena());
       const std::size_t mc = std::min(M_chunk, M_tot - m0);
@@ -451,33 +451,33 @@ void ozaki_fp64_kron_pair(CudaContext& ctx,
           static_cast<int>(dg_p), &ialpha, d_QGq, CUDA_R_8I, static_cast<int>(dg_p),
           static_cast<long long>(dg_p * dg_p), d_Aq, CUDA_R_8I, static_cast<int>(dg_p),
           static_cast<long long>(mc_p * dg_p), &ibeta, d_Cq, CUDA_R_32I, static_cast<int>(dg_p),
-          static_cast<long long>(mc_p * dg_p), ozaki::kOzakiS, CUBLAS_COMPUTE_32I,
-          CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+          static_cast<long long>(mc_p * dg_p), ozaki::kOzakiS, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
       const unsigned int nb = static_cast<unsigned int>((mc * d_g + kBlockThreads - 1) / kBlockThreads);
-      ozaki_crt_fixed96_f64_kernel<<<nb, kBlockThreads, 0, ctx.stream()>>>(
-          d_Cq, mc, d_g, mc_p, dg_p, d_sA, d_sQG, 0.0, d_V_amg + m0 * d_g, d_g);
+      ozaki_crt_fixed96_f64_kernel<<<nb, kBlockThreads, 0, ctx.stream()>>>(d_Cq, mc, d_g, mc_p, dg_p, d_sA, d_sQG, 0.0,
+                                                                           d_V_amg + m0 * d_g, d_g);
       FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 }
 
 void ozaki_fp64_right_mul_q(CudaContext& ctx,
-                                   std::size_t M_tot,
-                                   std::size_t d_g,
-                                   const double* d_tmp,
-                                   const double* d_Q_G,
-                                   double* d_out) {
+                            std::size_t M_tot,
+                            std::size_t d_g,
+                            const double* d_tmp,
+                            const double* d_Q_G,
+                            double* d_out) {
   const std::size_t dg_p = ((d_g + 15u) / 16u) * 16u;
   const std::int32_t ialpha = 1, ibeta = 0;
   DeviceArenaScope qg_scope(ctx.arena());
   auto* d_QGq = ctx.arena().alloc<std::int8_t>(static_cast<std::size_t>(ozaki::kOzakiS) * dg_p * dg_p);
   int* d_sQG = ctx.arena().alloc<int>(d_g);
-  ozaki_quantize_cols_f64_kernel<<<static_cast<unsigned int>((dg_p + 31u) / 32u), dim3(32, 8), 0,
-                                   ctx.stream()>>>(d_Q_G, d_g, d_g, d_g, dg_p, dg_p, d_QGq, d_sQG);
+  ozaki_quantize_cols_f64_kernel<<<static_cast<unsigned int>((dg_p + 31u) / 32u), dim3(32, 8), 0, ctx.stream()>>>(
+      d_Q_G, d_g, d_g, d_g, dg_p, dg_p, d_QGq, d_sQG);
   FERMINET_CUDA_LAUNCH_CHECK();
   const std::size_t target_cq = (ctx.props().l2_cache_bytes >= (16ULL << 20)) ? (32ULL << 20) : (64ULL << 20);
   const std::size_t M_chunk = std::max<std::size_t>(
-      256u, std::min<std::size_t>(M_tot, (target_cq / (static_cast<std::size_t>(ozaki::kOzakiS) * dg_p * 4u)) & ~15ULL));
+      256u,
+      std::min<std::size_t>(M_tot, (target_cq / (static_cast<std::size_t>(ozaki::kOzakiS) * dg_p * 4u)) & ~15ULL));
   for (std::size_t m0 = 0; m0 < M_tot; m0 += M_chunk) {
     DeviceArenaScope scope(ctx.arena());
     const std::size_t mc = std::min(M_chunk, M_tot - m0);
@@ -489,15 +489,13 @@ void ozaki_fp64_right_mul_q(CudaContext& ctx,
         d_tmp + m0 * d_g, mc, d_g, d_g, mc_p, dg_p, d_Aq, d_sA);
     FERMINET_CUDA_LAUNCH_CHECK();
     FERMINET_CUBLAS_CHECK(cublasGemmStridedBatchedEx(
-        ctx.cublas(), CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(dg_p), static_cast<int>(mc_p),
-        static_cast<int>(dg_p), &ialpha, d_QGq, CUDA_R_8I, static_cast<int>(dg_p),
-        static_cast<long long>(dg_p * dg_p), d_Aq, CUDA_R_8I, static_cast<int>(dg_p),
-        static_cast<long long>(mc_p * dg_p), &ibeta, d_Cq, CUDA_R_32I, static_cast<int>(dg_p),
-        static_cast<long long>(mc_p * dg_p), ozaki::kOzakiS, CUBLAS_COMPUTE_32I,
-        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        ctx.cublas(), CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(dg_p), static_cast<int>(mc_p), static_cast<int>(dg_p),
+        &ialpha, d_QGq, CUDA_R_8I, static_cast<int>(dg_p), static_cast<long long>(dg_p * dg_p), d_Aq, CUDA_R_8I,
+        static_cast<int>(dg_p), static_cast<long long>(mc_p * dg_p), &ibeta, d_Cq, CUDA_R_32I, static_cast<int>(dg_p),
+        static_cast<long long>(mc_p * dg_p), ozaki::kOzakiS, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     const unsigned int nb = static_cast<unsigned int>((mc * d_g + kBlockThreads - 1) / kBlockThreads);
-    ozaki_crt_fixed96_f64_kernel<<<nb, kBlockThreads, 0, ctx.stream()>>>(
-        d_Cq, mc, d_g, mc_p, dg_p, d_sA, d_sQG, 0.0, d_out + m0 * d_g, d_g);
+    ozaki_crt_fixed96_f64_kernel<<<nb, kBlockThreads, 0, ctx.stream()>>>(d_Cq, mc, d_g, mc_p, dg_p, d_sA, d_sQG, 0.0,
+                                                                         d_out + m0 * d_g, d_g);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
@@ -514,7 +512,8 @@ __global__ void split_rows_fp16x2_f32_kernel(const float* __restrict__ A,
                                              __half* __restrict__ A_lo,
                                              int* __restrict__ e_row) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x);
-  if (i >= N_p) return;
+  if (i >= N_p)
+    return;
   const std::size_t dst_off = i * K_p;
   if (i >= N) {
     for (std::size_t k = threadIdx.x; k < K_p; k += blockDim.x) {
@@ -529,10 +528,12 @@ __global__ void split_rows_fp16x2_f32_kernel(const float* __restrict__ A,
   int bad = 0;
   for (std::size_t k = threadIdx.x; k < K; k += blockDim.x) {
     const float rv = row[k];
-    if (!isfinite(rv)) bad = 1;
+    if (!isfinite(rv))
+      bad = 1;
     mx = fmaxf(mx, fabsf(rv));
   }
-  for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(kFullWarpMask, mx, off));
+  for (int off = 16; off > 0; off >>= 1)
+    mx = fmaxf(mx, __shfl_xor_sync(kFullWarpMask, mx, off));
   const int warp_bad = __any_sync(kFullWarpMask, bad);
   __shared__ float smem[8];
   __shared__ int s_bad[8];
@@ -580,7 +581,8 @@ __global__ void sym_combine_fp16x2_gram_kernel(const float* __restrict__ G_hh,
                                                float* __restrict__ C,
                                                std::size_t ldc) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= N * N) return;
+  if (idx >= N * N)
+    return;
   const std::size_t i = idx / N;
   const std::size_t j = idx - i * N;
   const int ei = e_row[i];
@@ -597,17 +599,17 @@ __global__ void sym_combine_fp16x2_gram_kernel(const float* __restrict__ G_hh,
 }
 
 void fp16x2_gram_aat_f32(CudaContext& ctx,
-                                const float* d_A,
-                                std::size_t N,
-                                std::size_t K,
-                                std::size_t lda,
-                                float beta,
-                                float* d_C,
-                                std::size_t ldc) {
+                         const float* d_A,
+                         std::size_t N,
+                         std::size_t K,
+                         std::size_t lda,
+                         float beta,
+                         float* d_C,
+                         std::size_t ldc) {
   const std::size_t N_p = ((N + 7u) / 8u) * 8u;
   // Bound FP16 scratch (d_Ah + d_Al = 4 * N_p * K_chunk bytes <= 32 MiB):
-  const std::size_t K_chunk = std::max<std::size_t>(
-      256u, std::min<std::size_t>(65536u, ((32ULL << 20) / (4u * N_p)) & ~7ULL));
+  const std::size_t K_chunk =
+      std::max<std::size_t>(256u, std::min<std::size_t>(65536u, ((32ULL << 20) / (4u * N_p)) & ~7ULL));
   const float one = 1.0f, zero = 0.0f;
 
   for (std::size_t k0 = 0; k0 < K; k0 += K_chunk) {
@@ -624,36 +626,33 @@ void fp16x2_gram_aat_f32(CudaContext& ctx,
         d_A + k0, N, kc, lda, N_p, kc_p, d_Ah, d_Al, d_erow);
     FERMINET_CUDA_LAUNCH_CHECK();
     FERMINET_CUBLAS_CHECK(cublasGemmEx(
-        ctx.cublas(), CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(N_p), static_cast<int>(N_p),
-        static_cast<int>(kc_p), &one, d_Ah, CUDA_R_16F, static_cast<int>(kc_p), d_Ah, CUDA_R_16F,
-        static_cast<int>(kc_p), &zero, d_Ghh, CUDA_R_32F, static_cast<int>(N_p), CUBLAS_COMPUTE_32F,
-        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        ctx.cublas(), CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(N_p), static_cast<int>(N_p), static_cast<int>(kc_p),
+        &one, d_Ah, CUDA_R_16F, static_cast<int>(kc_p), d_Ah, CUDA_R_16F, static_cast<int>(kc_p), &zero, d_Ghh,
+        CUDA_R_32F, static_cast<int>(N_p), CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     FERMINET_CUBLAS_CHECK(cublasGemmEx(
-        ctx.cublas(), CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(N_p), static_cast<int>(N_p),
-        static_cast<int>(kc_p), &one, d_Ah, CUDA_R_16F, static_cast<int>(kc_p), d_Al, CUDA_R_16F,
-        static_cast<int>(kc_p), &zero, d_Ghl, CUDA_R_32F, static_cast<int>(N_p), CUBLAS_COMPUTE_32F,
-        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        ctx.cublas(), CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(N_p), static_cast<int>(N_p), static_cast<int>(kc_p),
+        &one, d_Ah, CUDA_R_16F, static_cast<int>(kc_p), d_Al, CUDA_R_16F, static_cast<int>(kc_p), &zero, d_Ghl,
+        CUDA_R_32F, static_cast<int>(N_p), CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     const unsigned int nb = static_cast<unsigned int>((N * N + kBlockThreads - 1) / kBlockThreads);
     const float cur_beta = (k0 == 0) ? beta : 1.0f;
-    sym_combine_fp16x2_gram_kernel<<<nb, kBlockThreads, 0, ctx.stream()>>>(
-        d_Ghh, d_Ghl, d_erow, N, N_p, cur_beta, d_C, ldc);
+    sym_combine_fp16x2_gram_kernel<<<nb, kBlockThreads, 0, ctx.stream()>>>(d_Ghh, d_Ghl, d_erow, N, N_p, cur_beta, d_C,
+                                                                           ldc);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
-__global__ void max_abs_partials_f32_kernel(const float* __restrict__ X,
-                                            std::size_t n,
-                                            float* __restrict__ partials) {
+__global__ void max_abs_partials_f32_kernel(const float* __restrict__ X, std::size_t n, float* __restrict__ partials) {
   float mx = 0.0f;
   int bad = 0;
   const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-  for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
-       i += stride) {
+  for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
     const float xv = X[i];
-    if (!isfinite(xv)) bad = 1;
+    if (!isfinite(xv))
+      bad = 1;
     mx = fmaxf(mx, fabsf(xv));
   }
-  for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(kFullWarpMask, mx, off));
+  for (int off = 16; off > 0; off >>= 1)
+    mx = fmaxf(mx, __shfl_xor_sync(kFullWarpMask, mx, off));
   const int wbad = __any_sync(kFullWarpMask, bad);
   __shared__ float smem[8];
   __shared__ int sbad[8];
@@ -682,10 +681,12 @@ __global__ void finalize_exp_from_maxabs_f32_kernel(const float* __restrict__ pa
   int bad = 0;
   for (std::size_t i = threadIdx.x; i < n_blocks; i += blockDim.x) {
     const float pv = partials[i];
-    if (!isfinite(pv)) bad = 1;
+    if (!isfinite(pv))
+      bad = 1;
     mx = fmaxf(mx, pv);
   }
-  for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(kFullWarpMask, mx, off));
+  for (int off = 16; off > 0; off >>= 1)
+    mx = fmaxf(mx, __shfl_xor_sync(kFullWarpMask, mx, off));
   const int wbad = __any_sync(kFullWarpMask, bad);
   __shared__ float smem[8];
   __shared__ int sbad[8];
@@ -704,8 +705,10 @@ __global__ void finalize_exp_from_maxabs_f32_kernel(const float* __restrict__ pa
       gbad |= sbad[w];
     }
     int e = 0;
-    if (gbad || !isfinite(gmx)) e = ozaki::kTcNonFiniteExp;
-    else if (gmx > 1.0e-30f) e = ilogbf(gmx) - 2;
+    if (gbad || !isfinite(gmx))
+      e = ozaki::kTcNonFiniteExp;
+    else if (gmx > 1.0e-30f)
+      e = ilogbf(gmx) - 2;
     *e_out = e;
   }
 }
@@ -721,7 +724,8 @@ __global__ void split_pad_mat_fp16x2_f32_kernel(const float* __restrict__ X,
                                                 __half* __restrict__ X_lo) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t tot = rows_p * cols_p;
-  if (idx >= tot) return;
+  if (idx >= tot)
+    return;
   const std::size_t r = idx / cols_p;
   const std::size_t c = idx - r * cols_p;
   const int e = (e_ptr != nullptr) ? (*e_ptr) : 0;
@@ -741,7 +745,8 @@ __global__ void unpad_rescale_mat_f32_kernel(const float* __restrict__ C_pad,
                                              float* __restrict__ C_out,
                                              std::size_t ldc) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= rows * cols) return;
+  if (idx >= rows * cols)
+    return;
   const std::size_t r = idx / cols;
   const std::size_t c = idx - r * cols;
   const int e = (e_ptr != nullptr) ? (*e_ptr) : 0;
@@ -754,13 +759,13 @@ __global__ void unpad_rescale_mat_f32_kernel(const float* __restrict__ C_pad,
 }
 
 void fp16x3_kron_pair_f32(CudaContext& ctx,
-                                 std::size_t d_a,
-                                 std::size_t d_g,
-                                 std::size_t M,
-                                 const float* d_Q_A,
-                                 const float* d_Q_G,
-                                 float* d_V_amg,
-                                 float* d_tmp_amg) {
+                          std::size_t d_a,
+                          std::size_t d_g,
+                          std::size_t M,
+                          const float* d_Q_A,
+                          const float* d_Q_G,
+                          float* d_V_amg,
+                          float* d_tmp_amg) {
   const std::size_t da_p = ((d_a + 7u) / 8u) * 8u;
   const std::size_t dg_p = ((d_g + 7u) / 8u) * 8u;
   const float one = 1.0f, zero = 0.0f, inv2048 = 1.0f / 2048.0f;
@@ -772,8 +777,8 @@ void fp16x3_kron_pair_f32(CudaContext& ctx,
     auto* d_QAh = ctx.arena().alloc<__half>(da_p * da_p);
     auto* d_QAl = ctx.arena().alloc<__half>(da_p * da_p);
     const unsigned int qblk = static_cast<unsigned int>((da_p * da_p + kBlockThreads - 1) / kBlockThreads);
-    split_pad_mat_fp16x2_f32_kernel<<<qblk, kBlockThreads, 0, ctx.stream()>>>(
-        d_Q_A, d_a, d_a, d_a, da_p, da_p, nullptr, d_QAh, d_QAl);
+    split_pad_mat_fp16x2_f32_kernel<<<qblk, kBlockThreads, 0, ctx.stream()>>>(d_Q_A, d_a, d_a, d_a, da_p, da_p, nullptr,
+                                                                              d_QAh, d_QAl);
     FERMINET_CUDA_LAUNCH_CHECK();
 
     const unsigned int nb_red = calc_reduce_blocks(tot_v);
@@ -787,8 +792,8 @@ void fp16x3_kron_pair_f32(CudaContext& ctx,
     const std::size_t N_tot = M * d_g;
     // Keep C_tile (da_p * N_chunk * 4 bytes) L2-resident (~4 MB on T4, ~16 MB on L4/A100/H100):
     const std::size_t target_c = (ctx.props().l2_cache_bytes >= (16ULL << 20)) ? (16ULL << 20) : (4ULL << 20);
-    const std::size_t N_chunk = std::max<std::size_t>(
-        512u, std::min<std::size_t>(N_tot, (target_c / (da_p * sizeof(float))) & ~7ULL));
+    const std::size_t N_chunk =
+        std::max<std::size_t>(512u, std::min<std::size_t>(N_tot, (target_c / (da_p * sizeof(float))) & ~7ULL));
     for (std::size_t j0 = 0; j0 < N_tot; j0 += N_chunk) {
       DeviceArenaScope scope(ctx.arena());
       const std::size_t nc = std::min(N_chunk, N_tot - j0);
@@ -797,27 +802,27 @@ void fp16x3_kron_pair_f32(CudaContext& ctx,
       auto* d_Vl = ctx.arena().alloc<__half>(da_p * nc_p);
       float* d_Ctile = ctx.arena().alloc<float>(da_p * nc_p);
       const unsigned int sblk = static_cast<unsigned int>((da_p * nc_p + kBlockThreads - 1) / kBlockThreads);
-      split_pad_mat_fp16x2_f32_kernel<<<sblk, kBlockThreads, 0, ctx.stream()>>>(
-          d_V_amg + j0, d_a, nc, N_tot, da_p, nc_p, d_eV, d_Vh, d_Vl);
+      split_pad_mat_fp16x2_f32_kernel<<<sblk, kBlockThreads, 0, ctx.stream()>>>(d_V_amg + j0, d_a, nc, N_tot, da_p,
+                                                                                nc_p, d_eV, d_Vh, d_Vl);
       FERMINET_CUDA_LAUNCH_CHECK();
-      FERMINET_CUBLAS_CHECK(cublasGemmEx(
-          ctx.cublas(), CUBLAS_OP_N, CUBLAS_OP_T, static_cast<int>(nc_p), static_cast<int>(da_p),
-          static_cast<int>(da_p), &one, d_Vh, CUDA_R_16F, static_cast<int>(nc_p), d_QAh, CUDA_R_16F,
-          static_cast<int>(da_p), &zero, d_Ctile, CUDA_R_32F, static_cast<int>(nc_p),
-          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-      FERMINET_CUBLAS_CHECK(cublasGemmEx(
-          ctx.cublas(), CUBLAS_OP_N, CUBLAS_OP_T, static_cast<int>(nc_p), static_cast<int>(da_p),
-          static_cast<int>(da_p), &inv2048, d_Vl, CUDA_R_16F, static_cast<int>(nc_p), d_QAh,
-          CUDA_R_16F, static_cast<int>(da_p), &one, d_Ctile, CUDA_R_32F, static_cast<int>(nc_p),
-          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-      FERMINET_CUBLAS_CHECK(cublasGemmEx(
-          ctx.cublas(), CUBLAS_OP_N, CUBLAS_OP_T, static_cast<int>(nc_p), static_cast<int>(da_p),
-          static_cast<int>(da_p), &inv2048, d_Vh, CUDA_R_16F, static_cast<int>(nc_p), d_QAl,
-          CUDA_R_16F, static_cast<int>(da_p), &one, d_Ctile, CUDA_R_32F, static_cast<int>(nc_p),
-          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      FERMINET_CUBLAS_CHECK(cublasGemmEx(ctx.cublas(), CUBLAS_OP_N, CUBLAS_OP_T, static_cast<int>(nc_p),
+                                         static_cast<int>(da_p), static_cast<int>(da_p), &one, d_Vh, CUDA_R_16F,
+                                         static_cast<int>(nc_p), d_QAh, CUDA_R_16F, static_cast<int>(da_p), &zero,
+                                         d_Ctile, CUDA_R_32F, static_cast<int>(nc_p), CUBLAS_COMPUTE_32F,
+                                         CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      FERMINET_CUBLAS_CHECK(cublasGemmEx(ctx.cublas(), CUBLAS_OP_N, CUBLAS_OP_T, static_cast<int>(nc_p),
+                                         static_cast<int>(da_p), static_cast<int>(da_p), &inv2048, d_Vl, CUDA_R_16F,
+                                         static_cast<int>(nc_p), d_QAh, CUDA_R_16F, static_cast<int>(da_p), &one,
+                                         d_Ctile, CUDA_R_32F, static_cast<int>(nc_p), CUBLAS_COMPUTE_32F,
+                                         CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      FERMINET_CUBLAS_CHECK(cublasGemmEx(ctx.cublas(), CUBLAS_OP_N, CUBLAS_OP_T, static_cast<int>(nc_p),
+                                         static_cast<int>(da_p), static_cast<int>(da_p), &inv2048, d_Vh, CUDA_R_16F,
+                                         static_cast<int>(nc_p), d_QAl, CUDA_R_16F, static_cast<int>(da_p), &one,
+                                         d_Ctile, CUDA_R_32F, static_cast<int>(nc_p), CUBLAS_COMPUTE_32F,
+                                         CUBLAS_GEMM_DEFAULT_TENSOR_OP));
       const unsigned int ublk = static_cast<unsigned int>((d_a * nc + kBlockThreads - 1) / kBlockThreads);
-      unpad_rescale_mat_f32_kernel<<<ublk, kBlockThreads, 0, ctx.stream()>>>(
-          d_Ctile, d_a, nc, nc_p, d_eV, d_tmp_amg + j0, N_tot);
+      unpad_rescale_mat_f32_kernel<<<ublk, kBlockThreads, 0, ctx.stream()>>>(d_Ctile, d_a, nc, nc_p, d_eV,
+                                                                             d_tmp_amg + j0, N_tot);
       FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
@@ -828,8 +833,8 @@ void fp16x3_kron_pair_f32(CudaContext& ctx,
     auto* d_QGh = ctx.arena().alloc<__half>(dg_p * dg_p);
     auto* d_QGl = ctx.arena().alloc<__half>(dg_p * dg_p);
     const unsigned int qblk = static_cast<unsigned int>((dg_p * dg_p + kBlockThreads - 1) / kBlockThreads);
-    split_pad_mat_fp16x2_f32_kernel<<<qblk, kBlockThreads, 0, ctx.stream()>>>(
-        d_Q_G, d_g, d_g, d_g, dg_p, dg_p, nullptr, d_QGh, d_QGl);
+    split_pad_mat_fp16x2_f32_kernel<<<qblk, kBlockThreads, 0, ctx.stream()>>>(d_Q_G, d_g, d_g, d_g, dg_p, dg_p, nullptr,
+                                                                              d_QGh, d_QGl);
     FERMINET_CUDA_LAUNCH_CHECK();
 
     const unsigned int nb_red = calc_reduce_blocks(tot_v);
@@ -842,8 +847,8 @@ void fp16x3_kron_pair_f32(CudaContext& ctx,
 
     const std::size_t M_tot = d_a * M;
     const std::size_t target_c = (ctx.props().l2_cache_bytes >= (16ULL << 20)) ? (16ULL << 20) : (4ULL << 20);
-    const std::size_t M_chunk = std::max<std::size_t>(
-        512u, std::min<std::size_t>(M_tot, (target_c / (dg_p * sizeof(float))) & ~7ULL));
+    const std::size_t M_chunk =
+        std::max<std::size_t>(512u, std::min<std::size_t>(M_tot, (target_c / (dg_p * sizeof(float))) & ~7ULL));
     for (std::size_t m0 = 0; m0 < M_tot; m0 += M_chunk) {
       DeviceArenaScope scope(ctx.arena());
       const std::size_t mc = std::min(M_chunk, M_tot - m0);
@@ -852,27 +857,27 @@ void fp16x3_kron_pair_f32(CudaContext& ctx,
       auto* d_Tl = ctx.arena().alloc<__half>(mc_p * dg_p);
       float* d_Ctile = ctx.arena().alloc<float>(mc_p * dg_p);
       const unsigned int sblk = static_cast<unsigned int>((mc_p * dg_p + kBlockThreads - 1) / kBlockThreads);
-      split_pad_mat_fp16x2_f32_kernel<<<sblk, kBlockThreads, 0, ctx.stream()>>>(
-          d_tmp_amg + m0 * d_g, mc, d_g, d_g, mc_p, dg_p, d_eT, d_Th, d_Tl);
+      split_pad_mat_fp16x2_f32_kernel<<<sblk, kBlockThreads, 0, ctx.stream()>>>(d_tmp_amg + m0 * d_g, mc, d_g, d_g,
+                                                                                mc_p, dg_p, d_eT, d_Th, d_Tl);
       FERMINET_CUDA_LAUNCH_CHECK();
-      FERMINET_CUBLAS_CHECK(cublasGemmEx(
-          ctx.cublas(), CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(dg_p), static_cast<int>(mc_p),
-          static_cast<int>(dg_p), &one, d_QGh, CUDA_R_16F, static_cast<int>(dg_p), d_Th, CUDA_R_16F,
-          static_cast<int>(dg_p), &zero, d_Ctile, CUDA_R_32F, static_cast<int>(dg_p),
-          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-      FERMINET_CUBLAS_CHECK(cublasGemmEx(
-          ctx.cublas(), CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(dg_p), static_cast<int>(mc_p),
-          static_cast<int>(dg_p), &inv2048, d_QGh, CUDA_R_16F, static_cast<int>(dg_p), d_Tl,
-          CUDA_R_16F, static_cast<int>(dg_p), &one, d_Ctile, CUDA_R_32F, static_cast<int>(dg_p),
-          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-      FERMINET_CUBLAS_CHECK(cublasGemmEx(
-          ctx.cublas(), CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(dg_p), static_cast<int>(mc_p),
-          static_cast<int>(dg_p), &inv2048, d_QGl, CUDA_R_16F, static_cast<int>(dg_p), d_Th,
-          CUDA_R_16F, static_cast<int>(dg_p), &one, d_Ctile, CUDA_R_32F, static_cast<int>(dg_p),
-          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      FERMINET_CUBLAS_CHECK(cublasGemmEx(ctx.cublas(), CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(dg_p),
+                                         static_cast<int>(mc_p), static_cast<int>(dg_p), &one, d_QGh, CUDA_R_16F,
+                                         static_cast<int>(dg_p), d_Th, CUDA_R_16F, static_cast<int>(dg_p), &zero,
+                                         d_Ctile, CUDA_R_32F, static_cast<int>(dg_p), CUBLAS_COMPUTE_32F,
+                                         CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      FERMINET_CUBLAS_CHECK(cublasGemmEx(ctx.cublas(), CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(dg_p),
+                                         static_cast<int>(mc_p), static_cast<int>(dg_p), &inv2048, d_QGh, CUDA_R_16F,
+                                         static_cast<int>(dg_p), d_Tl, CUDA_R_16F, static_cast<int>(dg_p), &one,
+                                         d_Ctile, CUDA_R_32F, static_cast<int>(dg_p), CUBLAS_COMPUTE_32F,
+                                         CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      FERMINET_CUBLAS_CHECK(cublasGemmEx(ctx.cublas(), CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(dg_p),
+                                         static_cast<int>(mc_p), static_cast<int>(dg_p), &inv2048, d_QGl, CUDA_R_16F,
+                                         static_cast<int>(dg_p), d_Th, CUDA_R_16F, static_cast<int>(dg_p), &one,
+                                         d_Ctile, CUDA_R_32F, static_cast<int>(dg_p), CUBLAS_COMPUTE_32F,
+                                         CUBLAS_GEMM_DEFAULT_TENSOR_OP));
       const unsigned int ublk = static_cast<unsigned int>((mc * d_g + kBlockThreads - 1) / kBlockThreads);
-      unpad_rescale_mat_f32_kernel<<<ublk, kBlockThreads, 0, ctx.stream()>>>(
-          d_Ctile, mc, d_g, dg_p, d_eT, d_V_amg + m0 * d_g, d_g);
+      unpad_rescale_mat_f32_kernel<<<ublk, kBlockThreads, 0, ctx.stream()>>>(d_Ctile, mc, d_g, dg_p, d_eT,
+                                                                             d_V_amg + m0 * d_g, d_g);
       FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
@@ -890,12 +895,14 @@ void build_spherical_isotropy_target_gpu(CudaContext& ctx,
                                          const std::vector<ParamBlockMeta>& blocks,
                                          std::size_t num_params,
                                          T* d_g_sph_out) {
-  if (num_params == 0) return;
+  if (num_params == 0)
+    return;
   FERMINET_CUDA_CHECK(cudaMemsetAsync(d_g_sph_out, 0, num_params * sizeof(T), ctx.stream()));
   DeviceBuffer<double> d_sc(4, false, ctx.stream());
 
   for (const auto& blk : blocks) {
-    if (path_excludes_wd_host(blk.name)) continue;
+    if (path_excludes_wd_host(blk.name))
+      continue;
     std::size_t m = 0, n = 0;
     const std::size_t w_off = blk.offset;
     if (blk.has_bias && blk.in_dim > 0 && blk.out_dim > 0) {
@@ -916,7 +923,8 @@ void build_spherical_isotropy_target_gpu(CudaContext& ctx,
 
     const T* d_W = d_params + w_off;
     const double w_norm_sq = dot_fp64_to_host<T>(ctx, sz, d_W, nullptr, d_sc);
-    if (w_norm_sq <= 1.0e-24) continue;
+    if (w_norm_sq <= 1.0e-24)
+      continue;
     const double w_norm = std::sqrt(w_norm_sq);
 
     DeviceArenaScope scope(ctx.arena());
@@ -925,21 +933,20 @@ void build_spherical_isotropy_target_gpu(CudaContext& ctx,
     const unsigned int nb = static_cast<unsigned int>((sz + kBlockThreads - 1) / kBlockThreads);
     scale_copy_vec_kernel<T><<<nb, kBlockThreads, 0, ctx.stream()>>>(d_W, 1.0 / w_norm, d_What, sz);
     FERMINET_CUDA_LAUNCH_CHECK();
-    FERMINET_CUDA_CHECK(
-        cudaMemcpyAsync(d_Wns, d_What, sz * sizeof(T), cudaMemcpyDeviceToDevice, ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_Wns, d_What, sz * sizeof(T), cudaMemcpyDeviceToDevice, ctx.stream()));
 
     if (m >= n) {
       T* d_gram = ctx.arena().alloc<T>(n * n);
-      blas::gemm<T>(ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, n, n, m, T(1), d_What,
-                    n, d_What, n, T(0), d_gram, n);
-      blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, m, n, n, T(-0.5),
-                    d_What, n, d_gram, n, T(1.5), d_Wns, n);
+      blas::gemm<T>(ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, n, n, m, T(1), d_What, n, d_What, n, T(0),
+                    d_gram, n);
+      blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, m, n, n, T(-0.5), d_What, n, d_gram, n,
+                    T(1.5), d_Wns, n);
     } else {
       T* d_gram = ctx.arena().alloc<T>(m * m);
-      blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, m, m, n, T(1), d_What,
-                    n, d_What, n, T(0), d_gram, m);
-      blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, m, n, m, T(-0.5),
-                    d_gram, m, d_What, n, T(1.5), d_Wns, n);
+      blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, m, m, n, T(1), d_What, n, d_What, n, T(0),
+                    d_gram, m);
+      blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, m, n, m, T(-0.5), d_gram, m, d_What, n,
+                    T(1.5), d_Wns, n);
     }
 
     const double y_norm_sq = dot_fp64_to_host<T>(ctx, sz, d_Wns, nullptr, d_sc);
@@ -948,7 +955,7 @@ void build_spherical_isotropy_target_gpu(CudaContext& ctx,
     const double proj = (scale_ns * dot_raw) / w_norm_sq;
     spherical_project_kernel<T>
         <<<nb, kBlockThreads, 0, ctx.stream()>>>(d_W, d_Wns, scale_ns, proj, d_g_sph_out + w_off, sz);
-        FERMINET_CUDA_LAUNCH_CHECK();
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 template <typename T>
@@ -961,18 +968,20 @@ double compute_ps_clip_energy_weights_gpu(CudaContext& ctx,
                                           double* unweighted_var_out,
                                           const double* d_base_weights_f64) {
   if (B == 0 || d_local_energy == nullptr || d_weights_out == nullptr) {
-    if (unweighted_mean_out != nullptr) *unweighted_mean_out = 0.0;
-    if (unweighted_var_out != nullptr) *unweighted_var_out = 0.0;
+    if (unweighted_mean_out != nullptr)
+      *unweighted_mean_out = 0.0;
+    if (unweighted_var_out != nullptr)
+      *unweighted_var_out = 0.0;
     return 1.0;
   }
   std::vector<T> h_el_t(B);
-  FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_el_t.data(), d_local_energy, B * sizeof(T),
-                                      cudaMemcpyDeviceToHost, ctx.stream()));
+  FERMINET_CUDA_CHECK(
+      cudaMemcpyAsync(h_el_t.data(), d_local_energy, B * sizeof(T), cudaMemcpyDeviceToHost, ctx.stream()));
   std::vector<double> h_p_raw;
   if (d_base_weights_f64 != nullptr) {
     h_p_raw.resize(B);
-    FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_p_raw.data(), d_base_weights_f64, B * sizeof(double),
-                                        cudaMemcpyDeviceToHost, ctx.stream()));
+    FERMINET_CUDA_CHECK(
+        cudaMemcpyAsync(h_p_raw.data(), d_base_weights_f64, B * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
   }
   ctx.synchronize();
 
@@ -991,7 +1000,8 @@ double compute_ps_clip_energy_weights_gpu(CudaContext& ctx,
     }
     if (p_sum > 1.0e-30) {
       const double inv_p = 1.0 / p_sum;
-      for (double& pb : h_p) pb *= inv_p;
+      for (double& pb : h_p)
+        pb *= inv_p;
       has_base_w = true;
     } else {
       std::fill(h_p.begin(), h_p.end(), 1.0 / static_cast<double>(B));
@@ -1005,7 +1015,8 @@ double compute_ps_clip_energy_weights_gpu(CudaContext& ctx,
     const double e = static_cast<double>(h_el_t[b]);
     h_el[b] = e;
     if (!std::isfinite(e)) {
-      if (!has_base_w || h_p[b] > 0.0) all_fin = false;
+      if (!has_base_w || h_p[b] > 0.0)
+        all_fin = false;
     } else {
       mean += h_p[b] * e;
     }
@@ -1027,35 +1038,56 @@ double compute_ps_clip_energy_weights_gpu(CudaContext& ctx,
       *unweighted_var_out = v;
     }
   }
-  const auto ps = robust_detail::compute_ps_clip_weights_host(
-      has_base_w ? h_p.data() : nullptr, nullptr, h_el.data(), B, /*c_o=*/0.0, c_e,
-      /*ess_min=*/0.0);
+  const auto ps = robust_detail::compute_ps_clip_weights_host(has_base_w ? h_p.data() : nullptr, nullptr, h_el.data(),
+                                                              B, /*c_o=*/0.0, c_e,
+                                                              /*ess_min=*/0.0);
   std::vector<T> h_w(B);
-  for (std::size_t b = 0; b < B; ++b) h_w[b] = static_cast<T>(ps.p_tilde[b]);
-  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_weights_out, h_w.data(), B * sizeof(T),
-                                      cudaMemcpyHostToDevice, ctx.stream()));
+  for (std::size_t b = 0; b < B; ++b)
+    h_w[b] = static_cast<T>(ps.p_tilde[b]);
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_weights_out, h_w.data(), B * sizeof(T), cudaMemcpyHostToDevice, ctx.stream()));
   ctx.synchronize();
   return ps.ess_ratio;
 }
 
+template void invert_psd_scaled_fp64_on_gpu<float>(CudaContext&,
+                                                   const double*,
+                                                   std::size_t,
+                                                   double,
+                                                   DeviceBuffer<float>&,
+                                                   DeviceBuffer<int>&);
+template void invert_psd_scaled_fp64_on_gpu<double>(CudaContext&,
+                                                    const double*,
+                                                    std::size_t,
+                                                    double,
+                                                    DeviceBuffer<double>&,
+                                                    DeviceBuffer<int>&);
 
-template void invert_psd_scaled_fp64_on_gpu<float>(CudaContext&, const double*, std::size_t, double,
-                                                   DeviceBuffer<float>&, DeviceBuffer<int>&);
-template void invert_psd_scaled_fp64_on_gpu<double>(CudaContext&, const double*, std::size_t, double,
-                                                    DeviceBuffer<double>&, DeviceBuffer<int>&);
-
-template double compute_ps_clip_energy_weights_gpu<float>(CudaContext&, std::size_t, const float*,
-                                                          double, float*, double*, double*,
+template double compute_ps_clip_energy_weights_gpu<float>(CudaContext&,
+                                                          std::size_t,
+                                                          const float*,
+                                                          double,
+                                                          float*,
+                                                          double*,
+                                                          double*,
                                                           const double*);
-template double compute_ps_clip_energy_weights_gpu<double>(CudaContext&, std::size_t, const double*,
-                                                           double, double*, double*, double*,
+template double compute_ps_clip_energy_weights_gpu<double>(CudaContext&,
+                                                           std::size_t,
+                                                           const double*,
+                                                           double,
+                                                           double*,
+                                                           double*,
+                                                           double*,
                                                            const double*);
 
-template void build_spherical_isotropy_target_gpu<float>(CudaContext&, const float*,
+template void build_spherical_isotropy_target_gpu<float>(CudaContext&,
+                                                         const float*,
                                                          const std::vector<ParamBlockMeta>&,
-                                                         std::size_t, float*);
-template void build_spherical_isotropy_target_gpu<double>(CudaContext&, const double*,
+                                                         std::size_t,
+                                                         float*);
+template void build_spherical_isotropy_target_gpu<double>(CudaContext&,
+                                                          const double*,
                                                           const std::vector<ParamBlockMeta>&,
-                                                          std::size_t, double*);
+                                                          std::size_t,
+                                                          double*);
 
 }  // namespace ferminet::cuda::opt

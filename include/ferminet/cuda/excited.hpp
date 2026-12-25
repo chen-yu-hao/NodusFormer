@@ -134,9 +134,7 @@ GpuAnchorCache<T> sample_gpu_anchor_cache(CudaContext& ctx,
 /// Clamp `SimpleEE` Jastrow parameters (`alpha_par`, `alpha_anti`) in `wf.d_params()` to `>= min_alpha`
 /// directly in VRAM so `alpha + r` never hits a singularity during excited-state pretraining.
 template <typename T>
-void clamp_jastrow_params_cuda(CudaContext& ctx,
-                               GpuWavefunction<T>& wf,
-                               double min_alpha = 1.0e-2);
+void clamp_jastrow_params_cuda(CudaContext& ctx, GpuWavefunction<T>& wf, double min_alpha = 1.0e-2);
 
 /// Stage-1a: Hybrid GPU spin-orbital pretraining onto the dominant Slater determinant of `ref_wf`
 /// on mini-batches drawn in VRAM from `target_cache`, with NaN-guarded updates & Jastrow clamping.
@@ -243,18 +241,18 @@ struct GpuBasisAnchoredLossConfig {
 };
 
 struct GpuBasisAnchoredAuxData {
-  double loss = 0.0;          ///< `energy + penalty_loss + symm_loss`
+  double loss = 0.0;  ///< `energy + penalty_loss + symm_loss`
   double energy = 0.0;
   double variance = 0.0;
   double clipped_energy = 0.0;
   double penalty_loss = 0.0;
   double s2 = 0.0;
-  std::vector<double> fidelities;      ///< `[k]`
+  std::vector<double> fidelities;  ///< `[k]`
   double symm_loss = 0.0;
-  std::vector<double> symm_mean;       ///< `[n_symm]`
-  std::vector<double> symm_err;        ///< `[n_symm]`
-  std::vector<double> symm_var;        ///< `[n_symm]`
-  std::vector<double> symm_target_msd; ///< `[n_symm]`
+  std::vector<double> symm_mean;        ///< `[n_symm]`
+  std::vector<double> symm_err;         ///< `[n_symm]`
+  std::vector<double> symm_var;         ///< `[n_symm]`
+  std::vector<double> symm_target_msd;  ///< `[n_symm]`
 };
 
 /// 100% VRAM-resident Basis-Anchored + Point-Group Symmetry VMC loss & custom-JVP evaluator:
@@ -266,8 +264,7 @@ struct GpuBasisAnchoredAuxData {
 template <typename T>
 class GpuBasisAnchoredEvaluator {
  public:
-  GpuBasisAnchoredEvaluator(std::vector<GpuAnchorSpec<T>> anchors,
-                            GpuBasisAnchoredLossConfig cfg = {});
+  GpuBasisAnchoredEvaluator(std::vector<GpuAnchorSpec<T>> anchors, GpuBasisAnchoredLossConfig cfg = {});
 
   const std::vector<GpuAnchorSpec<T>>& anchors() const noexcept { return anchors_; }
   const GpuBasisAnchoredLossConfig& config() const noexcept { return cfg_; }
@@ -339,28 +336,18 @@ class GpuTotalAnsatzWavefunction final : public GpuWavefunction<T> {
   std::size_t determinants() const noexcept override { return inner_->determinants(); }
 
   std::size_t num_params() const noexcept override { return inner_->num_params(); }
-  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override {
-    return inner_->param_blocks();
-  }
+  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override { return inner_->param_blocks(); }
 
   T* d_params() noexcept override { return inner_->d_params(); }
   const T* d_params() const noexcept override { return inner_->d_params(); }
-  void upload_params(CudaContext& ctx, const double* h_params) override {
-    inner_->upload_params(ctx, h_params);
-  }
-  void download_params(CudaContext& ctx, double* h_params) const override {
-    inner_->download_params(ctx, h_params);
-  }
+  void upload_params(CudaContext& ctx, const double* h_params) override { inner_->upload_params(ctx, h_params); }
+  void download_params(CudaContext& ctx, double* h_params) const override { inner_->download_params(ctx, h_params); }
 
   std::size_t num_excited_states() const noexcept { return n_states_; }
   GpuWavefunction<T>& inner() noexcept { return *inner_; }
   const GpuWavefunction<T>& inner() const noexcept { return *inner_; }
 
-  void eval_log_psi_batch(CudaContext& ctx,
-                          std::size_t B,
-                          const T* d_R_concat,
-                          T* d_sign,
-                          T* d_log_abs) const override;
+  void eval_log_psi_batch(CudaContext& ctx, std::size_t B, const T* d_R_concat, T* d_sign, T* d_log_abs) const override;
 
   void eval_jet_batch(CudaContext& ctx,
                       std::size_t B,
@@ -381,12 +368,7 @@ class GpuTotalAnsatzWavefunction final : public GpuWavefunction<T> {
                                   T* d_sign_out = nullptr,
                                   T* d_log_abs_out = nullptr) const override;
 
-  double eval_orbitals_mse_grad_batch(CudaContext&,
-                                      std::size_t,
-                                      const T*,
-                                      const T*,
-                                      const T*,
-                                      T*) const override {
+  double eval_orbitals_mse_grad_batch(CudaContext&, std::size_t, const T*, const T*, const T*, T*) const override {
     return 0.0;
   }
 
@@ -410,28 +392,18 @@ class GpuStateTraceWavefunction final : public GpuWavefunction<T> {
   std::size_t determinants() const noexcept override { return inner_->determinants(); }
 
   std::size_t num_params() const noexcept override { return inner_->num_params(); }
-  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override {
-    return inner_->param_blocks();
-  }
+  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override { return inner_->param_blocks(); }
 
   T* d_params() noexcept override { return inner_->d_params(); }
   const T* d_params() const noexcept override { return inner_->d_params(); }
-  void upload_params(CudaContext& ctx, const double* h_params) override {
-    inner_->upload_params(ctx, h_params);
-  }
-  void download_params(CudaContext& ctx, double* h_params) const override {
-    inner_->download_params(ctx, h_params);
-  }
+  void upload_params(CudaContext& ctx, const double* h_params) override { inner_->upload_params(ctx, h_params); }
+  void download_params(CudaContext& ctx, double* h_params) const override { inner_->download_params(ctx, h_params); }
 
   std::size_t num_excited_states() const noexcept { return n_states_; }
   GpuWavefunction<T>& inner() noexcept { return *inner_; }
   const GpuWavefunction<T>& inner() const noexcept { return *inner_; }
 
-  void eval_log_psi_batch(CudaContext& ctx,
-                          std::size_t B,
-                          const T* d_R_concat,
-                          T* d_sign,
-                          T* d_log_abs) const override;
+  void eval_log_psi_batch(CudaContext& ctx, std::size_t B, const T* d_R_concat, T* d_sign, T* d_log_abs) const override;
 
   void eval_jet_batch(CudaContext& ctx,
                       std::size_t B,
@@ -452,12 +424,7 @@ class GpuStateTraceWavefunction final : public GpuWavefunction<T> {
                                   T* d_sign_out = nullptr,
                                   T* d_log_abs_out = nullptr) const override;
 
-  double eval_orbitals_mse_grad_batch(CudaContext&,
-                                      std::size_t,
-                                      const T*,
-                                      const T*,
-                                      const T*,
-                                      T*) const override {
+  double eval_orbitals_mse_grad_batch(CudaContext&, std::size_t, const T*, const T*, const T*, T*) const override {
     return 0.0;
   }
 

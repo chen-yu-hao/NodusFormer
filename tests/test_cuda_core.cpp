@@ -88,7 +88,8 @@ double max_rel_abs_err(const T* got, const double* ref, std::size_t n) {
     const double g = static_cast<double>(got[i]);
     const double r = ref[i];
     if (!std::isfinite(g) || !std::isfinite(r)) {
-      if (g == r) continue;
+      if (g == r)
+        continue;
       return std::numeric_limits<double>::infinity();
     }
     const double denom = std::max(1.0, std::abs(r));
@@ -98,10 +99,7 @@ double max_rel_abs_err(const T* got, const double* ref, std::size_t n) {
 }
 
 template <typename T>
-double download_and_compare(CudaContext& ctx,
-                            const DeviceBuffer<T>& d_buf,
-                            const double* ref,
-                            std::size_t n) {
+double download_and_compare(CudaContext& ctx, const DeviceBuffer<T>& d_buf, const double* ref, std::size_t n) {
   std::vector<T> h(n);
   d_buf.download(h.data(), n, ctx.stream());
   ctx.synchronize();
@@ -115,14 +113,12 @@ double download_and_compare(CudaContext& ctx,
 void test_runtime_and_arena(CudaContext& ctx) {
   const auto& p = ctx.props();
   auto [free_b, total_b] = ctx.free_and_total_vram();
-  std::printf("[Device] id=%d name=\"%s\" sm_%d%d SMs=%d VRAM=%.2f/%.2f GiB L2=%.1f MiB\n",
-              p.device_id, p.name.c_str(), p.major, p.minor, p.sm_count,
-              static_cast<double>(free_b) / (1024.0 * 1024.0 * 1024.0),
+  std::printf("[Device] id=%d name=\"%s\" sm_%d%d SMs=%d VRAM=%.2f/%.2f GiB L2=%.1f MiB\n", p.device_id, p.name.c_str(),
+              p.major, p.minor, p.sm_count, static_cast<double>(free_b) / (1024.0 * 1024.0 * 1024.0),
               static_cast<double>(total_b) / (1024.0 * 1024.0 * 1024.0),
               static_cast<double>(p.l2_cache_bytes) / (1024.0 * 1024.0));
 
-  check_cond(ctx.matmul_precision() == MatmulPrecision::kPedanticFp32,
-             "CudaContext defaults to kPedanticFp32");
+  check_cond(ctx.matmul_precision() == MatmulPrecision::kPedanticFp32, "CudaContext defaults to kPedanticFp32");
 
   const std::size_t cap_before = ctx.arena().total_capacity_bytes();
   float* first_ptr = nullptr;
@@ -138,11 +134,11 @@ void test_runtime_and_arena(CudaContext& ctx) {
     float* reuse_ptr = ctx.arena().alloc<float>(1024);
     check_cond(reuse_ptr == first_ptr, "DeviceArenaScope zero-malloc bump pointer reuse");
   }
-  check_cond(ctx.arena().total_capacity_bytes() == cap_before,
-             "DeviceArena capacity unchanged across scopes");
+  check_cond(ctx.arena().total_capacity_bytes() == cap_before, "DeviceArena capacity unchanged across scopes");
 
   PinnedHostBuffer<float> pinned(512);
-  for (std::size_t i = 0; i < 512; ++i) pinned[i] = static_cast<float>(i * 0.25f);
+  for (std::size_t i = 0; i < 512; ++i)
+    pinned[i] = static_cast<float>(i * 0.25f);
   DeviceBuffer<float> dev(512);
   dev.upload(pinned.data(), 512, ctx.stream());
   PinnedHostBuffer<float> pinned_out(512);
@@ -178,13 +174,15 @@ void test_rng(CudaContext& ctx) {
   double u_mean = 0.0;
   for (std::size_t i = 0; i < N; ++i) {
     const double v = static_cast<double>(u1[i]);
-    if (!(v > 0.0 && v < 1.0)) in_open_01 = false;
+    if (!(v > 0.0 && v < 1.0))
+      in_open_01 = false;
     u_mean += v;
   }
   u_mean /= static_cast<double>(N);
 
   double n_mean = 0.0;
-  for (std::size_t i = 0; i < N; ++i) n_mean += static_cast<double>(nrm[i]);
+  for (std::size_t i = 0; i < N; ++i)
+    n_mean += static_cast<double>(nrm[i]);
   n_mean /= static_cast<double>(N);
   double n_var = 0.0;
   for (std::size_t i = 0; i < N; ++i) {
@@ -194,10 +192,9 @@ void test_rng(CudaContext& ctx) {
   n_var /= static_cast<double>(N);
 
   check_cond(exact_det && distinct_step && in_open_01, "Philox4x32 determinism & (0,1) bounds");
-  check_cond(std::abs(u_mean - 0.5) < 5e-3, "Philox4x32 uniform mean", std::abs(u_mean - 0.5),
-             5e-3);
-  check_cond(std::abs(n_mean - 1.5) < 2e-2 && std::abs(n_var - 4.0) < 5e-2,
-             "Philox4x32 normal mean/variance", std::abs(n_var - 4.0), 5e-2);
+  check_cond(std::abs(u_mean - 0.5) < 5e-3, "Philox4x32 uniform mean", std::abs(u_mean - 0.5), 5e-3);
+  check_cond(std::abs(n_mean - 1.5) < 2e-2 && std::abs(n_var - 4.0) < 5e-2, "Philox4x32 normal mean/variance",
+             std::abs(n_var - 4.0), 5e-2);
 }
 
 // =============================================================================
@@ -221,8 +218,8 @@ void test_long_linear_gradient(CudaContext& ctx) {
         std::fill_n(result.data() + i * ldc, width, std::numeric_limits<float>::quiet_NaN());
     }
     dc.upload(result.data(), result.size(), ctx.stream());
-    ferminet::cuda::blas::gemm<float>(ctx, Transpose::kTrans, Transpose::kNoTrans,
-        width, width, k, 0.75f, da.data(), lda, db.data(), ldb, beta, dc.data(), ldc);
+    ferminet::cuda::blas::gemm<float>(ctx, Transpose::kTrans, Transpose::kNoTrans, width, width, k, 0.75f, da.data(),
+                                      lda, db.data(), ldb, beta, dc.data(), ldc);
     dc.download(result.data(), result.size(), ctx.stream());
     ctx.synchronize();
     double diff_sq = 0.0, reference_sq = 0.0;
@@ -230,7 +227,8 @@ void test_long_linear_gradient(CudaContext& ctx) {
     for (std::size_t i = 0; i < width; ++i) {
       const std::size_t j = (i * 17 + 7) % width;
       double dot = 0.0;
-      for (std::size_t x = 0; x < k; ++x) dot += double(a[x * lda + i]) * b[x * ldb + j];
+      for (std::size_t x = 0; x < k; ++x)
+        dot += double(a[x * lda + i]) * b[x * ldb + j];
       const auto index = i * ldc + j;
       const double expected = 0.75 * dot + beta * initial[index];
       const double diff = result[index] - expected;
@@ -267,28 +265,25 @@ double test_blas_suite(CudaContext& ctx) {
 
     const T alpha = static_cast<T>(1.35);
     const T beta = static_cast<T>(-0.45);
-    ferminet::cuda::blas::gemv<T>(ctx, ferminet::cuda::blas::Transpose::kNoTrans, M, N, alpha,
-                                  A_dev.data(), N, x_dev.data(), beta, y_dev.data());
-    ferminet::core::linalg::gemv(ferminet::core::linalg::Transpose::kNoTrans, M, N,
-                                 static_cast<double>(alpha), d_A_ref.data(), N, d_x_ref.data(),
-                                 static_cast<double>(beta), d_y_ref.data());
+    ferminet::cuda::blas::gemv<T>(ctx, ferminet::cuda::blas::Transpose::kNoTrans, M, N, alpha, A_dev.data(), N,
+                                  x_dev.data(), beta, y_dev.data());
+    ferminet::core::linalg::gemv(ferminet::core::linalg::Transpose::kNoTrans, M, N, static_cast<double>(alpha),
+                                 d_A_ref.data(), N, d_x_ref.data(), static_cast<double>(beta), d_y_ref.data());
     const double e_gemv_n = download_and_compare(ctx, y_dev, d_y_ref.data(), M);
     max_err = std::max(max_err, e_gemv_n);
     check_cond(e_gemv_n < tol, "blas::gemv(kNoTrans)", e_gemv_n, tol);
 
-    ferminet::cuda::blas::gemv<T>(ctx, ferminet::cuda::blas::Transpose::kTrans, M, N, alpha,
-                                  A_dev.data(), N, y_dev.data(), beta, x_dev.data());
-    ferminet::core::linalg::gemv(ferminet::core::linalg::Transpose::kTrans, M, N,
-                                 static_cast<double>(alpha), d_A_ref.data(), N, d_y_ref.data(),
-                                 static_cast<double>(beta), d_x_ref.data());
+    ferminet::cuda::blas::gemv<T>(ctx, ferminet::cuda::blas::Transpose::kTrans, M, N, alpha, A_dev.data(), N,
+                                  y_dev.data(), beta, x_dev.data());
+    ferminet::core::linalg::gemv(ferminet::core::linalg::Transpose::kTrans, M, N, static_cast<double>(alpha),
+                                 d_A_ref.data(), N, d_y_ref.data(), static_cast<double>(beta), d_x_ref.data());
     const double e_gemv_t = download_and_compare(ctx, x_dev, d_x_ref.data(), N);
     max_err = std::max(max_err, e_gemv_t);
     check_cond(e_gemv_t < tol, "blas::gemv(kTrans)", e_gemv_t, tol);
 
     const T gpu_dot = ferminet::cuda::blas::dot_to_host<T>(ctx, N, x_dev.data(), x_dev.data());
     const double cpu_dot = ferminet::core::linalg::dot(N, d_x_ref.data(), d_x_ref.data());
-    const double e_dot =
-        std::abs(static_cast<double>(gpu_dot) - cpu_dot) / std::max(1.0, std::abs(cpu_dot));
+    const double e_dot = std::abs(static_cast<double>(gpu_dot) - cpu_dot) / std::max(1.0, std::abs(cpu_dot));
     max_err = std::max(max_err, e_dot);
     check_cond(e_dot < tol, "blas::dot_to_host", e_dot, tol);
   }
@@ -298,10 +293,8 @@ double test_blas_suite(CudaContext& ctx) {
     constexpr std::size_t M = 33, N = 27, K = 41;
     for (int ta = 0; ta < 2; ++ta) {
       for (int tb = 0; tb < 2; ++tb) {
-        const auto op_a = ta ? ferminet::cuda::blas::Transpose::kTrans
-                             : ferminet::cuda::blas::Transpose::kNoTrans;
-        const auto op_b = tb ? ferminet::cuda::blas::Transpose::kTrans
-                             : ferminet::cuda::blas::Transpose::kNoTrans;
+        const auto op_a = ta ? ferminet::cuda::blas::Transpose::kTrans : ferminet::cuda::blas::Transpose::kNoTrans;
+        const auto op_b = tb ? ferminet::cuda::blas::Transpose::kTrans : ferminet::cuda::blas::Transpose::kNoTrans;
         const std::size_t ar = ta ? K : M, ac = ta ? M : K;
         const std::size_t br = tb ? N : K, bc = tb ? K : N;
         auto h_A = make_random_host<T>(rng, ar * ac);
@@ -315,10 +308,10 @@ double test_blas_suite(CudaContext& ctx) {
         d_C.upload(h_C.data(), h_C.size(), ctx.stream());
 
         const T alpha = static_cast<T>(0.85), beta = static_cast<T>(-0.25);
-        ferminet::cuda::blas::gemm<T>(ctx, d_A.matrix_view(ar, ac), d_B.matrix_view(br, bc),
-                                      d_C.matrix_view(M, N), alpha, beta, op_a, op_b);
-        ferminet::core::linalg::gemm(op_a, op_b, M, N, K, static_cast<double>(alpha), r_A.data(),
-                                     ac, r_B.data(), bc, static_cast<double>(beta), r_C.data(), N);
+        ferminet::cuda::blas::gemm<T>(ctx, d_A.matrix_view(ar, ac), d_B.matrix_view(br, bc), d_C.matrix_view(M, N),
+                                      alpha, beta, op_a, op_b);
+        ferminet::core::linalg::gemm(op_a, op_b, M, N, K, static_cast<double>(alpha), r_A.data(), ac, r_B.data(), bc,
+                                     static_cast<double>(beta), r_C.data(), N);
         const double e = download_and_compare(ctx, d_C, r_C.data(), M * N);
         max_err = std::max(max_err, e);
         check_cond(e < tol, "blas::gemm(all transposes)", e, tol);
@@ -333,21 +326,19 @@ double test_blas_suite(CudaContext& ctx) {
     DeviceBuffer<T> d_A(NS * KS), d_C(NS * NS, true, ctx.stream());
     d_A.upload(h_A.data(), h_A.size(), ctx.stream());
 
-    ferminet::cuda::blas::syrk<T>(ctx, ferminet::cuda::blas::Transpose::kNoTrans, NS, KS, T(1.25),
-                                  d_A.data(), KS, T(0.0), d_C.data(), NS);
-    ferminet::core::linalg::gemm(ferminet::core::linalg::Transpose::kNoTrans,
-                                 ferminet::core::linalg::Transpose::kTrans, NS, NS, KS,
-                                 static_cast<double>(T(1.25)), r_A.data(), KS, r_A.data(), KS, 0.0,
+    ferminet::cuda::blas::syrk<T>(ctx, ferminet::cuda::blas::Transpose::kNoTrans, NS, KS, T(1.25), d_A.data(), KS,
+                                  T(0.0), d_C.data(), NS);
+    ferminet::core::linalg::gemm(ferminet::core::linalg::Transpose::kNoTrans, ferminet::core::linalg::Transpose::kTrans,
+                                 NS, NS, KS, static_cast<double>(T(1.25)), r_A.data(), KS, r_A.data(), KS, 0.0,
                                  r_C.data(), NS);
     const double e_syrk_n = download_and_compare(ctx, d_C, r_C.data(), NS * NS);
     max_err = std::max(max_err, e_syrk_n);
     check_cond(e_syrk_n < tol, "blas::syrk(kNoTrans full mirror)", e_syrk_n, tol);
 
-    ferminet::cuda::blas::syrk<T>(ctx, ferminet::cuda::blas::Transpose::kTrans, NS, KS, T(0.75),
-                                  d_A.data(), NS, T(0.0), d_C.data(), NS);
-    ferminet::core::linalg::gemm(ferminet::core::linalg::Transpose::kTrans,
-                                 ferminet::core::linalg::Transpose::kNoTrans, NS, NS, KS,
-                                 static_cast<double>(T(0.75)), r_A.data(), NS, r_A.data(), NS, 0.0,
+    ferminet::cuda::blas::syrk<T>(ctx, ferminet::cuda::blas::Transpose::kTrans, NS, KS, T(0.75), d_A.data(), NS, T(0.0),
+                                  d_C.data(), NS);
+    ferminet::core::linalg::gemm(ferminet::core::linalg::Transpose::kTrans, ferminet::core::linalg::Transpose::kNoTrans,
+                                 NS, NS, KS, static_cast<double>(T(0.75)), r_A.data(), NS, r_A.data(), NS, 0.0,
                                  r_C.data(), NS);
     const double e_syrk_t = download_and_compare(ctx, d_C, r_C.data(), NS * NS);
     max_err = std::max(max_err, e_syrk_t);
@@ -360,11 +351,11 @@ double test_blas_suite(CudaContext& ctx) {
     auto h_M = make_random_host<T>(rng, N * N, 0.4);
     auto r_M = to_double_vec(h_M);
     std::vector<double> r_G(N * N, 0.0);
-    ferminet::core::linalg::gemm(ferminet::core::linalg::Transpose::kNoTrans,
-                                 ferminet::core::linalg::Transpose::kTrans, N, N, N, 1.0,
-                                 r_M.data(), N, r_M.data(), N, 0.0, r_G.data(), N);
+    ferminet::core::linalg::gemm(ferminet::core::linalg::Transpose::kNoTrans, ferminet::core::linalg::Transpose::kTrans,
+                                 N, N, N, 1.0, r_M.data(), N, r_M.data(), N, 0.0, r_G.data(), N);
     std::vector<T> h_G(N * N);
-    for (std::size_t i = 0; i < N * N; ++i) h_G[i] = static_cast<T>(r_G[i]);
+    for (std::size_t i = 0; i < N * N; ++i)
+      h_G[i] = static_cast<T>(r_G[i]);
     r_G = to_double_vec(h_G);
 
     for (std::size_t nrhs : {std::size_t(1), K_rhs}) {
@@ -397,8 +388,8 @@ double test_blas_suite(CudaContext& ctx) {
     }
     auto r_A_sym = to_double_vec(h_A_sym);
     d_A.upload(h_A_sym.data(), N * N, ctx.stream());
-    const int eig_info = ferminet::cuda::blas::syevd_device<T>(ctx, d_A.matrix_view(N, N),
-                                                               d_w.data(), d_V.matrix_view(N, N));
+    const int eig_info =
+        ferminet::cuda::blas::syevd_device<T>(ctx, d_A.matrix_view(N, N), d_w.data(), d_V.matrix_view(N, N));
     std::vector<double> r_w(N), r_V(N * N);
     ferminet::core::linalg::eigh_symmetric(ConstMatrixView(r_A_sym.data(), N, N), r_w.data(),
                                            MatrixView<double>(r_V.data(), N, N));
@@ -420,8 +411,7 @@ double test_blas_suite(CudaContext& ctx) {
       }
     }
     max_err = std::max({max_err, e_w, max_res});
-    check_cond(eig_info == 0 && e_w < tol && max_res < tol, "blas::syevd_device",
-               std::max(e_w, max_res), tol);
+    check_cond(eig_info == 0 && e_w < tol && max_res < tol, "blas::syevd_device", std::max(e_w, max_res), tol);
   }
 
   return max_err;
@@ -453,7 +443,8 @@ struct RandomCurvedBatchJet {
     host.resize(B * stride);
     for (std::size_t w = 0; w < B; ++w) {
       T* base = host.data() + w * stride;
-      for (std::size_t m = 0; m < M; ++m) base[m] = static_cast<T>(val_scale * rng.normal());
+      for (std::size_t m = 0; m < M; ++m)
+        base[m] = static_cast<T>(val_scale * rng.normal());
       for (std::size_t k = 0; k < D * M; ++k)
         base[M + k] = static_cast<T>(grad_scale * rng.normal());
       for (std::size_t m = 0; m < M; ++m)
@@ -507,8 +498,7 @@ double test_kernels_suite(CudaContext& ctx) {
     auto r_chol = to_double_vec(h_chol);
     DeviceBuffer<T> d_chol(h_chol.size());
     d_chol.upload(h_chol.data(), h_chol.size(), ctx.stream());
-    ferminet::cuda::cuda_seed_coordinates_jet<T>(ctx, d_pos.data(), d_out.jet_view(B, D, N_e, 3),
-                                                 d_chol.data());
+    ferminet::cuda::cuda_seed_coordinates_jet<T>(ctx, d_pos.data(), d_out.jet_view(B, D, N_e, 3), d_chol.data());
     std::fill(ref.begin(), ref.end(), 0.0);
     for (std::size_t b = 0; b < B; ++b) {
       Tensor<double> L_full({D, D}, true);
@@ -520,8 +510,7 @@ double test_kernels_suite(CudaContext& ctx) {
         }
       }
       JetView<double> jv(ref.data() + b * (D + 2) * D, D, N_e, 3);
-      ferminet::core::jet::seed_metric_coordinates_jet(r_pos.data() + b * D,
-                                                       ConstMatrixView(L_full.data(), D, D), jv);
+      ferminet::core::jet::seed_metric_coordinates_jet(r_pos.data() + b * D, ConstMatrixView(L_full.data(), D, D), jv);
     }
     const double e_met = download_and_compare(ctx, d_out, ref.data(), ref.size());
     max_err = std::max(max_err, e_met);
@@ -539,15 +528,14 @@ double test_kernels_suite(CudaContext& ctx) {
     d_W.upload(h_W.data(), h_W.size(), ctx.stream());
     d_b.upload(h_b.data(), h_b.size(), ctx.stream());
 
-    ferminet::cuda::cuda_linear_jet<T>(ctx, X_jet.gpu_view(), d_W.matrix_view(C_in, C_out),
-                                       d_b.data(), d_Y.jet_view(B, D, T_tok, C_out));
+    ferminet::cuda::cuda_linear_jet<T>(ctx, X_jet.gpu_view(), d_W.matrix_view(C_in, C_out), d_b.data(),
+                                       d_Y.jet_view(B, D, T_tok, C_out));
 
     const std::size_t w_stride = (D + 2) * T_tok * C_out;
     std::vector<double> ref_Y(B * w_stride, 0.0);
     for (std::size_t b = 0; b < B; ++b) {
       JetView<double> out_b(ref_Y.data() + b * w_stride, D, T_tok, C_out);
-      ferminet::core::jet::linear_jet(X_jet.cpu_walker(b), ConstMatrixView(r_W.data(), C_in, C_out),
-                                      r_b.data(), out_b);
+      ferminet::core::jet::linear_jet(X_jet.cpu_walker(b), ConstMatrixView(r_W.data(), C_in, C_out), r_b.data(), out_b);
     }
     const double e_lin = download_and_compare(ctx, d_Y, ref_Y.data(), ref_Y.size());
     max_err = std::max(max_err, e_lin);
@@ -564,31 +552,31 @@ double test_kernels_suite(CudaContext& ctx) {
     const T alpha = static_cast<T>(0.37);
     const std::size_t c_stride = (D + 2) * M * N;
 
-    ferminet::cuda::cuda_matmul_jet_batched<T>(
-        ctx, A_jet.gpu_view(), B_nt_jet.gpu_view(), ferminet::cuda::blas::Transpose::kNoTrans,
-        alpha, d_C.jet_view(B, D, M, N));
+    ferminet::cuda::cuda_matmul_jet_batched<T>(ctx, A_jet.gpu_view(), B_nt_jet.gpu_view(),
+                                               ferminet::cuda::blas::Transpose::kNoTrans, alpha,
+                                               d_C.jet_view(B, D, M, N));
     std::vector<double> ref_C(B * c_stride, 0.0);
     for (std::size_t b = 0; b < B; ++b) {
       cpu_arena.reset();
       JetView<double> cb(ref_C.data() + b * c_stride, D, M, N);
       ferminet::core::jet::matmul_jet(A_jet.cpu_walker(b), B_nt_jet.cpu_walker(b),
-                                      ferminet::core::linalg::Transpose::kNoTrans,
-                                      static_cast<double>(alpha), cb, &cpu_arena);
+                                      ferminet::core::linalg::Transpose::kNoTrans, static_cast<double>(alpha), cb,
+                                      &cpu_arena);
     }
     const double e_nt = download_and_compare(ctx, d_C, ref_C.data(), ref_C.size());
     max_err = std::max(max_err, e_nt);
     check_cond(e_nt < tol, "cuda_matmul_jet_batched(kNoTrans)", e_nt, tol);
 
-    ferminet::cuda::cuda_matmul_jet_batched<T>(
-        ctx, A_jet.gpu_view(), B_t_jet.gpu_view(), ferminet::cuda::blas::Transpose::kTrans, alpha,
-        d_C.jet_view(B, D, M, N));
+    ferminet::cuda::cuda_matmul_jet_batched<T>(ctx, A_jet.gpu_view(), B_t_jet.gpu_view(),
+                                               ferminet::cuda::blas::Transpose::kTrans, alpha,
+                                               d_C.jet_view(B, D, M, N));
     std::fill(ref_C.begin(), ref_C.end(), 0.0);
     for (std::size_t b = 0; b < B; ++b) {
       cpu_arena.reset();
       JetView<double> cb(ref_C.data() + b * c_stride, D, M, N);
       ferminet::core::jet::matmul_jet(A_jet.cpu_walker(b), B_t_jet.cpu_walker(b),
-                                      ferminet::core::linalg::Transpose::kTrans,
-                                      static_cast<double>(alpha), cb, &cpu_arena);
+                                      ferminet::core::linalg::Transpose::kTrans, static_cast<double>(alpha), cb,
+                                      &cpu_arena);
     }
     const double e_t = download_and_compare(ctx, d_C, ref_C.data(), ref_C.size());
     max_err = std::max(max_err, e_t);
@@ -620,36 +608,33 @@ double test_kernels_suite(CudaContext& ctx) {
     d_dY.upload(h_dY.data(), h_dY.size(), ctx.stream());
 
     ferminet::cuda::cuda_linear_vjp_batched<T>(
-        ctx, d_X.matrix_view(BT, C_in), B, T_tok, d_W.matrix_view(C_in, C_out),
-        d_dY.matrix_view(BT, C_out), d_dX.matrix_view(BT, C_in), d_dW.matrix_view(C_in, C_out),
-        d_db.data(), /*accumulate_params=*/true, /*accumulate_dx=*/false,
-        d_kA.matrix_view(C_in + 1, C_in + 1), d_kG.matrix_view(C_out, C_out),
+        ctx, d_X.matrix_view(BT, C_in), B, T_tok, d_W.matrix_view(C_in, C_out), d_dY.matrix_view(BT, C_out),
+        d_dX.matrix_view(BT, C_in), d_dW.matrix_view(C_in, C_out), d_db.data(), /*accumulate_params=*/true,
+        /*accumulate_dx=*/false, d_kA.matrix_view(C_in + 1, C_in + 1), d_kG.matrix_view(C_out, C_out),
         /*kfac_has_bias=*/true, d_dO.matrix_view(B, P_tot), w_off, /*spring_has_bias=*/true, b_off);
 
     std::vector<double> r_dX(BT * C_in, 0.0), r_dW(C_in * C_out, 0.0), r_db(C_out, 0.0);
     std::vector<double> r_kA((C_in + 1) * (C_in + 1), 0.0), r_kG(C_out * C_out, 0.0);
     std::vector<double> r_dO(B * P_tot, 0.0);
 
-    ferminet::core::vjp::linear_vjp(
-        ConstMatrixView(r_X.data(), BT, C_in), ConstMatrixView(r_W.data(), C_in, C_out),
-        ConstMatrixView(r_dY.data(), BT, C_out), MatrixView<double>(r_dX.data(), BT, C_in),
-        MatrixView<double>(r_dW.data(), C_in, C_out), r_db.data(), true, false);
+    ferminet::core::vjp::linear_vjp(ConstMatrixView(r_X.data(), BT, C_in), ConstMatrixView(r_W.data(), C_in, C_out),
+                                    ConstMatrixView(r_dY.data(), BT, C_out), MatrixView<double>(r_dX.data(), BT, C_in),
+                                    MatrixView<double>(r_dW.data(), C_in, C_out), r_db.data(), true, false);
 
     for (std::size_t b = 0; b < B; ++b) {
       ConstMatrixView Xb(r_X.data() + b * T_tok * C_in, T_tok, C_in);
       ConstMatrixView dYb(r_dY.data() + b * T_tok * C_out, T_tok, C_out);
       ferminet::core::vjp::accumulate_kronecker_stats(
           Xb, true, dYb, ConstMatrixView{}, MatrixView<double>(r_kA.data(), C_in + 1, C_in + 1),
-          MatrixView<double>(r_kG.data(), C_out, C_out), 1.0 / static_cast<double>(B),
-          2.0 / static_cast<double>(B));
+          MatrixView<double>(r_kG.data(), C_out, C_out), 1.0 / static_cast<double>(B), 2.0 / static_cast<double>(B));
 
       std::vector<double> dw_b(C_in * C_out, 0.0), db_b(C_out, 0.0);
-      ferminet::core::vjp::linear_vjp(Xb, ConstMatrixView(r_W.data(), C_in, C_out), dYb,
-                                      MatrixView<double>{},
-                                      MatrixView<double>(dw_b.data(), C_in, C_out), db_b.data(),
-                                      false, false);
-      for (std::size_t i = 0; i < C_in * C_out; ++i) r_dO[b * P_tot + w_off + i] = dw_b[i];
-      for (std::size_t i = 0; i < C_out; ++i) r_dO[b * P_tot + b_off + i] = db_b[i];
+      ferminet::core::vjp::linear_vjp(Xb, ConstMatrixView(r_W.data(), C_in, C_out), dYb, MatrixView<double>{},
+                                      MatrixView<double>(dw_b.data(), C_in, C_out), db_b.data(), false, false);
+      for (std::size_t i = 0; i < C_in * C_out; ++i)
+        r_dO[b * P_tot + w_off + i] = dw_b[i];
+      for (std::size_t i = 0; i < C_out; ++i)
+        r_dO[b * P_tot + b_off + i] = db_b[i];
     }
 
     const double e_dx = download_and_compare(ctx, d_dX, r_dX.data(), r_dX.size());
@@ -684,11 +669,11 @@ double test_kernels_suite(CudaContext& ctx) {
       d_dy.upload(dy.data(), dy.size(), ctx.stream());
       ferminet::cuda::cuda_linear_vjp_batched<T>(
           ctx, dx.matrix_view(rows, 1), walkers, tokens, w.matrix_view(1, channels),
-          ferminet::cuda::ConstDeviceMatrixView<T>(d_dy.data(), rows, channels, ld),
-          {}, dw.matrix_view(1, channels), db.data(), false, false, {}, {}, false, {}, 0,
-          false, 0, T(1), scales.data());
+          ferminet::cuda::ConstDeviceMatrixView<T>(d_dy.data(), rows, channels, ld), {}, dw.matrix_view(1, channels),
+          db.data(), false, false, {}, {}, false, {}, 0, false, 0, T(1), scales.data());
       const double bias_err = download_and_compare(ctx, db, expected.data(), channels);
-      for (auto& v : expected) v *= 2;
+      for (auto& v : expected)
+        v *= 2;
       const double weight_err = download_and_compare(ctx, dw, expected.data(), channels);
       const double err = std::max(bias_err, weight_err);
       check_cond(err < tol, "weighted linear VJP layouts", err, tol);
@@ -717,8 +702,7 @@ double test_kernels_suite(CudaContext& ctx) {
     DeviceBuffer<T> d_x_primal(vjp_len);
     d_x_primal.upload(h_x_primal.data(), vjp_len, ctx.stream());
 
-    auto check_unary = [&](const char* name, auto gpu_jet_fn, auto cpu_jet_fn, auto gpu_vjp_fn,
-                           auto cpu_vjp_fn) {
+    auto check_unary = [&](const char* name, auto gpu_jet_fn, auto cpu_jet_fn, auto gpu_vjp_fn, auto cpu_vjp_fn) {
       gpu_jet_fn(ctx, X_jet.gpu_view(), d_out.jet_view(B, D, T_tok, C_in));
       std::vector<double> ref_jet(jet_len, 0.0);
       for (std::size_t b = 0; b < B; ++b) {
@@ -737,21 +721,16 @@ double test_kernels_suite(CudaContext& ctx) {
       check_cond(em < tol, name, em, tol);
     };
 
-    check_unary(
-        "cuda_tanh_jet + vjp", ferminet::cuda::cuda_tanh_jet<T>, ferminet::core::jet::tanh_jet,
-        ferminet::cuda::cuda_tanh_vjp<T>, ferminet::core::vjp::tanh_vjp);
-    check_unary(
-        "cuda_silu_jet + vjp", ferminet::cuda::cuda_silu_jet<T>, ferminet::core::jet::silu_jet,
-        ferminet::cuda::cuda_silu_vjp<T>, ferminet::core::vjp::silu_vjp);
-    check_unary(
-        "cuda_gelu_jet + vjp", ferminet::cuda::cuda_gelu_jet<T>, ferminet::core::jet::gelu_jet,
-        ferminet::cuda::cuda_gelu_vjp<T>, ferminet::core::vjp::gelu_vjp);
-    check_unary("cuda_softplus_jet + vjp", ferminet::cuda::cuda_softplus_jet<T>,
-                ferminet::core::jet::softplus_jet, ferminet::cuda::cuda_softplus_vjp<T>,
-                ferminet::core::vjp::softplus_vjp);
-    check_unary(
-        "cuda_exp_jet + vjp", ferminet::cuda::cuda_exp_jet<T>, ferminet::core::jet::exp_jet,
-        ferminet::cuda::cuda_exp_vjp<T>, ferminet::core::vjp::exp_vjp);
+    check_unary("cuda_tanh_jet + vjp", ferminet::cuda::cuda_tanh_jet<T>, ferminet::core::jet::tanh_jet,
+                ferminet::cuda::cuda_tanh_vjp<T>, ferminet::core::vjp::tanh_vjp);
+    check_unary("cuda_silu_jet + vjp", ferminet::cuda::cuda_silu_jet<T>, ferminet::core::jet::silu_jet,
+                ferminet::cuda::cuda_silu_vjp<T>, ferminet::core::vjp::silu_vjp);
+    check_unary("cuda_gelu_jet + vjp", ferminet::cuda::cuda_gelu_jet<T>, ferminet::core::jet::gelu_jet,
+                ferminet::cuda::cuda_gelu_vjp<T>, ferminet::core::vjp::gelu_vjp);
+    check_unary("cuda_softplus_jet + vjp", ferminet::cuda::cuda_softplus_jet<T>, ferminet::core::jet::softplus_jet,
+                ferminet::cuda::cuda_softplus_vjp<T>, ferminet::core::vjp::softplus_vjp);
+    check_unary("cuda_exp_jet + vjp", ferminet::cuda::cuda_exp_jet<T>, ferminet::core::jet::exp_jet,
+                ferminet::cuda::cuda_exp_vjp<T>, ferminet::core::vjp::exp_vjp);
 
     // `cuda_tanh_vjp_from_output`
     std::vector<T> h_y_tanh(vjp_len);
@@ -760,19 +739,16 @@ double test_kernels_suite(CudaContext& ctx) {
     auto r_y_tanh = to_double_vec(h_y_tanh);
     DeviceBuffer<T> d_y_tanh(vjp_len);
     d_y_tanh.upload(h_y_tanh.data(), vjp_len, ctx.stream());
-    ferminet::cuda::cuda_tanh_vjp_from_output<T>(ctx, d_y_tanh.data(), d_dy.data(), d_dx.data(),
-                                                 vjp_len, false);
+    ferminet::cuda::cuda_tanh_vjp_from_output<T>(ctx, d_y_tanh.data(), d_dy.data(), d_dx.data(), vjp_len, false);
     std::vector<double> ref_tanh_out_dx(vjp_len, 0.0);
-    ferminet::core::vjp::tanh_vjp_from_output(r_y_tanh.data(), r_dy.data(), ref_tanh_out_dx.data(),
-                                              vjp_len, false);
+    ferminet::core::vjp::tanh_vjp_from_output(r_y_tanh.data(), r_dy.data(), ref_tanh_out_dx.data(), vjp_len, false);
     const double e_tvo = download_and_compare(ctx, d_dx, ref_tanh_out_dx.data(), vjp_len);
     max_err = std::max(max_err, e_tvo);
     check_cond(e_tvo < tol, "cuda_tanh_vjp_from_output", e_tvo, tol);
 
     // `cuda_mul_jet` + `cuda_mul_vjp`
     RandomCurvedBatchJet<T> Z_jet(ctx, rng, B, D, T_tok, C_in);
-    ferminet::cuda::cuda_mul_jet<T>(ctx, X_jet.gpu_view(), Z_jet.gpu_view(),
-                                    d_out.jet_view(B, D, T_tok, C_in));
+    ferminet::cuda::cuda_mul_jet<T>(ctx, X_jet.gpu_view(), Z_jet.gpu_view(), d_out.jet_view(B, D, T_tok, C_in));
     std::vector<double> ref_mul(jet_len, 0.0);
     for (std::size_t b = 0; b < B; ++b) {
       JetView<double> ob(ref_mul.data() + b * (D + 2) * M, D, T_tok, C_in);
@@ -782,13 +758,14 @@ double test_kernels_suite(CudaContext& ctx) {
 
     std::vector<T> h_z_primal(vjp_len);
     for (std::size_t b = 0; b < B; ++b) {
-      for (std::size_t m = 0; m < M; ++m) h_z_primal[b * M + m] = Z_jet.host[b * (D + 2) * M + m];
+      for (std::size_t m = 0; m < M; ++m)
+        h_z_primal[b * M + m] = Z_jet.host[b * (D + 2) * M + m];
     }
     auto r_z_primal = to_double_vec(h_z_primal);
     DeviceBuffer<T> d_z_primal(vjp_len);
     d_z_primal.upload(h_z_primal.data(), vjp_len, ctx.stream());
-    ferminet::cuda::cuda_mul_vjp<T>(ctx, d_x_primal.data(), d_z_primal.data(), d_dy.data(),
-                                    d_dx.data(), d_dx2.data(), vjp_len, false);
+    ferminet::cuda::cuda_mul_vjp<T>(ctx, d_x_primal.data(), d_z_primal.data(), d_dy.data(), d_dx.data(), d_dx2.data(),
+                                    vjp_len, false);
     std::vector<double> ref_da(vjp_len), ref_db(vjp_len);
     for (std::size_t i = 0; i < vjp_len; ++i) {
       ref_da[i] = r_dy[i] * r_z_primal[i];
@@ -806,7 +783,8 @@ double test_kernels_suite(CudaContext& ctx) {
     constexpr std::size_t CL = 64;  // >32 channels to exercise multi-element-per-lane warp loops!
     RandomCurvedBatchJet<T> LN_in(ctx, rng, B, D, T_tok, CL, 0.8, 0.4, 0.5);
     auto h_gamma = make_random_host<T>(rng, CL, 0.5);
-    for (auto& g : h_gamma) g += T(1.0);
+    for (auto& g : h_gamma)
+      g += T(1.0);
     auto h_beta = make_random_host<T>(rng, CL, 0.3);
     auto r_gamma = to_double_vec(h_gamma), r_beta = to_double_vec(h_beta);
 
@@ -821,8 +799,7 @@ double test_kernels_suite(CudaContext& ctx) {
     const std::size_t stride = (D + 2) * T_tok * CL;
     for (std::size_t b = 0; b < B; ++b) {
       JetView<double> ob(ref_ln.data() + b * stride, D, T_tok, CL);
-      ferminet::core::jet::layernorm_jet(LN_in.cpu_walker(b), r_gamma.data(), r_beta.data(), eps,
-                                         ob);
+      ferminet::core::jet::layernorm_jet(LN_in.cpu_walker(b), r_gamma.data(), r_beta.data(), eps, ob);
     }
     const double e_lnj = download_and_compare(ctx, d_ln_out, ref_ln.data(), ref_ln.size());
 
@@ -836,19 +813,17 @@ double test_kernels_suite(CudaContext& ctx) {
     d_X.upload(h_X.data(), rows * CL, ctx.stream());
     d_dY.upload(h_dY.data(), rows * CL, ctx.stream());
     ferminet::cuda::cuda_layernorm_vjp<T>(ctx, d_X.matrix_view(rows, CL), d_gamma.data(), eps,
-                                          d_dY.matrix_view(rows, CL), d_dX.matrix_view(rows, CL),
-                                          d_dgamma.data(), d_dbeta.data(), false, false);
+                                          d_dY.matrix_view(rows, CL), d_dX.matrix_view(rows, CL), d_dgamma.data(),
+                                          d_dbeta.data(), false, false);
     std::vector<double> r_dX(rows * CL, 0.0), r_dgamma(CL, 0.0), r_dbeta(CL, 0.0);
     ferminet::core::vjp::layernorm_vjp(
-        ConstMatrixView(r_X.data(), rows, CL), r_gamma.data(), eps,
-        ConstMatrixView(r_dY.data(), rows, CL), MatrixView<double>(r_dX.data(), rows, CL),
-        r_dgamma.data(), r_dbeta.data(), false, false);
+        ConstMatrixView(r_X.data(), rows, CL), r_gamma.data(), eps, ConstMatrixView(r_dY.data(), rows, CL),
+        MatrixView<double>(r_dX.data(), rows, CL), r_dgamma.data(), r_dbeta.data(), false, false);
     const double e_lnv = std::max({download_and_compare(ctx, d_dX, r_dX.data(), rows * CL),
                                    download_and_compare(ctx, d_dgamma, r_dgamma.data(), CL),
                                    download_and_compare(ctx, d_dbeta, r_dbeta.data(), CL)});
     max_err = std::max({max_err, e_lnj, e_lnv});
-    check_cond(std::max(e_lnj, e_lnv) < tol, "cuda_layernorm_jet + vjp", std::max(e_lnj, e_lnv),
-               tol);
+    check_cond(std::max(e_lnj, e_lnv) < tol, "cuda_layernorm_jet + vjp", std::max(e_lnj, e_lnv), tol);
 
     // Softmax Jet + VJP
     DeviceBuffer<T> d_sm_out(LN_in.host.size()), d_dS(rows * CL);
@@ -863,8 +838,7 @@ double test_kernels_suite(CudaContext& ctx) {
     ferminet::cuda::cuda_softmax_vjp<T>(ctx, d_X.matrix_view(rows, CL), d_dY.matrix_view(rows, CL),
                                         d_dS.matrix_view(rows, CL), false);
     std::vector<double> r_dS(rows * CL, 0.0);
-    ferminet::core::vjp::softmax_vjp(ConstMatrixView(r_X.data(), rows, CL),
-                                     ConstMatrixView(r_dY.data(), rows, CL),
+    ferminet::core::vjp::softmax_vjp(ConstMatrixView(r_X.data(), rows, CL), ConstMatrixView(r_dY.data(), rows, CL),
                                      MatrixView<double>(r_dS.data(), rows, CL), false);
     const double e_smv = download_and_compare(ctx, d_dS, r_dS.data(), rows * CL);
     max_err = std::max({max_err, e_smj, e_smv});
@@ -889,21 +863,19 @@ double test_kernels_suite(CudaContext& ctx) {
     d_Wo.upload(h_Wo.data(), C * C, ctx.stream());
 
     DeviceBuffer<T> d_attn_out(QKV_in.host.size());
-    ferminet::cuda::cuda_attention_jet<T>(
-        ctx, QKV_in.gpu_view(), QKV_in.gpu_view(), QKV_in.gpu_view(), d_Wq.matrix_view(C, C),
-        d_Wk.matrix_view(C, C), d_Wv.matrix_view(C, C), d_Wo.matrix_view(C, C), H, dh,
-        d_attn_out.jet_view(B, D, T_tok, C));
+    ferminet::cuda::cuda_attention_jet<T>(ctx, QKV_in.gpu_view(), QKV_in.gpu_view(), QKV_in.gpu_view(),
+                                          d_Wq.matrix_view(C, C), d_Wk.matrix_view(C, C), d_Wv.matrix_view(C, C),
+                                          d_Wo.matrix_view(C, C), H, dh, d_attn_out.jet_view(B, D, T_tok, C));
 
     const std::size_t stride = (D + 2) * T_tok * C;
     std::vector<double> ref_attn(B * stride, 0.0);
     for (std::size_t b = 0; b < B; ++b) {
       cpu_arena.reset();
       JetView<double> ob(ref_attn.data() + b * stride, D, T_tok, C);
-      ferminet::core::jet::attention_jet(
-          QKV_in.cpu_walker(b), QKV_in.cpu_walker(b), QKV_in.cpu_walker(b),
-          ConstMatrixView(r_Wq.data(), C, C), ConstMatrixView(r_Wk.data(), C, C),
-          ConstMatrixView(r_Wv.data(), C, C), ConstMatrixView(r_Wo.data(), C, C), H, dh, ob,
-          &cpu_arena);
+      ferminet::core::jet::attention_jet(QKV_in.cpu_walker(b), QKV_in.cpu_walker(b), QKV_in.cpu_walker(b),
+                                         ConstMatrixView(r_Wq.data(), C, C), ConstMatrixView(r_Wk.data(), C, C),
+                                         ConstMatrixView(r_Wv.data(), C, C), ConstMatrixView(r_Wo.data(), C, C), H, dh,
+                                         ob, &cpu_arena);
     }
     const double e_aj = download_and_compare(ctx, d_attn_out, ref_attn.data(), ref_attn.size());
 
@@ -919,12 +891,12 @@ double test_kernels_suite(CudaContext& ctx) {
     d_X.upload(h_X.data(), BT * C, ctx.stream());
     d_dOut.upload(h_dOut.data(), BT * C, ctx.stream());
 
-    ferminet::cuda::cuda_attention_vjp<T>(
-        ctx, d_X.matrix_view(BT, C), d_X.matrix_view(BT, C), d_X.matrix_view(BT, C), B, T_tok,
-        T_tok, d_Wq.matrix_view(C, C), d_Wk.matrix_view(C, C), d_Wv.matrix_view(C, C),
-        d_Wo.matrix_view(C, C), d_dOut.matrix_view(BT, C), H, dh, d_dX.matrix_view(BT, C),
-        d_dX.matrix_view(BT, C), d_dX.matrix_view(BT, C), d_dWq.matrix_view(C, C),
-        d_dWk.matrix_view(C, C), d_dWv.matrix_view(C, C), d_dWo.matrix_view(C, C), false, false);
+    ferminet::cuda::cuda_attention_vjp<T>(ctx, d_X.matrix_view(BT, C), d_X.matrix_view(BT, C), d_X.matrix_view(BT, C),
+                                          B, T_tok, T_tok, d_Wq.matrix_view(C, C), d_Wk.matrix_view(C, C),
+                                          d_Wv.matrix_view(C, C), d_Wo.matrix_view(C, C), d_dOut.matrix_view(BT, C), H,
+                                          dh, d_dX.matrix_view(BT, C), d_dX.matrix_view(BT, C), d_dX.matrix_view(BT, C),
+                                          d_dWq.matrix_view(C, C), d_dWk.matrix_view(C, C), d_dWv.matrix_view(C, C),
+                                          d_dWo.matrix_view(C, C), false, false);
 
     std::vector<double> r_dX(BT * C, 0.0), r_dWq(C * C, 0.0), r_dWk(C * C, 0.0);
     std::vector<double> r_dWv(C * C, 0.0), r_dWo(C * C, 0.0);
@@ -933,28 +905,28 @@ double test_kernels_suite(CudaContext& ctx) {
       ConstMatrixView Xb(r_X.data() + b * T_tok * C, T_tok, C);
       ConstMatrixView dOb(r_dOut.data() + b * T_tok * C, T_tok, C);
       MatrixView<double> dXb(r_dX.data() + b * T_tok * C, T_tok, C);
-      ferminet::core::vjp::attention_vjp(
-          Xb, Xb, Xb, ConstMatrixView(r_Wq.data(), C, C), ConstMatrixView(r_Wk.data(), C, C),
-          ConstMatrixView(r_Wv.data(), C, C), ConstMatrixView(r_Wo.data(), C, C), dOb, H, dh, dXb,
-          dXb, dXb, MatrixView<double>(r_dWq.data(), C, C), MatrixView<double>(r_dWk.data(), C, C),
-          MatrixView<double>(r_dWv.data(), C, C), MatrixView<double>(r_dWo.data(), C, C),
-          &cpu_arena, /*accumulate_params=*/true, /*accumulate_dx=*/false);
+      ferminet::core::vjp::attention_vjp(Xb, Xb, Xb, ConstMatrixView(r_Wq.data(), C, C),
+                                         ConstMatrixView(r_Wk.data(), C, C), ConstMatrixView(r_Wv.data(), C, C),
+                                         ConstMatrixView(r_Wo.data(), C, C), dOb, H, dh, dXb, dXb, dXb,
+                                         MatrixView<double>(r_dWq.data(), C, C), MatrixView<double>(r_dWk.data(), C, C),
+                                         MatrixView<double>(r_dWv.data(), C, C), MatrixView<double>(r_dWo.data(), C, C),
+                                         &cpu_arena, /*accumulate_params=*/true, /*accumulate_dx=*/false);
     }
-    const double e_av = std::max({download_and_compare(ctx, d_dX, r_dX.data(), BT * C),
-                                  download_and_compare(ctx, d_dWq, r_dWq.data(), C * C),
-                                  download_and_compare(ctx, d_dWk, r_dWk.data(), C * C),
-                                  download_and_compare(ctx, d_dWv, r_dWv.data(), C * C),
-                                  download_and_compare(ctx, d_dWo, r_dWo.data(), C * C)});
+    const double e_av = std::max(
+        {download_and_compare(ctx, d_dX, r_dX.data(), BT * C), download_and_compare(ctx, d_dWq, r_dWq.data(), C * C),
+         download_and_compare(ctx, d_dWk, r_dWk.data(), C * C), download_and_compare(ctx, d_dWv, r_dWv.data(), C * C),
+         download_and_compare(ctx, d_dWo, r_dWo.data(), C * C)});
     max_err = std::max({max_err, e_aj, e_av});
-    check_cond(std::max(e_aj, e_av) < tol, "cuda_attention_jet + aliased self-attention vjp",
-               std::max(e_aj, e_av), tol);
+    check_cond(std::max(e_aj, e_av) < tol, "cuda_attention_jet + aliased self-attention vjp", std::max(e_aj, e_av),
+               tol);
   }
 
   // 3.8 Warp-Fused FP64-Promoted Slater `slogdet` + `logdet_matmul` + `A_bar` VJP
   //     Across ALL required sizes `N = 1, 2, 4, 5, 7, 8, 16` (plus `20` for tier 32!)
   for (std::size_t N_orb : {1UL, 2UL, 4UL, 5UL, 7UL, 8UL, 16UL, 20UL, 33UL}) {
     for (std::size_t K_det : {1UL, 16UL}) {
-      if (N_orb == 20 && K_det == 16) continue;  // N=20 K=1 already exercises <=32 SMEM kernel
+      if (N_orb == 20 && K_det == 16)
+        continue;  // N=20 K=1 already exercises <=32 SMEM kernel
       const std::size_t NN = N_orb * N_orb;
       const std::size_t B_sl = 8;
       RandomCurvedBatchJet<T> A_jet(ctx, rng, B_sl, D, K_det, NN, 0.5, 0.2, 0.25);
@@ -974,7 +946,8 @@ double test_kernels_suite(CudaContext& ctx) {
 
       auto h_w = make_random_host<T>(rng, K_det, 0.8);
       for (std::size_t k = 0; k < K_det; ++k) {
-        if (std::abs(static_cast<double>(h_w[k])) < 0.2) h_w[k] = T(0.5);
+        if (std::abs(static_cast<double>(h_w[k])) < 0.2)
+          h_w[k] = T(0.5);
       }
       auto h_up = make_random_host<T>(rng, B_sl, 0.9);
       auto r_w = to_double_vec(h_w), r_up = to_double_vec(h_up);
@@ -986,9 +959,9 @@ double test_kernels_suite(CudaContext& ctx) {
       DeviceBuffer<T> d_sign(B_sl), d_logabs(B_sl), d_grad(B_sl * D), d_lap(B_sl);
       DeviceBuffer<T> d_abar(B_sl * K_det * NN);
 
-      ferminet::cuda::cuda_slater_slogdet_jet_vjp<T>(
-          ctx, A_jet.gpu_view(), N_orb, d_w.data(), d_up.data(), d_sign.data(), d_logabs.data(),
-          d_grad.data(), d_lap.data(), d_abar.data());
+      ferminet::cuda::cuda_slater_slogdet_jet_vjp<T>(ctx, A_jet.gpu_view(), N_orb, d_w.data(), d_up.data(),
+                                                     d_sign.data(), d_logabs.data(), d_grad.data(), d_lap.data(),
+                                                     d_abar.data());
 
       std::vector<double> r_sign(B_sl), r_logabs(B_sl), r_grad(B_sl * D), r_lap(B_sl);
       std::vector<double> r_abar(B_sl * K_det * NN, 0.0);
@@ -1008,12 +981,12 @@ double test_kernels_suite(CudaContext& ctx) {
         }
         SlaterSlogdetJetOutput combined;
         std::vector<double> alpha_k(K_det, 0.0);
-        ferminet::core::jet::logdet_matmul_jet(det_outs.data(), K_det, r_w.data(), combined,
-                                               alpha_k.data());
+        ferminet::core::jet::logdet_matmul_jet(det_outs.data(), K_det, r_w.data(), combined, alpha_k.data());
         r_sign[b] = combined.sign;
         r_logabs[b] = combined.logabsdet;
         r_lap[b] = combined.lap;
-        for (std::size_t d = 0; d < D; ++d) r_grad[b * D + d] = combined.grad.data()[d];
+        for (std::size_t d = 0; d < D; ++d)
+          r_grad[b * D + d] = combined.grad.data()[d];
         for (std::size_t k = 0; k < K_det; ++k) {
           const double scale = r_up[b] * alpha_k[k];
           for (std::size_t i = 0; i < NN; ++i) {
@@ -1027,16 +1000,14 @@ double test_kernels_suite(CudaContext& ctx) {
       const double eg = download_and_compare(ctx, d_grad, r_grad.data(), B_sl * D);
       const double elap = download_and_compare(ctx, d_lap, r_lap.data(), B_sl);
       const double eab = download_and_compare(ctx, d_abar, r_abar.data(), r_abar.size());
-      ferminet::cuda::cuda_slater_slogdet_jet_vjp<T>(
-          ctx, A_jet.gpu_view(), N_orb, d_w.data(), nullptr, d_sign.data(), d_logabs.data(),
-          nullptr, nullptr, nullptr);
+      ferminet::cuda::cuda_slater_slogdet_jet_vjp<T>(ctx, A_jet.gpu_view(), N_orb, d_w.data(), nullptr, d_sign.data(),
+                                                     d_logabs.data(), nullptr, nullptr, nullptr);
       const double value_sign = download_and_compare(ctx, d_sign, r_sign.data(), B_sl);
       const double value_log = download_and_compare(ctx, d_logabs, r_logabs.data(), B_sl);
       const double e_tot = std::max({es, el, eg, elap, eab, value_sign, value_log});
       max_err = std::max(max_err, e_tot);
       char label[96];
-      std::snprintf(label, sizeof(label), "cuda_slater_slogdet_jet_vjp(N=%zu, K=%zu)", N_orb,
-                    K_det);
+      std::snprintf(label, sizeof(label), "cuda_slater_slogdet_jet_vjp(N=%zu, K=%zu)", N_orb, K_det);
       check_cond(es == 0.0 && e_tot < tol, label, e_tot, tol);
     }
   }
@@ -1074,9 +1045,9 @@ double test_kernels_suite(CudaContext& ctx) {
     DeviceBuffer<T> d_sign(B_sl), d_logabs(B_sl), d_grad(B_sl * D), d_lap(B_sl);
     DeviceBuffer<T> d_aba(B_sl * K_det * NNa), d_abb(B_sl * K_det * NNb);
 
-    ferminet::cuda::cuda_slater_spin_block_slogdet_jet_vjp<T>(
-        ctx, Aa.gpu_view(), Na, Ab.gpu_view(), Nb, d_w.data(), d_up.data(), d_sign.data(),
-        d_logabs.data(), d_grad.data(), d_lap.data(), d_aba.data(), d_abb.data());
+    ferminet::cuda::cuda_slater_spin_block_slogdet_jet_vjp<T>(ctx, Aa.gpu_view(), Na, Ab.gpu_view(), Nb, d_w.data(),
+                                                              d_up.data(), d_sign.data(), d_logabs.data(),
+                                                              d_grad.data(), d_lap.data(), d_aba.data(), d_abb.data());
 
     std::vector<double> r_sign(B_sl), r_logabs(B_sl), r_grad(B_sl * D), r_lap(B_sl);
     std::vector<double> r_aba(B_sl * K_det * NNa), r_abb(B_sl * K_det * NNb);
@@ -1104,12 +1075,12 @@ double test_kernels_suite(CudaContext& ctx) {
       }
       SlaterSlogdetJetOutput comb;
       std::vector<double> alpha_k(K_det, 0.0);
-      ferminet::core::jet::logdet_matmul_jet(det_tot.data(), K_det, r_w.data(), comb,
-                                             alpha_k.data());
+      ferminet::core::jet::logdet_matmul_jet(det_tot.data(), K_det, r_w.data(), comb, alpha_k.data());
       r_sign[b] = comb.sign;
       r_logabs[b] = comb.logabsdet;
       r_lap[b] = comb.lap;
-      for (std::size_t d = 0; d < D; ++d) r_grad[b * D + d] = comb.grad.data()[d];
+      for (std::size_t d = 0; d < D; ++d)
+        r_grad[b * D + d] = comb.grad.data()[d];
       for (std::size_t k = 0; k < K_det; ++k) {
         const double sc = r_up[b] * alpha_k[k];
         for (std::size_t i = 0; i < NNa; ++i)
@@ -1137,7 +1108,8 @@ double test_kernels_suite(CudaContext& ctx) {
     std::vector<double> r_Ainv(B_sm * NN);
     for (std::size_t b = 0; b < B_sm; ++b) {
       auto h_A = make_random_host<T>(rng, NN, 0.45);
-      for (std::size_t i = 0; i < N_sm; ++i) h_A[i * N_sm + i] += T(1.5);
+      for (std::size_t i = 0; i < N_sm; ++i)
+        h_A[i * N_sm + i] += T(1.5);
       auto r_A = to_double_vec(h_A);
       Tensor<double> inv({N_sm, N_sm});
       ferminet::core::linalg::slogdet_and_inv(ConstMatrixView(r_A.data(), N_sm, N_sm),
@@ -1163,20 +1135,18 @@ double test_kernels_suite(CudaContext& ctx) {
     d_rows.upload(h_rows.data(), B_sm, ctx.stream());
     d_acc.upload(h_acc.data(), B_sm, ctx.stream());
 
-    ferminet::cuda::cuda_sherman_morrison_row_ratio_batched<T>(
-        ctx, d_Ainv.data(), N_sm, nullptr, d_rows.data(), d_nr.data(), B_sm, d_rat1.data());
-    ferminet::cuda::cuda_sherman_morrison_row_update_batched<T>(
-        ctx, d_Ainv.data(), N_sm, d_rows.data(), d_nr.data(), d_acc.data(), B_sm, d_rat2.data());
+    ferminet::cuda::cuda_sherman_morrison_row_ratio_batched<T>(ctx, d_Ainv.data(), N_sm, nullptr, d_rows.data(),
+                                                               d_nr.data(), B_sm, d_rat1.data());
+    ferminet::cuda::cuda_sherman_morrison_row_update_batched<T>(ctx, d_Ainv.data(), N_sm, d_rows.data(), d_nr.data(),
+                                                                d_acc.data(), B_sm, d_rat2.data());
 
     std::vector<double> r_rat(B_sm);
     for (std::size_t b = 0; b < B_sm; ++b) {
       MatrixView<double> inv_b(r_Ainv.data() + b * NN, N_sm, N_sm);
       const double* nrb = r_new_rows.data() + b * N_sm;
-      r_rat[b] = ferminet::core::linalg::sherman_morrison_row_ratio(
-          inv_b, static_cast<std::size_t>(h_rows[b]), nrb);
+      r_rat[b] = ferminet::core::linalg::sherman_morrison_row_ratio(inv_b, static_cast<std::size_t>(h_rows[b]), nrb);
       if (h_acc[b] != 0) {
-        ferminet::core::linalg::sherman_morrison_row_update(
-            inv_b, static_cast<std::size_t>(h_rows[b]), nrb);
+        ferminet::core::linalg::sherman_morrison_row_update(inv_b, static_cast<std::size_t>(h_rows[b]), nrb);
       }
     }
 
@@ -1197,14 +1167,16 @@ double test_kernels_suite(CudaContext& ctx) {
 
 template <typename Fn>
 double benchmark_cuda_ms(CudaContext& ctx, int warmup, int iters, Fn&& fn) {
-  for (int i = 0; i < warmup; ++i) fn();
+  for (int i = 0; i < warmup; ++i)
+    fn();
   ctx.synchronize();
 
   cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
   FERMINET_CUDA_CHECK(cudaEventCreate(&ev_start));
   FERMINET_CUDA_CHECK(cudaEventCreate(&ev_stop));
   FERMINET_CUDA_CHECK(cudaEventRecord(ev_start, ctx.stream()));
-  for (int i = 0; i < iters; ++i) fn();
+  for (int i = 0; i < iters; ++i)
+    fn();
   FERMINET_CUDA_CHECK(cudaEventRecord(ev_stop, ctx.stream()));
   FERMINET_CUDA_CHECK(cudaEventSynchronize(ev_stop));
   float total_ms = 0.0f;
@@ -1224,46 +1196,38 @@ void run_benchmarks_for_dtype(CudaContext& ctx) {
     const std::size_t M_rows = B * (D + 2) * T_tok;  // 327,680 rows!
     DeviceBuffer<T> d_in(M_rows * C), d_out(M_rows * C), d_W(C * C), d_b(C);
     ferminet::cuda::cuda_rng_normal<T>(ctx, d_in.data(), d_in.size(), 1ULL, 1ULL);
-    ferminet::cuda::cuda_rng_normal<T>(ctx, d_W.data(), d_W.size(), 2ULL, 1ULL, 0ULL, T(0),
-                                       T(0.05));
+    ferminet::cuda::cuda_rng_normal<T>(ctx, d_W.data(), d_W.size(), 2ULL, 1ULL, 0ULL, T(0), T(0.05));
     ferminet::cuda::cuda_rng_normal<T>(ctx, d_b.data(), C, 3ULL, 1ULL, 0ULL, T(0), T(0.05));
 
     const int iters = std::is_same_v<T, float> ? 30 : 8;
     const double lin_ms = benchmark_cuda_ms(ctx, 3, iters, [&]() {
-      ferminet::cuda::cuda_linear_jet<T>(ctx, d_in.jet_view(B, D, T_tok, C), d_W.matrix_view(C, C),
-                                         d_b.data(), d_out.jet_view(B, D, T_tok, C));
+      ferminet::cuda::cuda_linear_jet<T>(ctx, d_in.jet_view(B, D, T_tok, C), d_W.matrix_view(C, C), d_b.data(),
+                                         d_out.jet_view(B, D, T_tok, C));
     });
-    const double flops = 2.0 * static_cast<double>(M_rows) * static_cast<double>(C) *
-                         static_cast<double>(C);
+    const double flops = 2.0 * static_cast<double>(M_rows) * static_cast<double>(C) * static_cast<double>(C);
     const double tflops = (flops / (lin_ms * 1e-3)) * 1e-12;
-    std::printf("  cuda_linear_jet   (B=1024, D=30, T=10, 256->256): %7.3f ms | %6.2f TFLOP/s\n",
-                lin_ms, tflops);
+    std::printf("  cuda_linear_jet   (B=1024, D=30, T=10, 256->256): %7.3f ms | %6.2f TFLOP/s\n", lin_ms, tflops);
 
     if constexpr (std::is_same_v<T, float>) {
       ctx.set_matmul_precision(MatmulPrecision::kDefaultFp32);
       const double def_ms = benchmark_cuda_ms(ctx, 3, iters, [&]() {
-        ferminet::cuda::cuda_linear_jet<T>(ctx, d_in.jet_view(B, D, T_tok, C),
-                                           d_W.matrix_view(C, C), d_b.data(),
+        ferminet::cuda::cuda_linear_jet<T>(ctx, d_in.jet_view(B, D, T_tok, C), d_W.matrix_view(C, C), d_b.data(),
                                            d_out.jet_view(B, D, T_tok, C));
       });
       ctx.set_matmul_precision(MatmulPrecision::kPedanticFp32);
-      std::printf(
-          "  cuda_linear_jet   [kDefaultFp32 IEEE FMA]       : %7.3f ms | %6.2f TFLOP/s\n",
-          def_ms, (flops / (def_ms * 1e-3)) * 1e-12);
+      std::printf("  cuda_linear_jet   [kDefaultFp32 IEEE FMA]       : %7.3f ms | %6.2f TFLOP/s\n", def_ms,
+                  (flops / (def_ms * 1e-3)) * 1e-12);
     }
 
     const double silu_ms = benchmark_cuda_ms(ctx, 3, 25, [&]() {
-      ferminet::cuda::cuda_silu_jet<T>(ctx, d_in.jet_view(B, D, T_tok, C),
-                                       d_out.jet_view(B, D, T_tok, C));
+      ferminet::cuda::cuda_silu_jet<T>(ctx, d_in.jet_view(B, D, T_tok, C), d_out.jet_view(B, D, T_tok, C));
     });
-    const double rw_gb =
-        (2.0 * static_cast<double>(M_rows * C * sizeof(T)) / (silu_ms * 1e-3)) * 1e-9;
-    std::printf("  cuda_silu_jet     (B=1024, D=30, T=10, C=256)   : %7.3f ms | %6.1f GB/s\n",
-                silu_ms, rw_gb);
+    const double rw_gb = (2.0 * static_cast<double>(M_rows * C * sizeof(T)) / (silu_ms * 1e-3)) * 1e-9;
+    std::printf("  cuda_silu_jet     (B=1024, D=30, T=10, C=256)   : %7.3f ms | %6.1f GB/s\n", silu_ms, rw_gb);
 
     const double ln_ms = benchmark_cuda_ms(ctx, 3, 20, [&]() {
-      ferminet::cuda::cuda_layernorm_jet<T>(ctx, d_in.jet_view(B, D, T_tok, C), d_b.data(),
-                                            d_b.data(), 1e-5, d_out.jet_view(B, D, T_tok, C));
+      ferminet::cuda::cuda_layernorm_jet<T>(ctx, d_in.jet_view(B, D, T_tok, C), d_b.data(), d_b.data(), 1e-5,
+                                            d_out.jet_view(B, D, T_tok, C));
     });
     std::printf("  cuda_layernorm_jet(B=1024, D=30, T=10, C=256)   : %7.3f ms\n", ln_ms);
   }
@@ -1281,30 +1245,27 @@ void run_benchmarks_for_dtype(CudaContext& ctx) {
 
     const int iters = std::is_same_v<T, float> ? 20 : 5;
     const double attn_ms = benchmark_cuda_ms(ctx, 2, iters, [&]() {
-      ferminet::cuda::cuda_attention_jet<T>(
-          ctx, d_x.jet_view(B, D, T_tok, C), d_x.jet_view(B, D, T_tok, C),
-          d_x.jet_view(B, D, T_tok, C), d_Wq.matrix_view(C, C), d_Wk.matrix_view(C, C),
-          d_Wv.matrix_view(C, C), d_Wo.matrix_view(C, C), H, dh, d_out.jet_view(B, D, T_tok, C));
+      ferminet::cuda::cuda_attention_jet<T>(ctx, d_x.jet_view(B, D, T_tok, C), d_x.jet_view(B, D, T_tok, C),
+                                            d_x.jet_view(B, D, T_tok, C), d_Wq.matrix_view(C, C),
+                                            d_Wk.matrix_view(C, C), d_Wv.matrix_view(C, C), d_Wo.matrix_view(C, C), H,
+                                            dh, d_out.jet_view(B, D, T_tok, C));
     });
-    std::printf("  cuda_attention_jet(B=256,  D=30, T=10, 4x64)    : %7.3f ms | %6.1f k-walk/s\n",
-                attn_ms, static_cast<double>(B) / attn_ms);
+    std::printf("  cuda_attention_jet(B=256,  D=30, T=10, 4x64)    : %7.3f ms | %6.1f k-walk/s\n", attn_ms,
+                static_cast<double>(B) / attn_ms);
   }
 
   // 3. Warp-Fused FP64-Promoted Slater (`B = 1024, K_det = 16`, `N = 5` CH4, `N = 7` N2, `N = 14`)
-  for (auto [N_orb, D_sys] :
-       {std::pair<std::size_t, std::size_t>{5, 30}, {7, 42}, {14, 42}}) {
+  for (auto [N_orb, D_sys] : {std::pair<std::size_t, std::size_t>{5, 30}, {7, 42}, {14, 42}}) {
     constexpr std::size_t B = 1024, K_det = 16;
     const std::size_t NN = N_orb * N_orb;
     const std::size_t tot = B * (D_sys + 2) * K_det * NN;
-    DeviceBuffer<T> d_A(tot), d_sign(B), d_log(B), d_grad(B * D_sys), d_lap(B),
-        d_abar(B * K_det * NN);
-    ferminet::cuda::cuda_rng_normal<T>(ctx, d_A.data(), tot, 9ULL + N_orb, 1ULL, 0ULL, T(0.1),
-                                       T(0.5));
+    DeviceBuffer<T> d_A(tot), d_sign(B), d_log(B), d_grad(B * D_sys), d_lap(B), d_abar(B * K_det * NN);
+    ferminet::cuda::cuda_rng_normal<T>(ctx, d_A.data(), tot, 9ULL + N_orb, 1ULL, 0ULL, T(0.1), T(0.5));
 
     const double sl_ms = benchmark_cuda_ms(ctx, 3, 15, [&]() {
-      ferminet::cuda::cuda_slater_slogdet_jet_vjp<T>(
-          ctx, d_A.jet_view(B, D_sys, K_det, NN), N_orb, nullptr, nullptr, d_sign.data(),
-          d_log.data(), d_grad.data(), d_lap.data(), d_abar.data());
+      ferminet::cuda::cuda_slater_slogdet_jet_vjp<T>(ctx, d_A.jet_view(B, D_sys, K_det, NN), N_orb, nullptr, nullptr,
+                                                     d_sign.data(), d_log.data(), d_grad.data(), d_lap.data(),
+                                                     d_abar.data());
     });
     const double mdets_s = (static_cast<double>(B * K_det) / (sl_ms * 1e-3)) * 1e-6;
     std::printf("  cuda_slater_jet_vjp(B=1024, K=16, N=%2zu, D=%2zu)   : %7.3f ms | %6.2f Mdets/s (%5.1f k-walk/s)\n",
@@ -1321,16 +1282,14 @@ void run_spring_gram_benchmark(CudaContext& ctx) {
 
   const double ms = benchmark_cuda_ms(ctx, 2, 10, [&]() {
     ferminet::cuda::blas::syrk<float>(ctx, ferminet::cuda::blas::Transpose::kNoTrans, B, P,
-                                      1.0f / static_cast<float>(B), d_O.data(), P, 0.0f, d_G.data(),
-                                      B);
-    ferminet::cuda::blas::cholesky_solve_device<float>(
-        ctx, d_G.matrix_view(B, B), d_rhs.matrix_view(B, 1), d_x.matrix_view(B, 1), 1e-3f);
+                                      1.0f / static_cast<float>(B), d_O.data(), P, 0.0f, d_G.data(), B);
+    ferminet::cuda::blas::cholesky_solve_device<float>(ctx, d_G.matrix_view(B, B), d_rhs.matrix_view(B, 1),
+                                                       d_x.matrix_view(B, 1), 1e-3f);
   });
   const double flops = static_cast<double>(B) * static_cast<double>(B) * static_cast<double>(P);
   const double tflops = (flops / (ms * 1e-3)) * 1e-12;
   std::printf("\n--- GPU P-SPRING Gram + Cholesky Solve (B=1024, P=663,906, FP32) ---\n");
-  std::printf("  syrk(O*O^T) + cusolverDnSpotrf/Spotrs           : %7.3f ms | %6.2f TFLOP/s\n", ms,
-              tflops);
+  std::printf("  syrk(O*O^T) + cusolverDnSpotrf/Spotrs           : %7.3f ms | %6.2f TFLOP/s\n", ms, tflops);
 }
 
 void test_stage123_regressions(CudaContext& ctx) {
@@ -1339,8 +1298,7 @@ void test_stage123_regressions(CudaContext& ctx) {
   // 4.1 P0.2b: DeviceBuffer & PinnedHostBuffer overflow + OOM invariants
   {
     DeviceBuffer<double> db(16);
-    check_cond(db.size() == 16 && db.capacity() == 16 && db.data() != nullptr,
-               "DeviceBuffer initial allocation");
+    check_cond(db.size() == 16 && db.capacity() == 16 && db.data() != nullptr, "DeviceBuffer initial allocation");
 
     bool threw_overflow = false;
     try {
@@ -1396,8 +1354,7 @@ void test_stage123_regressions(CudaContext& ctx) {
     ctx.set_matmul_precision(MatmulPrecision::kPedanticFp32);
     try {
       ferminet::cuda::ScopedMatmulPrecision g1(ctx, MatmulPrecision::kTensorTf32);
-      check_cond(ctx.matmul_precision() == MatmulPrecision::kTensorTf32,
-                 "ScopedMatmulPrecision switched to TF32");
+      check_cond(ctx.matmul_precision() == MatmulPrecision::kTensorTf32, "ScopedMatmulPrecision switched to TF32");
       {
         ferminet::cuda::ScopedHighPrecisionMatmul g2(ctx);
         check_cond(ctx.matmul_precision() == MatmulPrecision::kDefaultFp32,
@@ -1429,8 +1386,7 @@ void test_stage123_regressions(CudaContext& ctx) {
     } catch (const std::runtime_error&) {
     }
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusActive;
-    check_cond(cudaStreamIsCapturing(ctx.stream(), &cap_st) == cudaSuccess &&
-                   cap_st == cudaStreamCaptureStatusNone,
+    check_cond(cudaStreamIsCapturing(ctx.stream(), &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone,
                "CudaGraphCapture abort leaves stream unpoisoned");
 
     // Successful capture -> instantiate -> launch:
@@ -1455,20 +1411,22 @@ void test_stage123_regressions(CudaContext& ctx) {
       const std::size_t nn = N * N;
       auto h_A = make_random_host<double>(rng, B * nn, 0.4);
       for (std::size_t b = 0; b < B; ++b) {
-        for (std::size_t i = 0; i < N; ++i) h_A[b * nn + i * N + i] += 2.5;
+        for (std::size_t i = 0; i < N; ++i)
+          h_A[b * nn + i * N + i] += 2.5;
       }
 
       // Make matrix B-1 singular to verify strict singular handling:
-      for (std::size_t j = 0; j < N; ++j) h_A[(B - 1) * nn + 0 * N + j] = 0.0;
+      for (std::size_t j = 0; j < N; ++j)
+        h_A[(B - 1) * nn + 0 * N + j] = 0.0;
 
       DeviceBuffer<double> d_A(B * nn), d_invT(B * nn), d_inv(B * nn);
       DeviceBuffer<double> d_s(B), d_la(B);
       d_A.upload(h_A.data(), B * nn, ctx.stream());
 
-      ferminet::cuda::slater_lu::slogdet_and_inv_batched<double>(
-          ctx, B, N, d_A.data(), d_s.data(), d_la.data(), d_invT.data(), true, 0.0);
-      ferminet::cuda::slater_lu::slogdet_and_inv_batched<double>(
-          ctx, B, N, d_A.data(), nullptr, nullptr, d_inv.data(), false, 0.0);
+      ferminet::cuda::slater_lu::slogdet_and_inv_batched<double>(ctx, B, N, d_A.data(), d_s.data(), d_la.data(),
+                                                                 d_invT.data(), true, 0.0);
+      ferminet::cuda::slater_lu::slogdet_and_inv_batched<double>(ctx, B, N, d_A.data(), nullptr, nullptr, d_inv.data(),
+                                                                 false, 0.0);
 
       std::vector<double> h_s(B), h_la(B), h_invT(B * nn), h_inv(B * nn);
       d_s.download(h_s.data(), B, ctx.stream());
@@ -1490,8 +1448,7 @@ void test_stage123_regressions(CudaContext& ctx) {
       std::vector<double> tmp_lu(nn);
       for (std::size_t b = 0; b < B - 1; ++b) {
         std::copy_n(h_A.data() + b * nn, nn, tmp_lu.data());
-        const auto [cs, cla, cinfo] =
-            ferminet::core::linalg::slogdet(MatrixView<double>(tmp_lu.data(), N, N));
+        const auto [cs, cla, cinfo] = ferminet::core::linalg::slogdet(MatrixView<double>(tmp_lu.data(), N, N));
         (void)cinfo;
         check_cond(h_s[b] == cs && std::abs(h_la[b] - cla) < 1e-10 * std::max(1.0, std::abs(cla)),
                    "slater_lu<double> slogdet parity", std::abs(h_la[b] - cla), 1e-10);
@@ -1504,22 +1461,21 @@ void test_stage123_regressions(CudaContext& ctx) {
             }
             const double exp_v = (i == j) ? 1.0 : 0.0;
             max_id_err = std::max(max_id_err, std::abs(dot_v - exp_v));
-            max_id_err = std::max(max_id_err,
-                                  std::abs(h_inv[b * nn + i * N + j] - h_invT[b * nn + j * N + i]));
+            max_id_err = std::max(max_id_err, std::abs(h_inv[b * nn + i * N + j] - h_invT[b * nn + j * N + i]));
           }
         }
-        check_cond(max_id_err < 1e-10, "slater_lu<double> inverse & transpose parity", max_id_err,
-                   1e-10);
+        check_cond(max_id_err < 1e-10, "slater_lu<double> inverse & transpose parity", max_id_err, 1e-10);
       }
 
       // Also verify float path for N:
       std::vector<float> h_Af(B * nn);
-      for (std::size_t i = 0; i < B * nn; ++i) h_Af[i] = static_cast<float>(h_A[i]);
+      for (std::size_t i = 0; i < B * nn; ++i)
+        h_Af[i] = static_cast<float>(h_A[i]);
       DeviceBuffer<float> d_Af(B * nn), d_invf(B * nn);
       DeviceBuffer<double> d_sf(B), d_laf(B);
       d_Af.upload(h_Af.data(), B * nn, ctx.stream());
-      ferminet::cuda::slater_lu::slogdet_and_inv_batched<float>(
-          ctx, B, N, d_Af.data(), d_sf.data(), d_laf.data(), d_invf.data(), false, 0.0);
+      ferminet::cuda::slater_lu::slogdet_and_inv_batched<float>(ctx, B, N, d_Af.data(), d_sf.data(), d_laf.data(),
+                                                                d_invf.data(), false, 0.0);
       std::vector<double> h_laf(B);
       d_laf.download(h_laf.data(), B, ctx.stream());
       ctx.synchronize();
@@ -1540,9 +1496,9 @@ void test_stage123_regressions(CudaContext& ctx) {
     } catch (const std::overflow_error&) {
       threw_staging_overflow = true;
     }
-    check_cond(threw_staging_overflow && ctx.pinned_staging().data() == prev_ptr &&
-                   ctx.pinned_staging().size() == prev_sz,
-               "CudaContext::staging_ptr overflow throws without mutating staging_");
+    check_cond(
+        threw_staging_overflow && ctx.pinned_staging().data() == prev_ptr && ctx.pinned_staging().size() == prev_sz,
+        "CudaContext::staging_ptr overflow throws without mutating staging_");
 
     // (b) CudaContext::mutex() & ScopedCudaContextLock support nested locking + device bind
     {
@@ -1557,15 +1513,14 @@ void test_stage123_regressions(CudaContext& ctx) {
       const auto cp_before = arena.save();
       bool threw_wrap = false;
       try {
-        (void)arena.allocate_bytes(
-            std::numeric_limits<std::size_t>::max() - (ferminet::cuda::kCudaAlign - 1));
+        (void)arena.allocate_bytes(std::numeric_limits<std::size_t>::max() - (ferminet::cuda::kCudaAlign - 1));
       } catch (const std::runtime_error&) {
         threw_wrap = true;
       }
       const auto cp_after = arena.save();
       check_cond(p0 != nullptr && threw_wrap && cudaPeekAtLastError() == cudaSuccess &&
-                     cp_after.slab_idx == cp_before.slab_idx &&
-                     cp_after.offset == cp_before.offset && cp_after.live == cp_before.live,
+                     cp_after.slab_idx == cp_before.slab_idx && cp_after.offset == cp_before.offset &&
+                     cp_after.live == cp_before.live,
                  "DeviceArena huge alloc fails cleanly without wraparound or state mutation");
     }
 
@@ -1577,8 +1532,7 @@ void test_stage123_regressions(CudaContext& ctx) {
       threw_bad_dev = true;
     }
     const cudaError_t sticky = cudaPeekAtLastError();
-    check_cond(threw_bad_dev && sticky == cudaSuccess,
-               "CudaContext(invalid) clears sticky CUDA error before throwing");
+    check_cond(threw_bad_dev && sticky == cudaSuccess, "CudaContext(invalid) clears sticky CUDA error before throwing");
 
     CudaContext ok_ctx(0, 1024 * 1024, MatmulPrecision::kPedanticFp32);
     const double* d_ones = ok_ctx.ones_f64(8);
@@ -1633,8 +1587,7 @@ void test_device_arena_overflow_host_guards() {
   }
   bool threw_jet_mul = false;
   try {
-    (void)ferminet::cuda::make_device_arena_jet<float>(arena, (1ULL << 20), 6, (1ULL << 24),
-                                                       (1ULL << 24));
+    (void)ferminet::cuda::make_device_arena_jet<float>(arena, (1ULL << 20), 6, (1ULL << 24), (1ULL << 24));
   } catch (const std::overflow_error&) {
     threw_jet_mul = true;
   }
@@ -1656,8 +1609,7 @@ int main() {
       return 0;
     }
 
-    CudaContext ctx(/*device_id=*/0, /*initial_arena_bytes=*/256ULL << 20,
-                    MatmulPrecision::kPedanticFp32);
+    CudaContext ctx(/*device_id=*/0, /*initial_arena_bytes=*/256ULL << 20, MatmulPrecision::kPedanticFp32);
 
     test_runtime_and_arena(ctx);
     test_rng<float>(ctx);
@@ -1666,13 +1618,13 @@ int main() {
     const double blas_f64 = test_blas_suite<double>(ctx);
     const double blas_f32 = test_blas_suite<float>(ctx);
     test_long_linear_gradient(ctx);
-    std::printf("[Parity] cuda::blas    max rel/abs err: fp64 = %.3e (< 1e-11), fp32 = %.3e (< 5e-5)\n",
-                blas_f64, blas_f32);
+    std::printf("[Parity] cuda::blas    max rel/abs err: fp64 = %.3e (< 1e-11), fp32 = %.3e (< 5e-5)\n", blas_f64,
+                blas_f32);
 
     const double kern_f64 = test_kernels_suite<double>(ctx);
     const double kern_f32 = test_kernels_suite<float>(ctx);
-    std::printf("[Parity] cuda::kernels max rel/abs err: fp64 = %.3e (< 1e-11), fp32 = %.3e (< 5e-5)\n",
-                kern_f64, kern_f32);
+    std::printf("[Parity] cuda::kernels max rel/abs err: fp64 = %.3e (< 1e-11), fp32 = %.3e (< 5e-5)\n", kern_f64,
+                kern_f32);
 
     test_stage123_regressions(ctx);
 

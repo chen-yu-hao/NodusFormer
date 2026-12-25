@@ -22,7 +22,9 @@ namespace detail {
 
 struct FirNodusFormerAccess {
   template <typename T>
-  static const SystemSpec& sys(const GpuFirNodusFormer<T>& wf) noexcept { return wf.sys_; }
+  static const SystemSpec& sys(const GpuFirNodusFormer<T>& wf) noexcept {
+    return wf.sys_;
+  }
 };
 
 }  // namespace detail
@@ -85,8 +87,7 @@ inline void run_with_capture_safe_caps(const void* key,
                                        std::size_t cfg_jas_upair,
                                        bool cfg_can_overflow,
                                        Fn&& fn) {
-  const auto rc =
-      get_runtime_caps(key, cfg_ee_nbr, cfg_ee_upair, cfg_en_nbr, cfg_jas_upair, cfg_can_overflow);
+  const auto rc = get_runtime_caps(key, cfg_ee_nbr, cfg_ee_upair, cfg_en_nbr, cfg_jas_upair, cfg_can_overflow);
   if (!rc.can_overflow) {
     fn();
     return;
@@ -97,8 +98,7 @@ inline void run_with_capture_safe_caps(const void* key,
         "caps (max_ee_neighbors < ne - 1 / max_en_neighbors < na) cannot detect overflow; raise the "
         "caps or call outside stream capture");
   }
-  set_runtime_caps(key, FirRuntimeCaps{cfg_ee_nbr, cfg_ee_upair, cfg_en_nbr, cfg_jas_upair, false,
-                                       rc.tuned});
+  set_runtime_caps(key, FirRuntimeCaps{cfg_ee_nbr, cfg_ee_upair, cfg_en_nbr, cfg_jas_upair, false, rc.tuned});
   try {
     fn();
   } catch (...) {
@@ -117,7 +117,6 @@ __device__ __forceinline__ T ldg_t(const T* ptr) {
 #endif
 }
 
-
 template <typename T>
 inline bool is_aligned16(const T* ptr) noexcept {
   return (ptr == nullptr) || ((reinterpret_cast<std::uintptr_t>(ptr) & 15u) == 0u);
@@ -132,40 +131,61 @@ __device__ __forceinline__ T subwarp_sum_t(T v) {
   return v;
 }
 
-
+template <typename T>
+void launch_rmsnorm_primal(CudaContext& ctx, const T* X, const T* gamma, T* Y, std::size_t rows, std::size_t C);
 
 template <typename T>
-void launch_rmsnorm_primal(CudaContext& ctx, const T* X, const T* gamma, T* Y, std::size_t rows,
-                           std::size_t C);
+void launch_fused_tanh_res_g0_rmsnorm_primal(CudaContext& ctx,
+                                             const T* skip_in,
+                                             const T* lin_in,
+                                             const T* bias,
+                                             const T* g0_in,
+                                             const T* g0_scale,
+                                             const T* norm_scale,
+                                             T* tanh_out,
+                                             T* pre_out,
+                                             T* out,
+                                             std::size_t rows,
+                                             std::size_t C);
 
 template <typename T>
-void launch_fused_tanh_res_g0_rmsnorm_primal(CudaContext& ctx, const T* skip_in, const T* lin_in,
-                                             const T* bias, const T* g0_in, const T* g0_scale,
-                                             const T* norm_scale, T* tanh_out, T* pre_out, T* out,
-                                             std::size_t rows, std::size_t C);
-
-template <typename T>
-void launch_fused_rmsnorm_tanh_res_g0_vjp(CudaContext& ctx, const T* prenorm,
-                                          const T* norm_scale, const T* dy_in,
-                                          const T* tanh_saved, const T* skip_in, const T* g0_in,
-                                          const T* g0_scale, T* inv_rms_out, T* dz_out,
-                                          T* dx_skip_out, T* dg0_acc, std::size_t rows,
+void launch_fused_rmsnorm_tanh_res_g0_vjp(CudaContext& ctx,
+                                          const T* prenorm,
+                                          const T* norm_scale,
+                                          const T* dy_in,
+                                          const T* tanh_saved,
+                                          const T* skip_in,
+                                          const T* g0_in,
+                                          const T* g0_scale,
+                                          T* inv_rms_out,
+                                          T* dz_out,
+                                          T* dx_skip_out,
+                                          T* dg0_acc,
+                                          std::size_t rows,
                                           std::size_t C);
 
 template <typename T>
-void launch_tanh_add_bias(CudaContext& ctx, std::size_t rows, std::size_t C, const T* bias,
-                          T* mat);
+void launch_tanh_add_bias(CudaContext& ctx, std::size_t rows, std::size_t C, const T* bias, T* mat);
 
 template <typename T>
 void launch_tanh_vjp_inplace(CudaContext& ctx, const T* y, T* dx, std::size_t n);
 
 template <typename T>
-ConstDeviceMatrixView<T> pack_w_qk(CudaContext& ctx, DeviceArena& arena, const T* w_q, const T* w_k,
-                                   std::size_t d_g, std::size_t d_qk);
+ConstDeviceMatrixView<T> pack_w_qk(CudaContext& ctx,
+                                   DeviceArena& arena,
+                                   const T* w_q,
+                                   const T* w_k,
+                                   std::size_t d_g,
+                                   std::size_t d_qk);
 
 template <typename T>
-void launch_split_qk(CudaContext& ctx, const T* qk_in, std::size_t rows, std::size_t d_qk,
-                     T q_scale, T* q_out, T* k_out);
+void launch_split_qk(CudaContext& ctx,
+                     const T* qk_in,
+                     std::size_t rows,
+                     std::size_t d_qk,
+                     T q_scale,
+                     T* q_out,
+                     T* k_out);
 
 template <typename T>
 void launch_add_vec_inplace(CudaContext& ctx, std::size_t n, const T* src, T* dst);

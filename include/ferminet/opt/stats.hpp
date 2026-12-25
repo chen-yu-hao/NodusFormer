@@ -63,9 +63,7 @@ struct ReblockSummary {
 
 /// Compute autocorrelation-corrected standard error via Flyvbjerg-Petersen power-of-2 blocking
 /// with Ambegaokar-Troyer / `pyblock` `B^3 > 2 N_0 (SE_B / SE_0)^4` optimal block selection!
-ReblockSummary reblock_flyvbjerg_petersen(const double* series,
-                                          std::size_t length,
-                                          std::size_t burn_in = 0);
+ReblockSummary reblock_flyvbjerg_petersen(const double* series, std::size_t length, std::size_t burn_in = 0);
 
 /// Schema & row writer for `train_stats.csv` (`ferminet/utils/writers.py`, `train.py:1600-1915`).
 struct TrainStatsSchema {
@@ -159,13 +157,9 @@ struct TrainStatsRow {
 class CsvStatsWriter {
  public:
   CsvStatsWriter() = default;
-  CsvStatsWriter(const std::string& csv_path,
-                 const TrainStatsSchema& schema,
-                 bool append_if_exists = false);
+  CsvStatsWriter(const std::string& csv_path, const TrainStatsSchema& schema, bool append_if_exists = false);
 
-  void open(const std::string& csv_path,
-            const TrainStatsSchema& schema,
-            bool append_if_exists = false);
+  void open(const std::string& csv_path, const TrainStatsSchema& schema, bool append_if_exists = false);
 
   void write_row(const TrainStatsRow& row, bool flush_now = true);
   void flush();
@@ -184,8 +178,7 @@ class CsvStatsWriter {
 // =============================================================================
 
 /// Serialize a contiguous `double` tensor to raw NumPy `.npy` v1.0 bytes (`<f8`, C-order).
-std::vector<std::uint8_t> encode_npy_f64(const double* data,
-                                         const std::vector<std::size_t>& shape);
+std::vector<std::uint8_t> encode_npy_f64(const double* data, const std::vector<std::size_t>& shape);
 
 /// Decode a little-endian float64 (`<f8`) or float32 (`<f4`) or int64 (`<i8`) `.npy` byte buffer
 /// into a `core::Tensor<double>`.
@@ -197,13 +190,9 @@ core::Tensor<double> decode_npy_to_f64(const std::uint8_t* bytes, std::size_t nu
 class NpyStreamAppender {
  public:
   NpyStreamAppender() = default;
-  NpyStreamAppender(const std::string& path,
-                    const std::vector<std::size_t>& item_shape,
-                    bool truncate = true);
+  NpyStreamAppender(const std::string& path, const std::vector<std::size_t>& item_shape, bool truncate = true);
 
-  void open(const std::string& path,
-            const std::vector<std::size_t>& item_shape,
-            bool truncate = true);
+  void open(const std::string& path, const std::vector<std::size_t>& item_shape, bool truncate = true);
 
   /// Append 1 item (`prod(item_shape)` doubles), incrementing `shape = (count, item_shape...)`.
   void append(const double* item_data);

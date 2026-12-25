@@ -59,8 +59,7 @@ class MatrixView {
     return data_ + r * ld_;
   }
 
-  constexpr MatrixView submatrix(std::size_t r0, std::size_t c0,
-                                 std::size_t nr, std::size_t nc) const noexcept {
+  constexpr MatrixView submatrix(std::size_t r0, std::size_t c0, std::size_t nr, std::size_t nc) const noexcept {
     assert(r0 + nr <= rows_ && c0 + nc <= cols_);
     return MatrixView(data_ + r0 * ld_ + c0, nr, nc, ld_);
   }
@@ -83,7 +82,8 @@ class MatrixView {
 
   template <typename U = T, typename = std::enable_if_t<!std::is_const_v<U>>>
   void set_zero() const noexcept {
-    if (empty()) return;
+    if (empty())
+      return;
     if (is_contiguous()) {
       std::memset(data_, 0, rows_ * cols_ * sizeof(U));
     } else {
@@ -111,8 +111,7 @@ class TensorView {
 
   constexpr TensorView() noexcept = default;
 
-  TensorView(T* data, std::initializer_list<std::size_t> dims) noexcept
-      : data_(data), rank_(dims.size()) {
+  TensorView(T* data, std::initializer_list<std::size_t> dims) noexcept : data_(data), rank_(dims.size()) {
     assert(rank_ <= kMaxTensorRank);
     std::size_t idx = 0;
     for (std::size_t d : dims) {
@@ -121,8 +120,7 @@ class TensorView {
     compute_strides_and_size();
   }
 
-  TensorView(T* data, const std::size_t* dims, std::size_t rank) noexcept
-      : data_(data), rank_(rank) {
+  TensorView(T* data, const std::size_t* dims, std::size_t rank) noexcept : data_(data), rank_(rank) {
     assert(rank_ <= kMaxTensorRank);
     for (std::size_t i = 0; i < rank_; ++i) {
       shape_[i] = dims[i];
@@ -173,8 +171,7 @@ class TensorView {
     return data_[i0 * strides_[0] + i1 * strides_[1] + i2];
   }
 
-  constexpr T& operator()(std::size_t i0, std::size_t i1,
-                          std::size_t i2, std::size_t i3) const noexcept {
+  constexpr T& operator()(std::size_t i0, std::size_t i1, std::size_t i2, std::size_t i3) const noexcept {
     assert(rank_ == 4 && i0 < shape_[0] && i1 < shape_[1] && i2 < shape_[2] && i3 < shape_[3]);
     return data_[i0 * strides_[0] + i1 * strides_[1] + i2 * strides_[2] + i3];
   }
@@ -241,21 +238,15 @@ class Tensor {
 
   Tensor() noexcept = default;
 
-  explicit Tensor(std::initializer_list<std::size_t> dims, bool zero_init = true) {
-    resize(dims, zero_init);
-  }
+  explicit Tensor(std::initializer_list<std::size_t> dims, bool zero_init = true) { resize(dims, zero_init); }
 
-  Tensor(const std::size_t* dims, std::size_t rank, bool zero_init = true) {
-    resize(dims, rank, zero_init);
-  }
+  Tensor(const std::size_t* dims, std::size_t rank, bool zero_init = true) { resize(dims, rank, zero_init); }
 
   explicit Tensor(const std::vector<std::size_t>& dims, bool zero_init = true) {
     resize(dims.data(), dims.size(), zero_init);
   }
 
-  ~Tensor() {
-    aligned_free(data_);
-  }
+  ~Tensor() { aligned_free(data_); }
 
   Tensor(const Tensor& other) {
     if (other.rank_ > 0) {
@@ -355,8 +346,7 @@ class Tensor {
       }
       new_size *= d;
     }
-    constexpr std::size_t kMaxAllocBytes =
-        std::numeric_limits<std::size_t>::max() - (kCacheLineAlign - 1);
+    constexpr std::size_t kMaxAllocBytes = std::numeric_limits<std::size_t>::max() - (kCacheLineAlign - 1);
     if (new_size > kMaxAllocBytes / sizeof(T)) {
       throw std::overflow_error("Tensor byte size overflow");
     }
@@ -438,15 +428,12 @@ class Tensor {
     assert(rank_ == 4 && i0 < shape_[0] && i1 < shape_[1] && i2 < shape_[2] && i3 < shape_[3]);
     return data_[i0 * strides_[0] + i1 * strides_[1] + i2 * strides_[2] + i3];
   }
-  const T& operator()(std::size_t i0, std::size_t i1,
-                      std::size_t i2, std::size_t i3) const noexcept {
+  const T& operator()(std::size_t i0, std::size_t i1, std::size_t i2, std::size_t i3) const noexcept {
     assert(rank_ == 4 && i0 < shape_[0] && i1 < shape_[1] && i2 < shape_[2] && i3 < shape_[3]);
     return data_[i0 * strides_[0] + i1 * strides_[1] + i2 * strides_[2] + i3];
   }
 
-  void fill(T val) noexcept {
-    std::fill(data_, data_ + size_, val);
-  }
+  void fill(T val) noexcept { std::fill(data_, data_ + size_, val); }
 
   void set_zero() noexcept {
     if (size_ > 0) {
@@ -455,9 +442,7 @@ class Tensor {
   }
 
   TensorView<T> view() noexcept { return TensorView<T>(data_, shape_.data(), rank_); }
-  TensorView<const T> view() const noexcept {
-    return TensorView<const T>(data_, shape_.data(), rank_);
-  }
+  TensorView<const T> view() const noexcept { return TensorView<const T>(data_, shape_.data(), rank_); }
 
   MatrixView<T> matrix_view() noexcept {
     assert(rank_ == 2);
@@ -481,16 +466,14 @@ using TensorF = Tensor<float>;
 
 /// Allocate a 64-byte aligned `MatrixView<T>` directly on an `Arena` with zero heap allocation.
 template <typename T = double>
-inline MatrixView<T> make_arena_matrix(Arena& arena, std::size_t rows, std::size_t cols,
-                                       bool zero_init = false) {
+inline MatrixView<T> make_arena_matrix(Arena& arena, std::size_t rows, std::size_t cols, bool zero_init = false) {
   T* ptr = zero_init ? arena.alloc_zero<T>(rows * cols) : arena.alloc<T>(rows * cols);
   return MatrixView<T>(ptr, rows, cols, cols);
 }
 
 /// Allocate a 64-byte aligned `TensorView<T>` directly on an `Arena` with zero heap allocation.
 template <typename T = double>
-inline TensorView<T> make_arena_tensor(Arena& arena, std::initializer_list<std::size_t> dims,
-                                       bool zero_init = false) {
+inline TensorView<T> make_arena_tensor(Arena& arena, std::initializer_list<std::size_t> dims, bool zero_init = false) {
   std::size_t total = 1;
   for (std::size_t d : dims) {
     total *= d;
