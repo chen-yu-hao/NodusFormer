@@ -124,6 +124,97 @@ def test_cpu_optimizer_step_validation():
         with pytest.raises(ValueError):
             opt.step(wf_other, walkers_li, np.ones(4))
 
+    # Same num_params, different param_blocks metadata -> SpringOptimizer.step & KfacOptimizer.step must reject
+    cfg_alt = fc.NodusFormerConfig()
+    cfg_alt.num_layers = 1
+    cfg_alt.embed_dim = 8
+    cfg_alt.num_heads = 1
+    cfg_alt.heads_dim = 4
+    cfg_alt.qk_dim = 2
+    cfg_alt.mlp_hidden_dims = [8]
+    cfg_alt.determinants = 2
+    cfg_alt.lowrank_rank = 2
+    cfg_alt.lowrank_v_kfac_kronecker = not wf.config.lowrank_v_kfac_kronecker
+    wf_same_np_diff_blocks = fc.NodusFormerWavefunction(sys_he, cfg_alt, seed=42)
+    assert wf_same_np_diff_blocks.num_params == wf.num_params
+    for opt in (kfac, spring):
+        with pytest.raises(ValueError):
+            opt.step(wf_same_np_diff_blocks, walkers, np.ones(4))
+
+
+def test_cpu_evaluator_orbitals_and_negative_arg_guards():
+    sys_he = _make_he_system()
+    sys_li = _make_li_system()
+    wf_he = _make_small_nf(sys_he)
+    wf_li = _make_small_nf(sys_li)
+    ham_he = fc.LocalEnergyEvaluator(sys_he)
+
+    pos_li = np.zeros((2, sys_li.coord_dim()), dtype=np.float64)
+    # LocalEnergyEvaluator.{local_energy, breakdown, local_energy_spinor} system mismatch & row checks
+    with pytest.raises(ValueError):
+        ham_he.local_energy(wf_li, pos_li)
+    with pytest.raises(ValueError):
+        ham_he.breakdown(wf_li, np.zeros((3, 3), dtype=np.float64))
+    with pytest.raises(ValueError):
+        ham_he.breakdown(wf_he, np.zeros((1, 3), dtype=np.float64))
+    with pytest.raises(ValueError):
+        ham_he.breakdown(wf_he, np.zeros((3, 3), dtype=np.float64))
+
+    sp_he = fc.SpinorWavefunction(
+        sys_he, backbone="psiformer", determinants=2, num_layers=1, num_heads=1, heads_dim=4, mlp_hidden_dims=[8]
+    )
+    sp_li = fc.SpinorWavefunction(
+        sys_li, backbone="psiformer", determinants=2, num_layers=1, num_heads=1, heads_dim=4, mlp_hidden_dims=[8]
+    )
+    # Non-relativistic LocalEnergyEvaluator must reject local_energy_spinor
+    with pytest.raises(ValueError):
+        ham_he.local_energy_spinor(sp_he, np.zeros((2, 6)), np.ones((2, 2)))
+    ham_rel_he = fc.LocalEnergyEvaluator(sys_he, relativistic="zora_so", spin_orbit=True)
+    with pytest.raises(ValueError):
+        ham_rel_he.local_energy_spinor(sp_li, np.zeros((2, 9)), np.ones((2, 3)))
+
+    # CoreHoleProjector.eval_batch system mismatch
+    basis_li = fc.AOBasis.sto3g(sys_li)
+    orb_li = fc.CoreOrbitalSpec(basis_li, np.eye(basis_li.num_ao)[0], atom_index=0)
+    proj_li = fc.CoreHoleProjector(sys_li, orb_li, fc.CoreHoleOptions(hole_spin=1, num_electrons=2))
+    with pytest.raises(ValueError):
+        proj_li.eval_batch(wf_he, np.zeros((2, sys_he.coord_dim())))
+
+    # .orbitals(R) row-count checks on FermiNet, NodusFormer, FirNodusFormer
+    fn_he = fc.FermiNetWavefunction(sys_he, hidden_dims=[(8, 4)], determinants=2)
+    fir_he = fc.FirNodusFormerWavefunction(
+        sys_he, num_layers=1, embed_dim=8, num_heads=1, heads_dim=4, qk_dim=2,
+        mlp_hidden_dims=[8], determinants=2, lowrank_rank=2, num_registers=2, register_dim=4, register_mlp_dim=8
+    )
+    for w in (fn_he, wf_he, fir_he):
+        assert len(w.orbitals(np.zeros((2, 3), dtype=np.float64))) >= 1
+        with pytest.raises(ValueError):
+            w.orbitals(np.zeros((1, 3), dtype=np.float64))
+        with pytest.raises(ValueError):
+            w.orbitals(np.zeros((3, 3), dtype=np.float64))
+
+    # Negative integer dimension/count checks on LapNetWavefunction & FirNodusFormerWavefunction
+    with pytest.raises(ValueError):
+        fc.LapNetWavefunction(sys_he, num_layers=-1)
+    with pytest.raises(ValueError):
+        fc.LapNetWavefunction(sys_he, num_local_updates=-1)
+    with pytest.raises(ValueError):
+        fc.FirNodusFormerWavefunction(sys_he, num_layers=-1)
+    with pytest.raises(ValueError):
+        fc.FirNodusFormerWavefunction(sys_he, mlp_hidden_dims=[-4])
+    with pytest.raises(ValueError):
+        fc.FirNodusFormerWavefunction(sys_he, dense_steps=[-1])
+    with pytest.raises(ValueError):
+        fc.FirNodusFormerWavefunction(sys_he, states=-1)
+
+    # Python native preset helpers include 'compact', 'pair_jastrow_cutoff', and 'zora_features'
+    from nodusformer import NODUSFORMER_PRESETS, nodusformer_preset_options
+
+    assert "compact" in NODUSFORMER_PRESETS
+    compact_opts = nodusformer_preset_options("compact")
+    assert "pair_jastrow_cutoff" in compact_opts
+    assert "zora_features" in compact_opts
+
 
 # ---------------------------------------------------------------------------
 # P0.1e: None guards

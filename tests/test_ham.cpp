@@ -1520,10 +1520,30 @@ void test_ph_and_gen_ecp() {
   // 5a. Verify all 10 PH elements decode smoothly with finite r = 0 values and zero NaNs!
   const char* ph_syms[10] = {"Cl", "Co", "Cr", "Cu", "Fe", "Mn", "Ni", "P", "S", "Zn"};
   for (const char* sym : ph_syms) {
-    CHECK_TRUE(is_supported_ph_element(sym));
-    const auto& d = load_ph_element_data(sym);
+    const std::string sym_str(sym);
+    CHECK_TRUE(is_supported_ph_element(sym_str));
+    const auto& d = load_ph_element_data(sym_str);
     CHECK_TRUE(std::isfinite(d.v_loc[0]) && std::isfinite(d.v_l2[0]));
     CHECK_TRUE(d.r_cut_loc > 0.5 && d.r_cut_l2 > 0.5);
+  }
+
+  // NonlocalECPTable must reject l_max >= 16 (even under -DNDEBUG):
+  {
+    SystemSpec sys_ecp;
+    sys_ecp.atoms = {Atom("X", 4, {0.0, 0.0, 0.0})};
+    sys_ecp.nspins = {2, 2};
+    ECPAtomSpec bad_ecp;
+    bad_ecp.symbol = "X";
+    bad_ecp.core_electrons = 0;
+    bad_ecp.terms.push_back(ECPGaussianTerm{16, 2, 1.5, 0.5});
+    std::vector<const ECPAtomSpec*> specs = {&bad_ecp};
+    bool threw_lmax = false;
+    try {
+      NonlocalECPTable tbl(sys_ecp, specs, PPOptions{});
+    } catch (const std::invalid_argument&) {
+      threw_lmax = true;
+    }
+    CHECK_TRUE(threw_lmax);
   }
 
   // Verify all 10 built-in GenECP specs (`C, Cl, Cu, F, Fe, N, O, P, S, Si`):

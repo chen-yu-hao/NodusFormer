@@ -4475,6 +4475,137 @@ void test_audit_remediation_regressions() {
       auto opt = make_optimizer(cfg.optim, blocks, 4, p0);
       REQUIRE_TRUE(opt != nullptr, (std::string("Stage 3.2a: make_optimizer creates ") + name).c_str());
     }
+
+    // PR #60 audit guards:
+    // (a) clip_and_center_local_energies filters NaN/Inf across median/mean & center_at_clipped=false:
+    {
+      const double nan = std::numeric_limits<double>::quiet_NaN();
+      const double inf = std::numeric_limits<double>::infinity();
+      const double el_re[5] = {nan, 1.0, 2.0, inf, 3.0};
+      const double el_im[5] = {-inf, -0.5, 0.0, nan, 0.5};
+      for (bool med : {true, false}) {
+        for (bool ctr_clip : {true, false}) {
+          const auto cr = clip_and_center_local_energies(el_re, el_im, 5, /*is_complex=*/true,
+                                                         5.0, med, ctr_clip, nullptr);
+          REQUIRE_TRUE(std::isfinite(cr.clipped_mean_re) && std::isfinite(cr.clipped_mean_im) &&
+                           std::isfinite(cr.clipped_variance),
+                       "clip_and_center_local_energies clipped stats finite under NaN/Inf");
+          for (double x : cr.eps_bar) {
+            REQUIRE_TRUE(std::isfinite(x), "clip_and_center_local_energies eps_bar finite under NaN/Inf");
+          }
+        }
+      }
+    }
+
+    // (b) KfacCurvatureEstimator !eigenbases_ready_ throws logic_error (even under -DNDEBUG),
+    //     and KfacOptimizer with cov_update_every > 1 refreshes cold curvature when !inverses_ready():
+    {
+      KfacCurvatureEstimator est(blocks, 4);
+      double buf[4]{};
+      int threw_cnt = 0;
+      try { est.extract_kfac_diag(buf); } catch (const std::logic_error&) { ++threw_cnt; }
+      try { est.compute_pi_damping_cross(buf, 1e-3, buf); } catch (const std::logic_error&) { ++threw_cnt; }
+      try { est.project_to_eigenbasis(p0, buf); } catch (const std::logic_error&) { ++threw_cnt; }
+      try { est.lift_from_eigenbasis(p0, buf); } catch (const std::logic_error&) { ++threw_cnt; }
+      REQUIRE_TRUE(threw_cnt == 4, "KfacCurvatureEstimator throws std::logic_error before update_eigenbases()");
+
+      KfacConfig kc;
+      kc.cov_update_every = 4;
+      kc.invert_every = 4;
+      KfacOptimizer kopt(kc, blocks, 4);
+      kopt.set_step_count(1);  // simulate checkpoint restore at step_ % cov_update_every != 0
+      REQUIRE_TRUE(!kopt.estimator().inverses_ready(), "cold KfacOptimizer starts !inverses_ready()");
+      CurvedGaussianWavefunction gwf(0.2, -0.1, 0.0);
+      std::vector<ParamBlockMeta> gblocks = gwf.param_blocks();
+      KfacOptimizer kopt_wf(kc, gblocks, gwf.num_params());
+      kopt_wf.set_step_count(1);
+      core::Tensor<double> pos({4, 3}, true);
+      pos(0, 0) = -0.7;
+      pos(1, 0) = -0.2;
+      pos(2, 0) = 0.3;
+      pos(3, 0) = 0.9;
+      const double el4[4] = {-0.5, -0.4, -0.6, -0.45};
+      kopt_wf.step_wavefunction(gwf, pos.matrix_view(), el4);
+      REQUIRE_TRUE(kopt_wf.estimator().inverses_ready(), "KfacOptimizer latches inverses_ready");
+      REQUIRE_TRUE(kopt_wf.estimator().factor_diag(0).data()[0] > 0.0,
+                   "KfacOptimizer post-restore cold step updates curvature EMA when step % cov_update_every != 0");
+    }
+
+    // (c) 64-bit integer lossless JSON round-trip (> 2^53 and >= 1e17) & CLI override preservation:
+    {
+      FermiNetConfig c64 = FermiNetConfig::from_json("{}");
+      constexpr std::uint64_t kSeed64 = 18014398509481984ULL + 777ULL;  // > 2^54 and > 1e16
+      constexpr std::size_t kBytes64 = 250000000000000003ULL;           // > 2.5e17 (scientific notation in double)
+      c64.optim.robust.fs_sgld_seed = kSeed64;
+      c64.optim.spring.gram.streaming_max_bytes = kBytes64;
+      const FermiNetConfig c64_rt = FermiNetConfig::from_json(c64.to_json());
+      REQUIRE_TRUE(c64_rt.optim.robust.fs_sgld_seed == kSeed64,
+                   "64-bit fs_sgld_seed round-trips losslessly through JSON");
+      REQUIRE_TRUE(c64_rt.optim.spring.gram.streaming_max_bytes == kBytes64,
+                   "64-bit streaming_max_bytes >= 1e17 round-trips without scientific-notation error");
+
+      FermiNetConfig c_cli;
+      c_cli.apply_cli_override("--optim.ekspring.lr.rate=0.0125");
+      c_cli.apply_cli_override("--batch_size=256");
+      REQUIRE_NEAR(c_cli.optim.ekspring.lr.rate, 0.0125, 1.0e-15,
+                   "apply_cli_override preserves explicit sub-optimizer lr.rate across subsequent flags");
+      c_cli.apply_cli_override("--optim.lr.rate=0.08");
+      REQUIRE_NEAR(c_cli.optim.ekspring.lr.rate, 0.0125, 1.0e-15,
+                   "top-level optim.lr.rate override preserves previously customized optim.ekspring.lr.rate");
+      REQUIRE_NEAR(c_cli.optim.spring.lr.rate, 0.08, 1.0e-15,
+                   "top-level optim.lr.rate override propagates to non-overridden sub-optimizers");
+    }
+
+    // (d) NpyStreamAppender trailing-byte rejection & 64-byte external .npy header re-padding:
+    {
+      const auto tag = static_cast<unsigned long long>(
+          std::chrono::steady_clock::now().time_since_epoch().count());
+      const std::string npy_path =
+          (std::filesystem::temp_directory_path() /
+           ("ferminet_test_npy_repad_" + std::to_string(tag) + ".npy"))
+              .string();
+      const double init_rows[4] = {1.25, 2.5, 3.75, 5.0};
+      const auto bytes64 = encode_npy_f64(init_rows, {2, 2});
+      {
+        std::ofstream ofs(npy_path, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(bytes64.data()),
+                  static_cast<std::streamsize>(bytes64.size()));
+      }
+      // Re-open 64-byte-header .npy without truncate -> must re-pad to >= 128 bytes and append cleanly:
+      {
+        NpyStreamAppender app(npy_path, {2}, /*truncate=*/false);
+        REQUIRE_TRUE(app.count() == 2, "NpyStreamAppender resumes 2 existing rows from 64-byte .npy");
+        const double row3[2] = {6.25, 7.5};
+        app.append(row3);
+        REQUIRE_TRUE(app.count() == 3, "NpyStreamAppender appends 3rd row after header re-pad");
+      }
+      {
+        std::ifstream ifs(npy_path, std::ios::binary | std::ios::ate);
+        const std::size_t fsz = static_cast<std::size_t>(ifs.tellg());
+        ifs.seekg(0, std::ios::beg);
+        std::vector<std::uint8_t> raw(fsz);
+        ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(fsz));
+        const auto dec = decode_npy_to_f64(raw.data(), raw.size());
+        REQUIRE_TRUE(dec.rank() == 2 && dec.dim(0) == 3 && dec.dim(1) == 2,
+                     "Re-padded .npy decodes with shape (3, 2)");
+        REQUIRE_NEAR(dec(0, 0), 1.25, 1e-15, "Re-padded .npy row 0 preserved");
+        REQUIRE_NEAR(dec(2, 1), 7.5, 1e-15, "Re-padded .npy row 2 appended");
+      }
+      // Append 4 trailing garbage bytes -> open(truncate=false) must throw:
+      {
+        std::ofstream ofs(npy_path, std::ios::binary | std::ios::app);
+        const char junk[4] = {'x', 'y', 'z', 'w'};
+        ofs.write(junk, 4);
+      }
+      bool threw_trailing = false;
+      try {
+        NpyStreamAppender bad_app(npy_path, {2}, /*truncate=*/false);
+      } catch (const std::runtime_error&) {
+        threw_trailing = true;
+      }
+      std::remove(npy_path.c_str());
+      REQUIRE_TRUE(threw_trailing, "NpyStreamAppender rejects .npy with trailing partial-row bytes");
+    }
   }
 }
 

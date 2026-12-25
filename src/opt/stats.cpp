@@ -545,7 +545,16 @@ void NpyStreamAppender::open(const std::string& path,
   path_ = path;
   item_shape_ = item_shape;
   item_elems_ = 1;
-  for (std::size_t d : item_shape_) item_elems_ *= d;
+  for (std::size_t d : item_shape_) {
+    if (d > 0 && item_elems_ > (std::numeric_limits<std::size_t>::max)() / d) {
+      throw std::overflow_error("NpyStreamAppender: item_shape element count overflow");
+    }
+    item_elems_ *= d;
+  }
+  if (item_elems_ > (std::numeric_limits<std::size_t>::max)() / sizeof(double)) {
+    throw std::overflow_error("NpyStreamAppender: item byte size overflow");
+  }
+  const std::size_t row_bytes = item_elems_ * sizeof(double);
   count_ = 0;
   data_offset_ = kFixedNpyTotalHeader;
   header_major_ = 1;
@@ -571,7 +580,7 @@ void NpyStreamAppender::open(const std::string& path,
       std::size_t hdr_offset = 10;
       std::size_t hdr_len = 0;
       if (major == 1) {
-        hdr_len = static_cast<std::size_t>(prefix[8]) |
+        hdr_len = static_cast<std::uint8_t>(prefix[8]) |
                   (static_cast<std::size_t>(prefix[9]) << 8U);
         hdr_offset = 10;
       } else if (major == 2) {
@@ -611,14 +620,48 @@ void NpyStreamAppender::open(const std::string& path,
         }
       }
       const std::size_t rows = info.shape[0];
-      const std::size_t expected_data_bytes = rows * item_elems_ * sizeof(double);
-      if (file_size < info.data_offset + expected_data_bytes) {
-        throw std::runtime_error("NpyStreamAppender: truncated .npy data payload in " + path_);
+      if (row_bytes > 0 &&
+          rows > ((std::numeric_limits<std::size_t>::max)() - info.data_offset) / row_bytes) {
+        throw std::runtime_error("NpyStreamAppender: .npy data payload size overflow in " + path_);
       }
-      ifs.seekg(0, std::ios::end);
-      data_offset_ = info.data_offset;
-      header_major_ = info.major;
-      count_ = rows;
+      const std::size_t expected_data_bytes = rows * row_bytes;
+      if (file_size != info.data_offset + expected_data_bytes) {
+        throw std::runtime_error(
+            "NpyStreamAppender: .npy file size mismatch (truncated or trailing partial row) in " +
+            path_);
+      }
+      if (info.data_offset < kFixedNpyTotalHeader) {
+        std::vector<char> payload(expected_data_bytes);
+        if (expected_data_bytes > 0) {
+          ifs.seekg(static_cast<std::streamoff>(info.data_offset), std::ios::beg);
+          ifs.read(payload.data(), static_cast<std::streamsize>(expected_data_bytes));
+          if (!ifs) {
+            throw std::runtime_error("NpyStreamAppender: failed reading .npy payload for header re-pad: " + path_);
+          }
+        }
+        ifs.close();
+        const auto hdr = make_npy_header(info.shape, kFixedNpyTotalHeader, info.major);
+        std::ofstream ofs(path_, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+          throw std::runtime_error("NpyStreamAppender: cannot rewrite .npy header in " + path_);
+        }
+        ofs.write(reinterpret_cast<const char*>(hdr.data()),
+                  static_cast<std::streamsize>(hdr.size()));
+        if (expected_data_bytes > 0) {
+          ofs.write(payload.data(), static_cast<std::streamsize>(expected_data_bytes));
+        }
+        if (!ofs) {
+          throw std::runtime_error("NpyStreamAppender: failed rewriting re-padded .npy file: " + path_);
+        }
+        data_offset_ = hdr.size();
+        header_major_ = hdr[6];
+        count_ = rows;
+      } else {
+        ifs.seekg(0, std::ios::end);
+        data_offset_ = info.data_offset;
+        header_major_ = info.major;
+        count_ = rows;
+      }
     }
   }
 
@@ -628,6 +671,8 @@ void NpyStreamAppender::open(const std::string& path,
     std::vector<std::size_t> full_shape{0};
     full_shape.insert(full_shape.end(), item_shape_.begin(), item_shape_.end());
     const auto hdr = make_npy_header(full_shape, data_offset_, header_major_);
+    data_offset_ = hdr.size();
+    header_major_ = hdr[6];
     ofs.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
   }
 }

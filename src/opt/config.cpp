@@ -1360,6 +1360,7 @@ struct JsonVal {
   enum Type { kNull, kBool, kNum, kStr, kArr, kObj } type = kNull;
   bool b = false;
   double num = 0.0;
+  std::string raw_num;
   std::string str;
   std::vector<JsonVal> arr;
   std::map<std::string, JsonVal> obj;
@@ -1521,7 +1522,8 @@ class JsonParser {
     if (pos_ == start) throw std::invalid_argument("Expected number in JSON");
     JsonVal v;
     v.type = JsonVal::kNum;
-    v.num = std::stod(s_.substr(start, pos_ - start));
+    v.raw_num = s_.substr(start, pos_ - start);
+    v.num = std::stod(v.raw_num);
     return v;
   }
 
@@ -2958,7 +2960,7 @@ std::string format_finite_double(double v, const char* path) {
     throw std::invalid_argument(std::string("Non-finite floating-point value for config key '") + path + "'");
   }
   std::ostringstream oss;
-  oss.precision(16);
+  oss.precision(17);
   oss << v;
   return oss.str();
 }
@@ -2973,7 +2975,7 @@ std::string format_int_vec(const std::vector<int>& vec) {
 
 std::string format_dbl_vec(const std::vector<double>& vec, const char* path) {
   std::ostringstream o;
-  o.precision(16);
+  o.precision(17);
   o << "[";
   for (std::size_t i = 0; i < vec.size(); ++i) {
     if (!std::isfinite(vec[i])) {
@@ -3000,7 +3002,7 @@ std::string format_vec3(const std::array<double, 3>& v, const char* path) {
     }
   }
   std::ostringstream o;
-  o.precision(16);
+  o.precision(17);
   o << "[" << v[0] << ", " << v[1] << ", " << v[2] << "]";
   return o.str();
 }
@@ -3174,10 +3176,14 @@ void walk_json_tree(FermiNetConfig& cfg,
   } else if (v.type == JsonVal::kStr) {
     apply_scalar_path(cfg, prefix, v.str, explicit_paths);
   } else if (v.type == JsonVal::kNum) {
-    std::ostringstream oss;
-    oss.precision(17);
-    oss << v.num;
-    apply_scalar_path(cfg, prefix, oss.str(), explicit_paths);
+    if (!v.raw_num.empty()) {
+      apply_scalar_path(cfg, prefix, v.raw_num, explicit_paths);
+    } else {
+      std::ostringstream oss;
+      oss.precision(17);
+      oss << v.num;
+      apply_scalar_path(cfg, prefix, oss.str(), explicit_paths);
+    }
   }
 }
 
@@ -3269,7 +3275,7 @@ std::string FermiNetConfig::to_json() const {
   jb.set_raw("system.pseudo_hamiltonian.species", format_str_vec(system.pseudo_hamiltonian.species));
   if (system.pbc_lattice.enabled) {
     std::ostringstream pbc;
-    pbc.precision(16);
+    pbc.precision(17);
     pbc << "[";
     for (int i = 0; i < 9; ++i) {
       if (!std::isfinite(system.pbc_lattice.lattice[i])) {
@@ -3282,7 +3288,7 @@ std::string FermiNetConfig::to_json() const {
   }
   {
     std::ostringstream mol;
-    mol.precision(16);
+    mol.precision(17);
     mol << "[";
     for (std::size_t i = 0; i < system.molecule.size(); ++i) {
       const auto& a = system.molecule[i];
@@ -3365,7 +3371,11 @@ void FermiNetConfig::save_json_file(const std::string& path) const {
   ofs << to_json();
 }
 
-void FermiNetConfig::apply_cli_override(const std::string& key_eq_value) {
+namespace {
+
+void apply_cli_override_impl(FermiNetConfig& cfg,
+                             const std::string& key_eq_value,
+                             std::unordered_set<std::string>* explicit_paths) {
   const std::size_t eq = key_eq_value.find('=');
   if (eq == std::string::npos) {
     throw std::invalid_argument("Expected key=value in CLI override: " + key_eq_value);
@@ -3377,17 +3387,140 @@ void FermiNetConfig::apply_cli_override(const std::string& key_eq_value) {
   } else if (key.rfind("--", 0) == 0) {
     key = key.substr(2);
   }
-  apply_scalar_path(*this, key, val);
-  sync_subconfigs();
+
+  const auto& lookup = field_lookup();
+  const auto it = lookup.find(key);
+  const std::string canonical = (it != lookup.end()) ? std::string(it->second->path) : key;
+
+  const double old_lr_rate = cfg.optim.lr.rate;
+  const double old_lr_decay = cfg.optim.lr.decay;
+  const double old_lr_delay = cfg.optim.lr.delay;
+  const double old_clip = cfg.optim.clip_local_energy;
+  const bool old_clip_med = cfg.optim.clip_median;
+  const bool old_center_clip = cfg.optim.center_at_clip;
+
+  if (explicit_paths != nullptr) explicit_paths->insert(canonical);
+  apply_scalar_path(cfg, key, val, explicit_paths);
+
+  auto is_expl = [explicit_paths](const std::string& p) noexcept -> bool {
+    return explicit_paths != nullptr && explicit_paths->count(p) != 0;
+  };
+  if (canonical == "optim.lr.rate") {
+    auto prop = [&](const char* pfx, LrScheduleConfig& dst) {
+      if (!is_expl(std::string(pfx) + ".rate") && dst.rate == old_lr_rate) {
+        dst.rate = cfg.optim.lr.rate;
+      }
+    };
+    prop("optim.adam.lr", cfg.optim.adam.lr);
+    prop("optim.lamb.lr", cfg.optim.lamb.lr);
+    prop("optim.kfac.lr", cfg.optim.kfac.lr);
+    prop("optim.spring.lr", cfg.optim.spring.lr);
+    prop("optim.kspring.lr", cfg.optim.kspring.lr);
+    prop("optim.ekspring.lr", cfg.optim.ekspring.lr);
+    prop("optim.res.lr", cfg.optim.res.lr);
+  } else if (canonical == "optim.lr.decay") {
+    auto prop = [&](const char* pfx, LrScheduleConfig& dst) {
+      if (!is_expl(std::string(pfx) + ".decay") && dst.decay == old_lr_decay) {
+        dst.decay = cfg.optim.lr.decay;
+      }
+    };
+    prop("optim.adam.lr", cfg.optim.adam.lr);
+    prop("optim.lamb.lr", cfg.optim.lamb.lr);
+    prop("optim.kfac.lr", cfg.optim.kfac.lr);
+    prop("optim.spring.lr", cfg.optim.spring.lr);
+    prop("optim.kspring.lr", cfg.optim.kspring.lr);
+    prop("optim.ekspring.lr", cfg.optim.ekspring.lr);
+    prop("optim.res.lr", cfg.optim.res.lr);
+  } else if (canonical == "optim.lr.delay") {
+    auto prop = [&](const char* pfx, LrScheduleConfig& dst) {
+      if (!is_expl(std::string(pfx) + ".delay") && dst.delay == old_lr_delay) {
+        dst.delay = cfg.optim.lr.delay;
+      }
+    };
+    prop("optim.adam.lr", cfg.optim.adam.lr);
+    prop("optim.lamb.lr", cfg.optim.lamb.lr);
+    prop("optim.kfac.lr", cfg.optim.kfac.lr);
+    prop("optim.spring.lr", cfg.optim.spring.lr);
+    prop("optim.kspring.lr", cfg.optim.kspring.lr);
+    prop("optim.ekspring.lr", cfg.optim.ekspring.lr);
+    prop("optim.res.lr", cfg.optim.res.lr);
+  } else if (canonical == "optim.clip_local_energy") {
+    auto prop = [&](const char* pfx, auto& dst) {
+      if (!is_expl(std::string(pfx) + ".clip_local_energy") &&
+          dst.clip_local_energy == old_clip) {
+        dst.clip_local_energy = cfg.optim.clip_local_energy;
+      }
+    };
+    prop("optim.spring", cfg.optim.spring);
+    prop("optim.kspring", cfg.optim.kspring);
+    prop("optim.ekspring", cfg.optim.ekspring);
+    prop("optim.res", cfg.optim.res);
+  } else if (canonical == "optim.clip_median") {
+    auto prop = [&](const char* pfx, auto& dst) {
+      if (!is_expl(std::string(pfx) + ".clip_from_median") &&
+          dst.clip_from_median == old_clip_med) {
+        dst.clip_from_median = cfg.optim.clip_median;
+      }
+    };
+    prop("optim.spring", cfg.optim.spring);
+    prop("optim.kspring", cfg.optim.kspring);
+    prop("optim.ekspring", cfg.optim.ekspring);
+    prop("optim.res", cfg.optim.res);
+  } else if (canonical == "optim.center_at_clip") {
+    auto prop = [&](const char* pfx, auto& dst) {
+      if (!is_expl(std::string(pfx) + ".center_at_clipped_energy") &&
+          dst.center_at_clipped_energy == old_center_clip) {
+        dst.center_at_clipped_energy = cfg.optim.center_at_clip;
+      }
+    };
+    prop("optim.spring", cfg.optim.spring);
+    prop("optim.kspring", cfg.optim.kspring);
+    prop("optim.ekspring", cfg.optim.ekspring);
+    prop("optim.res", cfg.optim.res);
+  }
+
+  RobustOptConfig r_synced = cfg.optim.robust;
+  if (r_synced.total_iterations <= 0) r_synced.total_iterations = cfg.optim.iterations;
+  cfg.optim.spring.robust = r_synced;
+  cfg.optim.ekspring.robust = r_synced;
+  cfg.optim.res.robust = r_synced;
+  Round2OptConfig r2_synced = cfg.optim.round2;
+  if (r2_synced.total_iterations <= 0) r2_synced.total_iterations = cfg.optim.iterations;
+  cfg.optim.spring.round2 = r2_synced;
+  cfg.optim.ekspring.round2 = r2_synced;
+  cfg.optim.res.round2 = r2_synced;
+  if (canonical == "optim.optimizer" && cfg.optim.optimizer == "lifecycle_ekspring" &&
+      !is_expl("optim.lifecycle.enabled")) {
+    cfg.optim.lifecycle.enabled = true;
+  }
+}
+
+}  // namespace
+
+void FermiNetConfig::apply_cli_override(const std::string& key_eq_value) {
+  apply_cli_override_impl(*this, key_eq_value, nullptr);
 }
 
 void FermiNetConfig::apply_cli_args(int argc, const char* const* argv) {
+  std::unordered_set<std::string> explicit_paths;
   for (int i = 1; i < argc; ++i) {
     const std::string arg(argv[i]);
     if (arg.rfind("--config=", 0) == 0) {
-      *this = load_json_file(arg.substr(9));
+      const std::string path = arg.substr(9);
+      std::ifstream ifs(path);
+      if (!ifs) throw std::runtime_error("Cannot open JSON config file: " + path);
+      std::ostringstream ss;
+      ss << ifs.rdbuf();
+      JsonParser parser(ss.str());
+      JsonVal root = parser.parse();
+      explicit_paths.clear();
+      collect_json_field_paths("", root, explicit_paths);
+      FermiNetConfig loaded;
+      walk_json_tree(loaded, "", root, &explicit_paths);
+      sync_subconfigs_impl(loaded, &explicit_paths);
+      *this = std::move(loaded);
     } else if (arg.find('=') != std::string::npos && arg.rfind("--", 0) == 0) {
-      apply_cli_override(arg);
+      apply_cli_override_impl(*this, arg, &explicit_paths);
     }
   }
 }

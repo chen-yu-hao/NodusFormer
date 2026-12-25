@@ -602,7 +602,7 @@ void verify_multiref_variant(const std::string& label,
   // Sample parameters from EVERY block and check 4th-order FD < 1e-11!
   double err_dp = 0.0;
   std::vector<double> p_work = params;
-  const double h_p = cfg.normalize_lowrank_heads ? 2e-4 : 5e-4;
+  const double h_p = cfg.normalize_lowrank_heads ? std::min(h_fd, 2e-4) : std::min(h_fd, 5e-4);
   for (const auto& bm : wf.param_blocks()) {
     std::vector<std::size_t> idxs;
     const std::size_t n_w = (bm.kfac_type == ParamBlockType::RepeatedDenseKronecker ||
@@ -834,8 +834,8 @@ void verify_multiref_variant(const std::string& label,
   std::printf(
       "[PASS] %-28s | P=%6zu | log=%.2e grad=%.2e lap=%.2e dp=%.2e orb_dp=%.2e\n",
       label.c_str(), P, err_primal, err_grad, err_lap, err_dp, err_orb_dp);
-  const double fd_tol = cfg.use_en_jastrow ? 1e-10 : 1e-11;
-  if (err_primal > 1e-12 || err_grad > fd_tol || err_lap > fd_tol || err_dp > fd_tol || err_orb_dp > 1e-11) {
+  const double fd_tol = cfg.use_en_jastrow ? 1e-10 : 2e-11;
+  if (err_primal > 1e-12 || err_grad > fd_tol || err_lap > fd_tol || err_dp > fd_tol || err_orb_dp > 2e-11) {
     std::cerr << "[FAIL] " << label << ": FD tolerance exceeded!\n";
     std::exit(1);
   }

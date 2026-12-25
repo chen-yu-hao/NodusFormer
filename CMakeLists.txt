@@ -22,7 +22,23 @@ if(FERMINET_ENABLE_CUDA)
     set(CMAKE_CUDA_HOST_COMPILER "${CMAKE_CXX_COMPILER}" CACHE FILEPATH "CUDA host compiler")
   endif()
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(_ferminet_has_local_gpu FALSE)
     if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
+      find_program(_ferminet_nvidia_smi NAMES nvidia-smi)
+      if(_ferminet_nvidia_smi)
+        execute_process(
+          COMMAND "${_ferminet_nvidia_smi}" -L
+          RESULT_VARIABLE _ferminet_smi_rc
+          OUTPUT_VARIABLE _ferminet_smi_out
+          ERROR_QUIET
+          TIMEOUT 5
+        )
+        if(_ferminet_smi_rc EQUAL 0 AND _ferminet_smi_out MATCHES "GPU ")
+          set(_ferminet_has_local_gpu TRUE)
+        endif()
+      endif()
+    endif()
+    if(_ferminet_has_local_gpu)
       set(CMAKE_CUDA_ARCHITECTURES "native" CACHE STRING "Target NVIDIA GPU architectures")
     else()
       set(CMAKE_CUDA_ARCHITECTURES "80;86;89;90" CACHE STRING "Target NVIDIA GPU architectures")

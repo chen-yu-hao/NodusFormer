@@ -803,7 +803,10 @@ void compute_pi_adjusted_1d(const std::vector<double>& s_a,
 }  // namespace
 
 void KfacCurvatureEstimator::extract_kfac_diag(double* kfac_diag_out) const {
-  assert(eigenbases_ready_);
+  if (!eigenbases_ready_) {
+    throw std::logic_error(
+        "KfacCurvatureEstimator::extract_kfac_diag called before update_eigenbases()");
+  }
   if (num_params_ == 0) return;
   std::memset(kfac_diag_out, 0, num_params_ * sizeof(double));
 
@@ -859,7 +862,10 @@ void KfacCurvatureEstimator::compute_pi_damping_cross(const double* kfac_diag,
                                                       double identity_weight,
                                                       double* m_cross_out,
                                                       bool use_centered_ratios) const {
-  assert(eigenbases_ready_);
+  if (!eigenbases_ready_) {
+    throw std::logic_error(
+        "KfacCurvatureEstimator::compute_pi_damping_cross called before update_eigenbases()");
+  }
   if (num_params_ == 0) return;
   const double id_w = std::max(identity_weight, 1.0e-30);
 
@@ -1108,7 +1114,10 @@ void KfacCurvatureEstimator::calibrate_ekfac_diag(const double* ekfac_hat,
 }
 
 void KfacCurvatureEstimator::project_to_eigenbasis(const double* v_in, double* u_out) const {
-  assert(eigenbases_ready_);
+  if (!eigenbases_ready_) {
+    throw std::logic_error(
+        "KfacCurvatureEstimator::project_to_eigenbasis called before update_eigenbases()");
+  }
   if (num_params_ == 0) return;
   core::linalg::ScopedBlasSingleThread blas_guard;
   if (u_out != v_in) {
@@ -1158,7 +1167,10 @@ void KfacCurvatureEstimator::project_batch_to_eigenbasis(core::ConstMatrixView O
 }
 
 void KfacCurvatureEstimator::lift_from_eigenbasis(const double* u_in, double* v_out) const {
-  assert(eigenbases_ready_);
+  if (!eigenbases_ready_) {
+    throw std::logic_error(
+        "KfacCurvatureEstimator::lift_from_eigenbasis called before update_eigenbases()");
+  }
   if (num_params_ == 0) return;
   core::linalg::ScopedBlasSingleThread blas_guard;
   if (v_out != u_in) {
@@ -1270,7 +1282,8 @@ OptimizerStepStats KfacOptimizer::step_from_grad(double* params_inout,
   const double damp = cfg_.damping;
   const double id_weight = damp + cfg_.l2_reg;
 
-  if (batch_walkers > 0 && (step_ % std::max(cfg_.cov_update_every, 1) == 0)) {
+  if (batch_walkers > 0 &&
+      (!estimator_.inverses_ready() || (step_ % std::max(cfg_.cov_update_every, 1) == 0))) {
     estimator_.finalize_batch_and_update_ema(batch_walkers, cfg_.cov_ema_decay, cfg_.center_diag);
   }
   if (!estimator_.inverses_ready() || step_ == 0 || (step_ % std::max(cfg_.invert_every, 1) == 0)) {
@@ -1340,7 +1353,8 @@ OptimizerStepStats KfacOptimizer::step_wavefunction(Wavefunction& wf,
       local_energy_re, local_energy_im, B, cmplx,
       clip_local_energy, clip_from_median, center_at_clipped_energy, smc_weights);
 
-  const bool update_cov = (step_ % std::max(cfg_.cov_update_every, 1) == 0);
+  const bool update_cov =
+      !estimator_.inverses_ready() || (step_ % std::max(cfg_.cov_update_every, 1) == 0);
   if (update_cov) {
     estimator_.begin_batch();
   }

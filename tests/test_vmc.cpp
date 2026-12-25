@@ -2445,6 +2445,25 @@ void test_audit_remediation_vmc_regressions() {
     double diff[5] = {};
     const double center = clip_local_values(el, 5, 2.0, 5.0, /*clip_from_median=*/true, true, diff);
     CHECK_TRUE(std::isfinite(center), "P0.5c: clip_local_values median center stays finite with NaN/Inf inputs");
+
+    // center_at_clipped_value=false fallback when mean_local_value is non-finite:
+    const double center_noclip_ref =
+        clip_local_values(el, 5, nan, 5.0, /*clip_from_median=*/true, /*center_at_clipped_value=*/false, diff);
+    CHECK_TRUE(std::isfinite(center_noclip_ref), "clip_local_values falls back to clipped_mean when raw mean is NaN");
+    for (double d : diff) CHECK_TRUE(std::isfinite(d), "clip_local_values diff stays finite");
+
+    // clip_local_values_complex with clip_from_median=true, separate_imag_median=false under NaN/Inf imag:
+    const double el_im[5] = {-inf, -0.25, 0.0, nan, 0.25};
+    double c_re = 0.0, c_im = 0.0;
+    double d_re[5]{}, d_im[5]{};
+    clip_local_values_complex(el, el_im, 5, nan, nan, 5.0, /*clip_from_median=*/true,
+                              /*center_at_clipped_value=*/false, /*separate_imag_median=*/false,
+                              c_re, c_im, d_re, d_im, nullptr);
+    CHECK_TRUE(std::isfinite(c_re) && std::isfinite(c_im), "clip_local_values_complex centers finite under NaN/Inf");
+    for (int i = 0; i < 5; ++i) {
+      CHECK_TRUE(std::isfinite(d_re[i]) && std::isfinite(d_im[i]),
+                 "clip_local_values_complex diffs finite under NaN/Inf");
+    }
   }
 
   // 2. P1.1d: pretrain_to_reference_wf z <= 0.0 preserves exact-tie shift gradient:

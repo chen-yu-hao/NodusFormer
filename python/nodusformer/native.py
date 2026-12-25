@@ -170,6 +170,7 @@ _NODUSFORMER_TIERS = (
     's2_hybrid',
     's2_wide',
     's2_wide_hybrid',
+    'compact',
 )
 
 _NODUSFORMER_WF_KEYS = (
@@ -187,6 +188,7 @@ _NODUSFORMER_WF_KEYS = (
     'pair_jastrow_hidden_dim',
     'pair_jastrow_scale',
     'pair_jastrow_r0',
+    'pair_jastrow_cutoff',
     'attn_mode',
     'use_attn_out_proj',
     'use_det_weights',
@@ -209,6 +211,7 @@ _NETWORK_TOP_KEYS = (
     'envelope',
     'jastrow',
     'rescale_inputs',
+    'zora_features',
 )
 
 

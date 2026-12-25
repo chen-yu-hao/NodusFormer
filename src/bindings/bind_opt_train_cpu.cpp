@@ -161,35 +161,45 @@ void bind_opt_train_cpu(py::module_& m) {
         return opt_stats_dict(s);
       }, py::arg("wf"), py::arg("walkers"), py::arg("local_energy"), py::arg("clip_local_energy") = 5.0);
 
-  py::class_<opt::SpringOptimizer>(m, "SpringOptimizer")
+  struct PySpringOptimizer {
+    std::unique_ptr<opt::SpringOptimizer> opt;
+    std::size_t num_params = 0;
+    std::vector<ParamBlockMeta> blocks_sig;
+  };
+
+  py::class_<PySpringOptimizer>(m, "SpringOptimizer")
       .def(py::init([](const Wavefunction& wf, double lr, double damping, double momentum, double norm_constraint) {
              opt::SpringConfig c;
              c.lr.rate = lr;
              c.damping.damping = damping;
              c.momentum.mu = momentum;
              c.norm_constraint = norm_constraint;
+             auto h = std::make_unique<PySpringOptimizer>();
+             h->num_params = wf.num_params();
+             h->blocks_sig = wf.param_blocks();
              py::gil_scoped_release nogil;
-             auto o = std::make_unique<opt::SpringOptimizer>(c, wf.param_blocks());
-             std::vector<double> th(wf.num_params());
+             h->opt = std::make_unique<opt::SpringOptimizer>(c, h->blocks_sig);
+             std::vector<double> th(h->num_params);
              wf.get_params(th.data());
-             o->init(wf.num_params(), th.data());
-             return o;
+             h->opt->init(h->num_params, th.data());
+             return h;
            }),
            py::arg("wf"), py::arg("lr") = 0.05, py::arg("damping") = 1e-3, py::arg("momentum") = 0.99,
            py::arg("norm_constraint") = 1e-3)
-      .def("step", [](opt::SpringOptimizer& o, Wavefunction& wf, F64Array walkers, F64Array local_energy) {
+      .def("step", [](PySpringOptimizer& o, Wavefunction& wf, F64Array walkers, F64Array local_energy) {
         const core::ConstMatrixView W = as_matrix(walkers, walker_width(wf));
         if (local_energy.ndim() != 1 || static_cast<std::size_t>(local_energy.size()) != W.rows()) {
           throw std::invalid_argument("SpringOptimizer.step: local_energy must be 1D with length matching walkers batch size B");
         }
-        if (!o.state().phi.empty() && wf.num_params() != o.state().phi.size()) {
-          throw std::invalid_argument("SpringOptimizer.step: wavefunction num_params mismatch");
+        if (wf.num_params() != o.num_params ||
+            !param_blocks_equal(wf.param_blocks(), o.blocks_sig)) {
+          throw std::invalid_argument("SpringOptimizer.step: wavefunction parameters/blocks mismatch");
         }
         const double* pe = local_energy.data();
         opt::OptimizerStepStats s;
         {
           py::gil_scoped_release nogil;
-          s = o.step_wavefunction(wf, W, pe);
+          s = o.opt->step_wavefunction(wf, W, pe);
         }
         return opt_stats_dict(s);
       }, py::arg("wf"), py::arg("walkers"), py::arg("local_energy"));

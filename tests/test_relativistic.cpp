@@ -309,17 +309,22 @@ void test_scalar_zora_singularity_and_jastrow() {
   double k_i[3]{}, gk_i[9]{}, ge[9]{};
   le_zora.zora().eval_k_and_grad(R.matrix_view(), k_i, gk_i);
   sing_wf->eval_jet(R.matrix_view(), ge, nullptr, arena, nullptr);
-  constexpr double eps = 1e-6;
+  constexpr double eps = 1e-4;
   for (std::size_t i = 0; i < 3; ++i) {
     double lap_i = 0.0;
     for (int d = 0; d < 3; ++d) {
-      Tensor<double> Rp = R, Rm = R;
-      Rp(i, d) += eps;
-      Rm(i, d) -= eps;
-      double gp[9]{}, gm[9]{};
-      sing_wf->eval_jet(Rp.matrix_view(), gp, nullptr, arena, nullptr);
-      sing_wf->eval_jet(Rm.matrix_view(), gm, nullptr, arena, nullptr);
-      lap_i += (gp[3 * i + d] - gm[3 * i + d]) / (2.0 * eps);
+      Tensor<double> Rm2 = R, Rm1 = R, Rp1 = R, Rp2 = R;
+      Rm2(i, d) -= 2.0 * eps;
+      Rm1(i, d) -= eps;
+      Rp1(i, d) += eps;
+      Rp2(i, d) += 2.0 * eps;
+      double gm2[9]{}, gm1[9]{}, gp1[9]{}, gp2[9]{};
+      sing_wf->eval_jet(Rm2.matrix_view(), gm2, nullptr, arena, nullptr);
+      sing_wf->eval_jet(Rm1.matrix_view(), gm1, nullptr, arena, nullptr);
+      sing_wf->eval_jet(Rp1.matrix_view(), gp1, nullptr, arena, nullptr);
+      sing_wf->eval_jet(Rp2.matrix_view(), gp2, nullptr, arena, nullptr);
+      lap_i += (-gp2[3 * i + d] + 8.0 * gp1[3 * i + d] - 8.0 * gm1[3 * i + d] + gm2[3 * i + d]) /
+               (12.0 * eps);
     }
     const double g2_i = ge[3 * i + 0] * ge[3 * i + 0] +
                         ge[3 * i + 1] * ge[3 * i + 1] +
@@ -411,21 +416,29 @@ void test_spinor_jet_vjp_and_symmetries() {
       CHECK_CLOSE(jr.psi.log_abs, p0.log_abs, 1e-12, "Spinor Jet vs primal log_abs");
       CHECK_CLOSE(std::cos(jr.psi.sign_or_phase - p0.sign_or_phase), 1.0, 1e-12, "Spinor Jet vs primal phase");
 
-      constexpr double hx = 1e-6;
+      constexpr double hx = 1e-4;
       double fd_lap_re = 0.0, fd_lap_im = 0.0;
       for (int c = 0; c < 9; ++c) {
-        Tensor<double> Rp = R, Rm = R;
-        Rp.data()[c] += hx;
-        Rm.data()[c] -= hx;
-        double grp[9]{}, gip[9]{}, grm[9]{}, gim[9]{};
-        const auto pp = wf.eval_jet_with_spins(Rp.matrix_view(), spins, grp, gip, arena, nullptr);
-        const auto pm = wf.eval_jet_with_spins(Rm.matrix_view(), spins, grm, gim, arena, nullptr);
-        const double d_la = (pp.psi.log_abs - pm.psi.log_abs) / (2.0 * hx);
-        const double d_ph = std::remainder(pp.psi.sign_or_phase - pm.psi.sign_or_phase, 2.0 * M_PI) / (2.0 * hx);
+        Tensor<double> R_m2 = R, R_m1 = R, R_p1 = R, R_p2 = R;
+        R_m2.data()[c] -= 2.0 * hx;
+        R_m1.data()[c] -= hx;
+        R_p1.data()[c] += hx;
+        R_p2.data()[c] += 2.0 * hx;
+        double grm2[9]{}, gim2[9]{}, grm1[9]{}, gim1[9]{}, grp1[9]{}, gip1[9]{}, grp2[9]{}, gip2[9]{};
+        const auto pm2 = wf.eval_jet_with_spins(R_m2.matrix_view(), spins, grm2, gim2, arena, nullptr);
+        const auto pm1 = wf.eval_jet_with_spins(R_m1.matrix_view(), spins, grm1, gim1, arena, nullptr);
+        const auto pp1 = wf.eval_jet_with_spins(R_p1.matrix_view(), spins, grp1, gip1, arena, nullptr);
+        const auto pp2 = wf.eval_jet_with_spins(R_p2.matrix_view(), spins, grp2, gip2, arena, nullptr);
+        const double d_la =
+            (-pp2.psi.log_abs + 8.0 * pp1.psi.log_abs - 8.0 * pm1.psi.log_abs + pm2.psi.log_abs) /
+            (12.0 * hx);
+        const double dph_1 = std::remainder(pp1.psi.sign_or_phase - pm1.psi.sign_or_phase, 2.0 * M_PI);
+        const double dph_2 = std::remainder(pp2.psi.sign_or_phase - pm2.psi.sign_or_phase, 2.0 * M_PI);
+        const double d_ph = (8.0 * dph_1 - dph_2) / (12.0 * hx);
         CHECK_CLOSE(gr[c], d_la, 1e-7, ("Spinor grad_re FD (" + bb + "," + srep + ")").c_str());
         CHECK_CLOSE(gi[c], d_ph, 1e-7, ("Spinor grad_im FD (" + bb + "," + srep + ")").c_str());
-        fd_lap_re += (grp[c] - grm[c]) / (2.0 * hx);
-        fd_lap_im += (gip[c] - gim[c]) / (2.0 * hx);
+        fd_lap_re += (-grp2[c] + 8.0 * grp1[c] - 8.0 * grm1[c] + grm2[c]) / (12.0 * hx);
+        fd_lap_im += (-gip2[c] + 8.0 * gip1[c] - 8.0 * gim1[c] + gim2[c]) / (12.0 * hx);
       }
       CHECK_CLOSE(jr.lap_log_abs, fd_lap_re, 1e-7, ("Spinor lap_re FD (" + bb + "," + srep + ")").c_str());
       CHECK_CLOSE(jr.lap_phase, fd_lap_im, 1e-7, ("Spinor lap_im FD (" + bb + "," + srep + ")").c_str());
@@ -834,6 +847,38 @@ void test_p05b_and_noexcept_guards() {
       threw_accept = true;
     }
     CHECK_TRUE(threw_ratio && threw_accept);
+
+    // Also verify init_single_electron throws std::logic_error if base returns nullptr:
+    struct NullSeWavefunction final : Wavefunction {
+      SystemSpec sys;
+      std::vector<ParamBlockMeta> blks;
+      explicit NullSeWavefunction(SystemSpec s) : sys(std::move(s)) {}
+      const SystemSpec& system() const noexcept override { return sys; }
+      std::size_t num_params() const noexcept override { return 0; }
+      const std::vector<ParamBlockMeta>& param_blocks() const noexcept override { return blks; }
+      void get_params(double*) const override {}
+      void set_params(const double*) override {}
+      PsiVal eval_log_psi(core::ConstMatrixView, core::Arena&) const override { return {1.0, 0.0, false}; }
+      JetEvalResult eval_jet(core::ConstMatrixView, double*, double*, core::Arena&, const double*) const override {
+        return {};
+      }
+      PsiVal eval_param_grad(core::ConstMatrixView, double*, double*, core::Arena&, KfacBlockAccumulator*) const override {
+        return {1.0, 0.0, false};
+      }
+      std::unique_ptr<SingleElectronState> init_single_electron(core::ConstMatrixView, core::Arena&) const override {
+        return nullptr;
+      }
+    };
+    auto null_se_base = std::make_shared<NullSeWavefunction>(he_sys);
+    ham::NuclearSingularityWavefunction null_se_sing(null_se_base, sing_spec);
+    Tensor<double> R_he({2, 3}, true);
+    bool threw_null_init = false;
+    try {
+      (void)null_se_sing.init_single_electron(R_he.matrix_view(), arena);
+    } catch (const std::logic_error&) {
+      threw_null_init = true;
+    }
+    CHECK_TRUE(threw_null_init);
   }
 
   // P0.5b (3): marginal_spin_max_electrons > 20 throws in ZoraEvaluator and SOECPEvaluator

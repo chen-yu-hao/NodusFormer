@@ -1280,6 +1280,15 @@ void bind_hamiltonian_fde(py::module_& m) {
            }, py::arg("fde_spec"))
       .def("local_energy_spinor", [](const ham::LocalEnergyEvaluator& h, const net::SpinorWavefunction& wf,
                                      F64Array pos, F64Array spins, std::uint64_t seed, std::uint64_t step) {
+             if (h.effective_system().num_electrons() != wf.system().num_electrons() ||
+                 h.effective_system().coord_dim() != wf.system().coord_dim()) {
+               throw std::invalid_argument(
+                   "LocalEnergyEvaluator.local_energy_spinor: evaluator and wavefunction system dimensions mismatch");
+             }
+             if (h.options().relativistic == ham::RelativisticHamiltonianKind::kNone) {
+               throw std::invalid_argument(
+                   "LocalEnergyEvaluator.local_energy_spinor: requires relativistic != 'none'");
+             }
              const std::size_t ndim = checked_coord_ndim(wf.system());
              const std::size_t D = wf.system().coord_dim();
              const std::size_t ne = wf.system().num_electrons();
@@ -1318,6 +1327,11 @@ void bind_hamiltonian_fde(py::module_& m) {
            }, py::arg("wf"), py::arg("positions"), py::arg("spins"), py::arg("seed") = 42, py::arg("step") = 0)
       .def("local_energy", [](const ham::LocalEnergyEvaluator& h, const Wavefunction& wf, F64Array pos,
                               std::uint64_t seed, std::uint64_t step) {
+             if (h.effective_system().num_electrons() != wf.system().num_electrons() ||
+                 h.effective_system().coord_dim() != wf.system().coord_dim()) {
+               throw std::invalid_argument(
+                   "LocalEnergyEvaluator.local_energy: evaluator and wavefunction system dimensions mismatch");
+             }
              const core::ConstMatrixView X = as_matrix(pos, walker_width(wf));
              F64Array el(static_cast<py::ssize_t>(X.rows()));
              double* pel = el.mutable_data();
@@ -1328,8 +1342,17 @@ void bind_hamiltonian_fde(py::module_& m) {
              return el;
            }, py::arg("wf"), py::arg("positions"), py::arg("seed") = 0, py::arg("step") = 0)
       .def("breakdown", [](const ham::LocalEnergyEvaluator& h, const Wavefunction& wf, F64Array R, std::uint64_t seed) {
+             if (h.effective_system().num_electrons() != wf.system().num_electrons() ||
+                 h.effective_system().coord_dim() != wf.system().coord_dim()) {
+               throw std::invalid_argument(
+                   "LocalEnergyEvaluator.breakdown: evaluator and wavefunction system dimensions mismatch");
+             }
              const std::size_t ndim = checked_coord_ndim(wf.system());
              const core::ConstMatrixView Rm = as_matrix(R, ndim);
+             if (Rm.rows() != wf.system().num_electrons()) {
+               throw std::invalid_argument(
+                   "LocalEnergyEvaluator.breakdown: expected R of shape [N_e, ndim]");
+             }
              ham::LocalEnergyBreakdown b;
              {
                py::gil_scoped_release nogil;
@@ -1515,6 +1538,11 @@ void bind_hamiltonian_fde(py::module_& m) {
       .def("eval_batch",
            [](const ham::CoreHoleProjector& p, const Wavefunction& wf, F64Array pos,
               std::uint64_t seed, std::uint64_t step, py::object fixed_rotations) {
+             if (p.system().num_electrons() != wf.system().num_electrons() ||
+                 p.system().coord_dim() != wf.system().coord_dim()) {
+               throw std::invalid_argument(
+                   "CoreHoleProjector.eval_batch: projector and wavefunction system dimensions mismatch");
+             }
              const core::ConstMatrixView X = as_matrix(pos, walker_width(wf));
              const std::size_t B = X.rows();
              F64Array n_local(static_cast<py::ssize_t>(B));

@@ -25,6 +25,20 @@
 
 using namespace ferminet::core;
 
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define FERMINET_TEST_HAS_ASAN 1
+#  endif
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+#  define FERMINET_TEST_HAS_ASAN 1
+#endif
+#if defined(FERMINET_TEST_HAS_ASAN)
+extern "C" const char* __asan_default_options() {
+  return "allocator_may_return_null=1";
+}
+#endif
+
 namespace {
 
 int g_failures = 0;

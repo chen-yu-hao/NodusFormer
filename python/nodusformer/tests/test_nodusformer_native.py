@@ -225,7 +225,7 @@ def test_nodusformer_s1_s2_presets_and_param_counts():
         's2_wide': 759_138,
         's2_wide_hybrid': 750_946,
     }
-    assert set(NODUSFORMER_PRESETS.keys()) == set(expected_benzene_np.keys())
+    assert set(NODUSFORMER_PRESETS.keys()) == set(expected_benzene_np.keys()) | {'compact'}
 
     # Ground-state benzene system preset + S1/S2 architecture presets must match exact param counts.
     bz_cfg = fc.FermiNetConfig.preset('benzene')

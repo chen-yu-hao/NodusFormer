@@ -194,6 +194,9 @@ void bind_wavefunctions(py::module_& m) {
       .def("orbitals", [](const net::FermiNetWavefunction& wf, F64Array R) {
         const std::size_t ndim = checked_coord_ndim(wf.system());
         const core::ConstMatrixView Rm = as_matrix(R, ndim);
+        if (Rm.rows() != wf.system().num_electrons()) {
+          throw std::invalid_argument("orbitals: expected R of shape [N_e, ndim]");
+        }
         std::vector<core::Tensor<double>> orbs;
         {
           py::gil_scoped_release nogil;
@@ -213,6 +216,11 @@ void bind_wavefunctions(py::module_& m) {
                        bool use_input_bias, bool use_backbone_bias, bool bias_orbitals,
                        bool rescale_inputs, bool abs_isotropic, const std::string& jastrow,
                        std::uint64_t seed, const std::string& envelope, double jastrow_alpha_init) {
+             if (num_layers < 0 || num_heads < 0 || heads_dim < 0 ||
+                 determinants < 0 || num_local_updates < 0) {
+               throw std::invalid_argument(
+                   "LapNetWavefunction integer dimensions/counts must be >= 0");
+             }
              net::LapNetConfig c;
              c.num_layers = num_layers;
              c.num_heads = num_heads;
@@ -353,6 +361,9 @@ void bind_wavefunctions(py::module_& m) {
       .def("orbitals", [](const net::NodusFormerWavefunction& wf, F64Array R) {
         const std::size_t ndim = checked_coord_ndim(wf.system());
         const core::ConstMatrixView Rm = as_matrix(R, ndim);
+        if (Rm.rows() != wf.system().num_electrons()) {
+          throw std::invalid_argument("orbitals: expected R of shape [N_e, ndim]");
+        }
         std::vector<core::Tensor<double>> orbs;
         {
           py::gil_scoped_release nogil;
@@ -427,7 +438,7 @@ void bind_wavefunctions(py::module_& m) {
            py::arg("system"), py::arg("config"), py::arg("seed") = 42)
       .def(py::init([](const SystemSpec& sys, int num_layers, int embed_dim, int num_heads, int heads_dim,
                        int qk_dim, std::vector<int> mlp_hidden_dims,
-                       std::optional<std::vector<std::size_t>> dense_steps,
+                       std::optional<std::vector<long long>> dense_steps,
                        bool use_layer_norm, int lowrank_rank, bool use_neural_pair_jastrow,
                        int pair_jastrow_ctx_dim, int pair_jastrow_hidden_dim, double pair_jastrow_scale,
                        double pair_jastrow_r0, double ee_cutoff, double en_cutoff,
@@ -437,8 +448,13 @@ void bind_wavefunctions(py::module_& m) {
                        int register_mlp_dim, int determinants, bool bias_orbitals,
                        const std::string& envelope, const std::string& jastrow,
                        bool rescale_inputs, bool zora_features, int states, std::uint64_t seed) {
-             if (max_ee_neighbors < 0 || max_en_neighbors < 0) {
-               throw std::invalid_argument("max_ee_neighbors and max_en_neighbors must be >= 0");
+             if (num_layers < 0 || embed_dim < 0 || num_heads < 0 || heads_dim < 0 ||
+                 qk_dim < 0 || lowrank_rank < 0 || pair_jastrow_ctx_dim < 0 ||
+                 pair_jastrow_hidden_dim < 0 || max_ee_neighbors < 0 || max_en_neighbors < 0 ||
+                 num_registers < 0 || register_dim < 0 || register_mlp_dim < 0 ||
+                 determinants < 0 || states < 0) {
+               throw std::invalid_argument(
+                   "FirNodusFormerWavefunction integer dimensions/counts must be >= 0");
              }
              net::FirNodusFormerConfig c;
              c.num_layers = static_cast<std::size_t>(num_layers);
@@ -446,8 +462,29 @@ void bind_wavefunctions(py::module_& m) {
              c.num_heads = static_cast<std::size_t>(num_heads);
              c.heads_dim = static_cast<std::size_t>(heads_dim);
              c.qk_dim = static_cast<std::size_t>(qk_dim);
-             c.mlp_hidden_dims.assign(mlp_hidden_dims.begin(), mlp_hidden_dims.end());
-             c.dense_steps = std::move(dense_steps);
+             c.mlp_hidden_dims.clear();
+             c.mlp_hidden_dims.reserve(mlp_hidden_dims.size());
+             for (int d : mlp_hidden_dims) {
+               if (d < 0) {
+                 throw std::invalid_argument(
+                     "FirNodusFormerWavefunction mlp_hidden_dims entries must be >= 0");
+               }
+               c.mlp_hidden_dims.push_back(static_cast<std::size_t>(d));
+             }
+             if (dense_steps.has_value()) {
+               std::vector<std::size_t> ds;
+               ds.reserve(dense_steps->size());
+               for (long long s : *dense_steps) {
+                 if (s < 0) {
+                   throw std::invalid_argument(
+                       "FirNodusFormerWavefunction dense_steps entries must be >= 0");
+                 }
+                 ds.push_back(static_cast<std::size_t>(s));
+               }
+               c.dense_steps = std::move(ds);
+             } else {
+               c.dense_steps = std::nullopt;
+             }
              c.use_layer_norm = use_layer_norm;
              c.lowrank_rank = static_cast<std::size_t>(lowrank_rank);
              c.use_neural_pair_jastrow = use_neural_pair_jastrow;
@@ -494,6 +531,9 @@ void bind_wavefunctions(py::module_& m) {
       .def("orbitals", [](const net::FirNodusFormerWavefunction& wf, F64Array R) {
         const std::size_t ndim = checked_coord_ndim(wf.system());
         const core::ConstMatrixView Rm = as_matrix(R, ndim);
+        if (Rm.rows() != wf.system().num_electrons()) {
+          throw std::invalid_argument("orbitals: expected R of shape [N_e, ndim]");
+        }
         std::vector<core::Tensor<double>> orbs;
         {
           py::gil_scoped_release nogil;

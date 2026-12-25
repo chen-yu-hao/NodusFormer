@@ -2141,7 +2141,8 @@ TrainStepStats Trainer::update_parameters(std::uint64_t step_idx, const double* 
     double c_re = 0.0, c_im = 0.0;
     vmc::clip_local_values_complex(
         el_re_.data(), el_im_.data(), B, mean_re, mean_im, oc.clip_local_energy, oc.clip_median,
-        oc.center_at_clip, false, c_re, c_im, diff_re.data(), diff_im.data(), smc_weights);
+        oc.center_at_clip, false, c_re, c_im, diff_re.data(), diff_im.data(),
+        smc_weights ? p_w.data() : nullptr);
 
     const int nthr = (opts_.num_threads > 0) ? opts_.num_threads : core::max_threads();
     std::vector<std::vector<double>> tl_g(static_cast<std::size_t>(nthr), std::vector<double>(P, 0.0));
@@ -2453,10 +2454,20 @@ TrainStepStats Trainer::step() {
   st.spin_pmove = spin_pmove;
   st.mcmc_time_ms = mcmc_ms;
   st.mcmc_width = mcmc_width();
-  mean_var(st.has_core_hole ? el_eff_re_ : el_re_, st.energy, st.variance);
-  if (wf_->is_complex()) {
-    double v_im = 0.0;
-    mean_var(el_im_, st.energy_imag, v_im);
+  if (smc_ptr != nullptr) {
+    std::vector<double> p_tmp;
+    weighted_mean_var_and_probs(st.has_core_hole ? el_eff_re_ : el_re_, smc_ptr,
+                                st.energy, st.variance, p_tmp);
+    if (wf_->is_complex()) {
+      double v_im = 0.0;
+      weighted_mean_var_and_probs(el_im_, smc_ptr, st.energy_imag, v_im, p_tmp);
+    }
+  } else {
+    mean_var(st.has_core_hole ? el_eff_re_ : el_re_, st.energy, st.variance);
+    if (wf_->is_complex()) {
+      double v_im = 0.0;
+      mean_var(el_im_, st.energy_imag, v_im);
+    }
   }
   const bool opt_bad = st.opt.nan_rolled_back || !std::isfinite(st.opt.step_norm);
   st.finite = std::isfinite(st.energy) && std::isfinite(st.variance) && !opt_bad;

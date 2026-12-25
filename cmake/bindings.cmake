@@ -95,7 +95,8 @@ if(FERMINET_BUILD_PYTHON)
   target_link_libraries(ferminet_cpp_py PRIVATE ferminet_train)
   set_target_properties(ferminet_cpp_py PROPERTIES
     OUTPUT_NAME "ferminet_cpp"
-    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python")
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python"
+    INSTALL_RPATH_USE_LINK_PATH ON)
   install(TARGETS ferminet_cpp_py LIBRARY DESTINATION .)
 
   if(FERMINET_BUILD_TESTS)

@@ -1016,6 +1016,10 @@ std::unique_ptr<SingleElectronState> NuclearSingularityWavefunction::init_single
     core::ConstMatrixView R, core::Arena& arena) const {
   auto st = std::make_unique<SingularitySingleElectronState>();
   st->base_state = base_->init_single_electron(R, arena);
+  if (!st->base_state) {
+    throw std::logic_error(
+        "NuclearSingularityWavefunction::init_single_electron: base wavefunction returned null SingleElectronState");
+  }
   st->positions = st->base_state->positions;
   st->current_psi = st->base_state->current_psi;
   if (std::isfinite(st->current_psi.log_abs)) st->current_psi.log_abs += spec_.eval_log(R);

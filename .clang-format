@@ -5,7 +5,7 @@ IndentWidth: 2
 ColumnLimit: 120
 PointerAlignment: Left
 ReferenceAlignment: Left
-SortIncludes: CaseSensitive
+SortIncludes: Never
 IncludeBlocks: Preserve
 AllowShortFunctionsOnASingleLine: Inline
 AllowShortIfStatementsOnASingleLine: Never

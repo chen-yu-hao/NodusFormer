@@ -40,16 +40,23 @@ void clip_1d_component(const double* v,
   unclipped_var_out = var_raw;
 
   if (clip_local_energy > 0.0) {
-    const double center = clip_from_median ? weighted_median(v, p, n) : v_mean;
+    double center = clip_from_median ? weighted_median(v, p, n) : v_mean;
+    if (!std::isfinite(center)) center = 0.0;
     double tv = 0.0;
+    double w_fin = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
-      tv += p[i] * std::abs(v[i] - center);
+      if (std::isfinite(v[i])) {
+        const double wi = (std::isfinite(p[i]) && p[i] > 0.0) ? p[i] : 0.0;
+        tv += wi * std::abs(v[i] - center);
+        w_fin += wi;
+      }
     }
+    if (w_fin > 0.0) tv /= w_fin;
     const double half_w = clip_local_energy * tv;
     const double lo = center - half_w;
     const double hi = center + half_w;
     for (std::size_t i = 0; i < n; ++i) {
-      v_clipped_out[i] = clamp_val(v[i], lo, hi);
+      v_clipped_out[i] = std::isnan(v[i]) ? center : clamp_val(v[i], lo, hi);
     }
   } else {
     for (std::size_t i = 0; i < n; ++i) {
@@ -70,7 +77,7 @@ void clip_1d_component(const double* v,
   }
   clipped_var_out = var_clip;
 
-  const double ref = center_at_clipped_energy ? c_mean : v_mean;
+  const double ref = (center_at_clipped_energy || !std::isfinite(v_mean)) ? c_mean : v_mean;
   for (std::size_t i = 0; i < n; ++i) {
     eps_bar_out[i] = std::sqrt(p[i]) * (v_clipped_out[i] - ref);
   }

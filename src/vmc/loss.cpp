@@ -172,7 +172,9 @@ double clip_local_values(const double* local_values,
   if (normalized_weights != nullptr) {
     for (std::size_t i = 0; i < n; ++i) {
       c_buf[i] = clamp_safe(local_values[i]);
-      clipped_mean += normalized_weights[i] * c_buf[i];
+      const double w =
+          std::isfinite(normalized_weights[i]) ? std::max(normalized_weights[i], 0.0) : 0.0;
+      clipped_mean += w * c_buf[i];
     }
   } else {
     for (std::size_t i = 0; i < n; ++i) {
@@ -182,7 +184,8 @@ double clip_local_values(const double* local_values,
     clipped_mean /= static_cast<double>(n);
   }
 
-  const double diff_center = center_at_clipped_value ? clipped_mean : mean_local_value;
+  const double diff_center =
+      (center_at_clipped_value || !std::isfinite(mean_local_value)) ? clipped_mean : mean_local_value;
   if (diff_out != nullptr) {
     for (std::size_t i = 0; i < n; ++i) {
       diff_out[i] = c_buf[i] - diff_center;
@@ -232,27 +235,48 @@ void clip_local_values_complex(const double* local_re,
 
   double tv_im = 0.0;
   if (normalized_weights != nullptr) {
-    for (std::size_t i = 0; i < n; ++i) tv_im += normalized_weights[i] * std::abs(local_im[i]);
+    double w_fin = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      if (std::isfinite(local_im[i])) {
+        const double w =
+            std::isfinite(normalized_weights[i]) ? std::max(normalized_weights[i], 0.0) : 0.0;
+        tv_im += w * std::abs(local_im[i]);
+        w_fin += w;
+      }
+    }
+    if (w_fin > 0.0) tv_im /= w_fin;
   } else {
-    for (std::size_t i = 0; i < n; ++i) tv_im += std::abs(local_im[i]);
-    tv_im /= static_cast<double>(n);
+    std::size_t n_fin = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+      if (std::isfinite(local_im[i])) {
+        tv_im += std::abs(local_im[i]);
+        ++n_fin;
+      }
+    }
+    if (n_fin > 0) tv_im /= static_cast<double>(n_fin);
   }
   const double bound = clip_scale * tv_im;
+  auto clamp_im_safe = [&](double v) {
+    return std::isnan(v) ? 0.0 : std::clamp(v, -bound, bound);
+  };
   std::vector<double> c_im(n);
   double mean_c_im = 0.0;
   if (normalized_weights != nullptr) {
     for (std::size_t i = 0; i < n; ++i) {
-      c_im[i] = std::clamp(local_im[i], -bound, bound);
-      mean_c_im += normalized_weights[i] * c_im[i];
+      c_im[i] = clamp_im_safe(local_im[i]);
+      const double w =
+          std::isfinite(normalized_weights[i]) ? std::max(normalized_weights[i], 0.0) : 0.0;
+      mean_c_im += w * c_im[i];
     }
   } else {
     for (std::size_t i = 0; i < n; ++i) {
-      c_im[i] = std::clamp(local_im[i], -bound, bound);
+      c_im[i] = clamp_im_safe(local_im[i]);
       mean_c_im += c_im[i];
     }
     mean_c_im /= static_cast<double>(n);
   }
-  diff_center_im_out = center_at_clipped_value ? mean_c_im : mean_im;
+  diff_center_im_out =
+      (center_at_clipped_value || !std::isfinite(mean_im)) ? mean_c_im : mean_im;
   if (diff_im_out != nullptr) {
     for (std::size_t i = 0; i < n; ++i) diff_im_out[i] = c_im[i] - diff_center_im_out;
   }

@@ -8,7 +8,7 @@ on:
 
 jobs:
   cpu-build-and-test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       OMP_NUM_THREADS: "2"
       OPENBLAS_NUM_THREADS: "1"
@@ -51,11 +51,11 @@ jobs:
           PYTHONPATH="$PWD/build/python:$PWD/python" pytest tests/python python -v
 
   cpu-asan-ubsan:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       OMP_NUM_THREADS: "2"
       OPENBLAS_NUM_THREADS: "1"
-      ASAN_OPTIONS: "detect_leaks=1"
+      ASAN_OPTIONS: "detect_leaks=1:allocator_may_return_null=1"
       UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
     steps:
       - name: Checkout repository
@@ -67,10 +67,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build g++ libopenblas-dev liblapack-dev
 
-      - name: Configure & build ferminet_cpp (Debug + ASan/UBSan)
+      - name: Configure & build ferminet_cpp (ASan/UBSan -O1)
         run: |
           cmake -S . -B build-asan -GNinja \
-            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_BUILD_TYPE=None \
             -DFERMINET_ENABLE_CUDA=OFF \
             -DFERMINET_BUILD_PYTHON=OFF \
             -DFERMINET_ENABLE_NATIVE_ARCH=OFF \
@@ -82,7 +82,7 @@ jobs:
           ctest --test-dir build-asan --output-on-failure
 
   cuda-compile-check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -91,27 +91,39 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build g++ libopenblas-dev liblapack-dev
+            cmake ninja-build g++ libopenblas-dev liblapack-dev curl ca-certificates
 
-      - name: Set up CUDA Toolkit
-        uses: Jimver/cuda-toolkit@v0.2.21
-        with:
-          cuda: "12.4.1"
-          method: "network"
-          sub-packages: '["cuda-nvcc", "cuda-cudart-dev", "libcublas-dev", "libcusolver-dev", "libcurand-dev"]'
+      - name: Set up CUDA Toolkit 12.6
+        run: |
+          curl -fsSL -o cuda-keyring_1.1-1_all.deb \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          rm -f cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-12-6 \
+            cuda-cudart-dev-12-6 \
+            cuda-cccl-12-6 \
+            libcublas-dev-12-6 \
+            libcusolver-dev-12-6 \
+            libcurand-dev-12-6
 
       - name: Configure & build CUDA targets with launch checks
+        env:
+          CUDA_HOME: /usr/local/cuda-12.6
         run: |
           cmake -S . -B build-cuda -GNinja \
             -DCMAKE_BUILD_TYPE=Release \
             -DFERMINET_ENABLE_CUDA=ON \
             -DFERMINET_CUDA_LAUNCH_CHECK=ON \
             -DFERMINET_ENABLE_NATIVE_ARCH=OFF \
-            -DFERMINET_BUILD_PYTHON=OFF
+            -DFERMINET_BUILD_PYTHON=OFF \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.6/bin/nvcc \
+            -DCMAKE_CUDA_ARCHITECTURES="80;89"
           cmake --build build-cuda -j"$(nproc)"
 
   lint:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -125,8 +137,7 @@ jobs:
 
       - name: Install clang-format
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-format
+          python -m pip install --upgrade pip "clang-format==19.*"
 
       - name: Python bytecode compile check
         run: |

@@ -860,6 +860,10 @@ NonlocalECPTable::NonlocalECPTable(const SystemSpec& sys,
       }
     }
     if (l_max < 0) continue;
+    if (l_max >= 16) {
+      throw std::invalid_argument(
+          "NonlocalECPTable: l_max >= 16 exceeds fixed channel capacity");
+    }
 
     AtomChannelEntry ace;
     ace.atom_idx = ia;
