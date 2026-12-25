@@ -4793,6 +4793,94 @@ void GpuTrainer<T>::step_finalize_and_log_phase(StepPhaseContext& sctx) {
         const auto mplan = nf->mitosis_dead_dets(ctx_, cfg_.optim.det_mitosis_min_prob, cfg_.optim.det_mitosis_noise,
                                                  cfg_.optim.det_mitosis_max_per_event, m_seed);
         if (mplan.applied) {
+          auto transport_mitosis_kfac_curv = [&](opt::GpuKfacOptimizer<T>& curv) -> std::vector<std::size_t> {
+            std::vector<std::size_t> affected_kron;
+            const auto& nlay = nf->layout();
+            const auto& ncfg = nf->config();
+            const auto& nblks = nf->param_blocks();
+            const std::size_t K_det = ncfg.determinants;
+            const std::size_t ne = sys_.num_electrons();
+            const std::size_t rank = ncfg.lowrank_rank;
+            if (K_det < 2 || ne == 0 || mplan.parents.size() != mplan.children.size()) {
+              return affected_kron;
+            }
+
+            auto record_kron = [&](std::size_t blk_idx) {
+              if (std::find(affected_kron.begin(), affected_kron.end(), blk_idx) == affected_kron.end()) {
+                affected_kron.push_back(blk_idx);
+              }
+            };
+
+            auto apply_env_curv = [&](const net::EnvelopeSpec& spec, std::size_t M, std::size_t kp, std::size_t kd) {
+              if (spec.stage != net::EnvelopeApplyStage::kPreDeterminant || M == 0 ||
+                  spec.cfg.kind == net::EnvelopeKind::kNull) {
+                return;
+              }
+              const std::size_t D_out = K_det * M;
+              for (const auto& cm : spec.channels) {
+                if (cm.out_dim != D_out)
+                  continue;
+                auto handle_blk = [&](std::size_t blk_idx) {
+                  if (blk_idx >= nblks.size())
+                    return;
+                  const auto& bm = nblks[blk_idx];
+                  if (bm.size == 0 || (bm.size % D_out) != 0)
+                    return;
+                  if (bm.kfac_type == ParamBlockType::Diagonal || bm.kfac_type == ParamBlockType::ScaleShiftDiagonal) {
+                    curv.copy_diag_block_det_cols(ctx_, blk_idx, bm.size / D_out, K_det, M, kp, kd);
+                  } else if (bm.kfac_type == ParamBlockType::DenseKronecker ||
+                             bm.kfac_type == ParamBlockType::RepeatedDenseKronecker ||
+                             bm.kfac_type == ParamBlockType::QmcBlockedDense) {
+                    curv.copy_kron_g_det_cols(ctx_, blk_idx, K_det, M, kp, kd);
+                    record_kron(blk_idx);
+                  }
+                };
+                if (spec.cfg.kind == net::EnvelopeKind::kBottleneck) {
+                  handle_blk(cm.blk_w);
+                } else if (spec.cfg.kind == net::EnvelopeKind::kPbcMultiwave) {
+                  handle_blk(cm.blk_sigma);
+                } else {
+                  handle_blk(cm.blk_pi);
+                  handle_blk(cm.blk_sigma);
+                }
+              }
+            };
+
+            for (std::size_t pi = 0; pi < mplan.parents.size(); ++pi) {
+              const std::size_t kp = mplan.parents[pi];
+              const std::size_t kd = mplan.children[pi];
+              if (kp >= K_det || kd >= K_det || kp == kd)
+                continue;
+
+              apply_env_curv(nlay.env_1e_spec, ne, kp, kd);
+              if (rank > 0) {
+                apply_env_curv(nlay.env_lr_spec, rank, kp, kd);
+              }
+              for (const auto& o1 : nlay.orbital_1e) {
+                curv.copy_kron_g_det_cols(ctx_, o1.blk_idx, K_det, ne, kp, kd);
+                record_kron(o1.blk_idx);
+              }
+              if (rank > 0) {
+                for (const auto& olr : nlay.orbital_lr) {
+                  curv.copy_kron_g_det_cols(ctx_, olr.blk_idx, K_det, rank, kp, kd);
+                  record_kron(olr.blk_idx);
+                }
+                if (!nlay.lowrank_v_kronecker) {
+                  curv.copy_diag_block_det_cols(ctx_, nlay.blk_lowrank_v, /*rows=*/1, K_det, rank * ne, kp, kd);
+                } else if (nlay.blk_lowrank_v_kron.size() == K_det) {
+                  curv.copy_kron_block_factors(ctx_, nlay.blk_lowrank_v_kron[kp], nlay.blk_lowrank_v_kron[kd]);
+                  record_kron(nlay.blk_lowrank_v_kron[kd]);
+                }
+              }
+              if (nlay.has_det_weights) {
+                curv.copy_diag_block_det_cols(ctx_, nlay.blk_det_log_weights, /*rows=*/1, K_det,
+                                              /*cols_per_det=*/1, kp, kd);
+              }
+            }
+            ctx_.synchronize();
+            return affected_kron;
+          };
+
           if (ekspring_) {
             if (ekspring_->d_velocity() != nullptr) {
               nf->apply_det_mitosis_to_buffer(ctx_, ekspring_->d_velocity(), mplan, /*mode=*/2);
@@ -4811,9 +4899,15 @@ void GpuTrainer<T>::step_finalize_and_log_phase(StepPhaseContext& sctx) {
             if (ekspring_->d_ekfac_diag_ema() != nullptr) {
               nf->apply_det_mitosis_to_buffer_f64(ctx_, ekspring_->d_ekfac_diag_ema(), mplan, /*mode=*/3);
             }
-            ekspring_->curvature().invalidate_eigenbases();
-            ekspring_->flush_history();
-            ekspring_->flush_ring();
+            const bool had_curv = ekspring_->curvature().has_curvature();
+            const auto affected_kron = transport_mitosis_kfac_curv(ekspring_->curvature());
+            if (had_curv) {
+              ekspring_->refresh_eigenbases_and_reset_kron_blocks(ctx_, affected_kron);
+            } else {
+              ekspring_->curvature().invalidate_eigenbases();
+              ekspring_->flush_history();
+              ekspring_->flush_ring();
+            }
           } else if (kspring_) {
             if (kspring_->d_velocity() != nullptr) {
               nf->apply_det_mitosis_to_buffer(ctx_, kspring_->d_velocity(), mplan, /*mode=*/2);
@@ -4821,12 +4915,30 @@ void GpuTrainer<T>::step_finalize_and_log_phase(StepPhaseContext& sctx) {
             if (kspring_->d_anchor_params() != nullptr) {
               nf->apply_det_mitosis_to_buffer(ctx_, kspring_->d_anchor_params(), mplan, /*mode=*/1);
             }
-            kspring_->curvature().invalidate_eigenbases();
+            const bool had_inv = kspring_->curvature().inverses_ready();
+            const bool had_eig = kspring_->curvature().eigenbases_ready();
+            const bool had_curv = kspring_->curvature().has_curvature();
+            (void)transport_mitosis_kfac_curv(kspring_->curvature());
+            if (had_inv || had_curv) {
+              kspring_->curvature().update_inverses(ctx_, kspring_->curvature().last_identity_weight());
+            }
+            if (had_eig) {
+              kspring_->curvature().update_eigenbases(ctx_);
+            }
           } else if (kfac_) {
             if (kfac_->d_velocity() != nullptr) {
               nf->apply_det_mitosis_to_buffer(ctx_, kfac_->d_velocity(), mplan, /*mode=*/2);
             }
-            kfac_->invalidate_eigenbases();
+            const bool had_inv = kfac_->inverses_ready();
+            const bool had_eig = kfac_->eigenbases_ready();
+            const bool had_curv = kfac_->has_curvature();
+            (void)transport_mitosis_kfac_curv(*kfac_);
+            if (had_inv || had_curv) {
+              kfac_->update_inverses(ctx_, kfac_->last_identity_weight());
+            }
+            if (had_eig) {
+              kfac_->update_eigenbases(ctx_);
+            }
           } else if (spring_) {
             if (spring_->d_velocity() != nullptr) {
               nf->apply_det_mitosis_to_buffer(ctx_, spring_->d_velocity(), mplan, /*mode=*/2);
