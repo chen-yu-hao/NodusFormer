@@ -726,7 +726,7 @@ inline void launch_fused_rmsnorm_g0_tanh_vjp(CudaContext& ctx,
 }
 
 // Vectorized 128-bit in-place `tanh(z + bias)` & `dz *= (1 - y^2)` kernels.
-__global__ __launch_bounds__(256) inline void valgrad_tanh_bias_f32x4_kernel(
+static __global__ __launch_bounds__(256) void valgrad_tanh_bias_f32x4_kernel(
     float* __restrict__ z,
     const float* __restrict__ bias,
     std::size_t rows,
@@ -743,7 +743,7 @@ __global__ __launch_bounds__(256) inline void valgrad_tanh_bias_f32x4_kernel(
   reinterpret_cast<float4*>(z)[idx] = v;
 }
 
-__global__ __launch_bounds__(256) inline void valgrad_tanh_bias_f64x2_kernel(
+static __global__ __launch_bounds__(256) void valgrad_tanh_bias_f64x2_kernel(
     double* __restrict__ z,
     const double* __restrict__ bias,
     std::size_t rows,
@@ -758,7 +758,7 @@ __global__ __launch_bounds__(256) inline void valgrad_tanh_bias_f64x2_kernel(
   reinterpret_cast<double2*>(z)[idx] = v;
 }
 
-__global__ __launch_bounds__(256) inline void valgrad_tanh_vjp_f32x4_kernel(
+static __global__ __launch_bounds__(256) void valgrad_tanh_vjp_f32x4_kernel(
     const float* __restrict__ y,
     float* __restrict__ dz,
     std::size_t n4) {
@@ -773,7 +773,7 @@ __global__ __launch_bounds__(256) inline void valgrad_tanh_vjp_f32x4_kernel(
   reinterpret_cast<float4*>(dz)[idx] = dv;
 }
 
-__global__ __launch_bounds__(256) inline void valgrad_tanh_vjp_f64x2_kernel(
+static __global__ __launch_bounds__(256) void valgrad_tanh_vjp_f64x2_kernel(
     const double* __restrict__ y,
     double* __restrict__ dz,
     std::size_t n2) {

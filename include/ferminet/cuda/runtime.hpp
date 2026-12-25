@@ -121,6 +121,20 @@ class CudaContext {
   mutable std::recursive_mutex mu_;
 };
 
+/// RAII guard that locks `ctx.mutex()` and binds the calling thread to `ctx.device_id()`.
+class ScopedCudaContextLock {
+ public:
+  explicit ScopedCudaContextLock(const CudaContext& ctx) : lock_(ctx.mutex()) {
+    ctx.bind_device();
+  }
+
+  ScopedCudaContextLock(const ScopedCudaContextLock&) = delete;
+  ScopedCudaContextLock& operator=(const ScopedCudaContextLock&) = delete;
+
+ private:
+  std::lock_guard<std::recursive_mutex> lock_;
+};
+
 /// RAII guard that temporarily switches `ctx` to `mode` if different.
 class ScopedMatmulPrecision {
  public:

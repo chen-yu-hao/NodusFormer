@@ -2159,6 +2159,7 @@ GpuBasisAnchoredAuxData GpuBasisAnchoredEvaluator<T>::evaluate(
         FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
+    if (d_live_w != nullptr) ctx.synchronize();
     aux.symm_loss = symm_loss;
   }
 
@@ -2174,6 +2175,7 @@ GpuBasisAnchoredAuxData GpuBasisAnchoredEvaluator<T>::evaluate(
       wf.eval_param_grad_batch(ctx, n_symm * B, d_R_rot, d_rot_w, d_rot_grad, nullptr, nullptr);
       blas::axpy<T>(ctx, P, T(1), d_rot_grad, d_grad_params_out);
     }
+    ctx.synchronize();
   }
 
   return aux;
@@ -2444,6 +2446,7 @@ vmc::MaxMinAuxData GpuMaxMinEvaluator<T>::evaluate(CudaContext& ctx,
     FERMINET_CUDA_CHECK(
         cudaMemcpyAsync(d_w, h_w.data(), B * sizeof(T), cudaMemcpyHostToDevice, ctx.stream()));
     wf.eval_param_grad_batch(ctx, B, d_R_b_x_d, d_w, d_grad_params_out, nullptr, kfac_stats);
+    ctx.synchronize();
   }
   return aux;
 }
@@ -3410,7 +3413,10 @@ GpuEnergyOverlapAuxData GpuEnergyOverlapEvaluator<T>::evaluate(
   aux.loss = weighted_e + aux.penalty_loss;
   aux.weighted_clipped_energy = weighted_e;
 
-  if (d_grad_params_out == nullptr && kfac_stats == nullptr) return aux;
+  if (d_grad_params_out == nullptr && kfac_stats == nullptr) {
+    ctx.synchronize();
+    return aux;
+  }
 
   core::Tensor<double> energy_diff({B, S}, true);
   if (cfg_.clip_local_energy > 0.0) {
@@ -3457,11 +3463,13 @@ GpuEnergyOverlapAuxData GpuEnergyOverlapEvaluator<T>::evaluate(
   if (d_grad_params_out != nullptr && P > 0) {
     FERMINET_CUDA_CHECK(cudaMemsetAsync(d_grad_params_out, 0, P * sizeof(T), ctx.stream()));
   }
-  T* d_w_j = ctx.arena().alloc<T>(B);
+  T* d_w_j = ctx.arena().alloc<T>(S * B);
   T* d_tmp_g = (d_grad_params_out != nullptr && P > 0) ? ctx.arena().alloc<T>(P) : nullptr;
-  std::vector<T> h_wj(B);
+  std::vector<T> h_wj(S * B);
 
   for (std::size_t j = 0; j < S; ++j) {
+    T* h_wj_cur = h_wj.data() + j * B;
+    T* d_wj_cur = d_w_j + j * B;
     for (std::size_t b = 0; b < B; ++b) {
       double ov_j = 0.0;
       for (std::size_t i = 0; i < j; ++i) {
@@ -3470,13 +3478,13 @@ GpuEnergyOverlapAuxData GpuEnergyOverlapEvaluator<T>::evaluate(
         ov_j += 2.0 * factor_ij * ov_diff_mat(b, j, i);
       }
       const double tang = w_arr[j] * energy_diff(b, j) + cfg_.overlap_penalty * ov_j;
-      h_wj[b] = static_cast<T>(inv_b * tang);
+      h_wj_cur[b] = static_cast<T>(inv_b * tang);
     }
     FERMINET_CUDA_CHECK(
-        cudaMemcpyAsync(d_w_j, h_wj.data(), B * sizeof(T), cudaMemcpyHostToDevice, ctx.stream()));
+        cudaMemcpyAsync(d_wj_cur, h_wj_cur, B * sizeof(T), cudaMemcpyHostToDevice, ctx.stream()));
 
     typename GpuWavefunction<T>::ScopedActiveState guard(base_wf, j);
-    base_wf.eval_param_grad_batch(ctx, B, d_R_reps + j * B * D1, d_w_j, d_tmp_g, nullptr,
+    base_wf.eval_param_grad_batch(ctx, B, d_R_reps + j * B * D1, d_wj_cur, d_tmp_g, nullptr,
                                   (j == 0) ? kfac_stats : nullptr);
     if (d_tmp_g != nullptr) blas::axpy<T>(ctx, P, T(1), d_tmp_g, d_grad_params_out);
   }

@@ -7733,7 +7733,7 @@ __global__ void sparse_dense_add_jet_tm_kernel(std::size_t B_c,
 }
 
 // Head-Major (`[B_c, ne, H, n_pl, qk_dim]`) sparse-to-dense 5-plane addition:
-__global__ inline void sparse_dense_add_jet_hm_fp32_kernel(std::size_t B_c,
+static __global__ void sparse_dense_add_jet_hm_fp32_kernel(std::size_t B_c,
                                                     std::size_t ne,
                                                     std::size_t H,
                                                     std::size_t qk_dim,
@@ -12202,7 +12202,7 @@ __device__ __forceinline__ void ldmatrix_x2(uint32_t& r0, uint32_t& r1, const vo
 
 // --- Weight & Activation Quantizers (NaN/Inf-safe) ---
 
-__global__ __launch_bounds__(128) inline void split_weights_3xfp16_kernel(
+static __global__ __launch_bounds__(128) void split_weights_3xfp16_kernel(
     int K,
     int K_pad,
     int N,
@@ -12241,7 +12241,7 @@ __global__ __launch_bounds__(128) inline void split_weights_3xfp16_kernel(
   }
 }
 
-__global__ __launch_bounds__(256) inline void split_activations_3xfp16_kernel(
+static __global__ __launch_bounds__(256) void split_activations_3xfp16_kernel(
     std::size_t M,
     int K,
     int K_pad,
@@ -12280,7 +12280,7 @@ __global__ __launch_bounds__(256) inline void split_activations_3xfp16_kernel(
   }
 }
 
-__global__ __launch_bounds__(256) inline void split_activations_3xfp16_c256_kernel(
+static __global__ __launch_bounds__(256) void split_activations_3xfp16_c256_kernel(
     std::size_t M,
     const float* __restrict__ A,
     __half* __restrict__ A_hi,
@@ -12320,7 +12320,7 @@ __global__ __launch_bounds__(256) inline void split_activations_3xfp16_c256_kern
   *reinterpret_cast<int4*>(A_lo + row * 256 + lane * 8) = *reinterpret_cast<const int4*>(ll);
 }
 
-__global__ __launch_bounds__(128) inline void preencode_b_t_ozaki_kernel(
+static __global__ __launch_bounds__(128) void preencode_b_t_ozaki_kernel(
     int K,
     int K_pad,
     int N,
@@ -12358,7 +12358,7 @@ __global__ __launch_bounds__(128) inline void preencode_b_t_ozaki_kernel(
   }
 }
 
-__global__ __launch_bounds__(128) inline void encode_a_ozaki_kernel(
+static __global__ __launch_bounds__(128) void encode_a_ozaki_kernel(
     std::size_t M,
     int K,
     int K_pad,
@@ -12397,7 +12397,7 @@ __global__ __launch_bounds__(128) inline void encode_a_ozaki_kernel(
   }
 }
 
-__global__ __launch_bounds__(128) inline void encode_a_ozaki_c256_kernel(
+static __global__ __launch_bounds__(128) void encode_a_ozaki_c256_kernel(
     std::size_t M,
     const double* __restrict__ A,
     int8_t* __restrict__ A_mod,
@@ -12642,7 +12642,7 @@ __global__ __launch_bounds__(256, 2) void gemm_3xfp16_sm80_64x128_kernel(
 #endif
 }
 
-__global__ __launch_bounds__(512, 1) inline void gemm_ozaki_sm80_64x128_kernel(
+static __global__ __launch_bounds__(512, 1) void gemm_ozaki_sm80_64x128_kernel(
     std::size_t M,
     int N,
     int K_pad,
@@ -14177,7 +14177,7 @@ __global__ __launch_bounds__(512, 1) void fused_waa_tanh_rmsnorm_3xfp16_v2_kerne
 
 // Fused `W_o` 3x-FP16 TC GEMM (`64x256`, 3-stage `cp.async`) + residual `a_tm += O @ W_o` +
 // direct `3x-FP16` re-encode `(A_hi, A_lo, scA)` for `W_aa` in ONE DRAM pass (safe in-place when `A == O`)!
-__global__ __launch_bounds__(512, 1) inline void gemm_3xfp16_sm80_64x256_add_encode_c256_kernel(
+static __global__ __launch_bounds__(512, 1) void gemm_3xfp16_sm80_64x256_add_encode_c256_kernel(
     std::size_t B_c,
     std::size_t ne,
     std::size_t ns0,
@@ -14906,7 +14906,7 @@ __global__ __launch_bounds__(128) void finalize_lap_c256_kernel(
   }
 }
 
-__global__ __launch_bounds__(128) inline void pack_y_val_lap_spin_kernel(
+static __global__ __launch_bounds__(128) void pack_y_val_lap_spin_kernel(
     std::size_t B_c,
     std::size_t ne,
     std::size_t ns,
@@ -14926,7 +14926,7 @@ __global__ __launch_bounds__(128) inline void pack_y_val_lap_spin_kernel(
   *reinterpret_cast<float2*>(y_ch_out + row * 256 + tid * 2) = v;
 }
 
-__global__ __launch_bounds__(128) inline void scatter_p_val_lap_spin_kernel(
+static __global__ __launch_bounds__(128) void scatter_p_val_lap_spin_kernel(
     std::size_t B_c,
     std::size_t D,
     std::size_t ns,
@@ -14950,7 +14950,7 @@ __global__ __launch_bounds__(128) inline void scatter_p_val_lap_spin_kernel(
   }
 }
 
-__global__ __launch_bounds__(128) inline void scatter_q_val_lap_kernel(
+static __global__ __launch_bounds__(128) void scatter_q_val_lap_kernel(
     std::size_t bn,
     std::size_t D,
     const float* __restrict__ q_vl,  // [2 * bn, 32]
@@ -17186,7 +17186,7 @@ inline void launch_dense_v_scores(CudaContext& ctx,
 // Zero-Transpose Fused FP32 `c256` Dense-V Engine (`ne <= 32, H * hd == 256`):
 // Eliminates `V_hm`, `S_V_hm`, `dense_v_sparse_add_to_hm`, and cuBLAS `S @ V_hm`!
 // =============================================================================
-__global__ __launch_bounds__(256) inline void dense_v_tm_val_lap_add_c256_kernel(
+static __global__ __launch_bounds__(256) void dense_v_tm_val_lap_add_c256_kernel(
     std::size_t B_c,
     std::size_t ne,
     const float* __restrict__ v_a_tm,
@@ -17211,7 +17211,7 @@ __global__ __launch_bounds__(256) inline void dense_v_tm_val_lap_add_c256_kernel
   if (saved_v_val != nullptr) saved_v_val[tok * 256 + c] = vv;
 }
 
-__global__ __launch_bounds__(256) inline void dense_v_tm_val_base_c256_kernel(
+static __global__ __launch_bounds__(256) void dense_v_tm_val_base_c256_kernel(
     std::size_t B_c,
     std::size_t ne,
     std::size_t H,
@@ -17591,7 +17591,7 @@ __global__ __launch_bounds__(256) void dense_v_fused_sv_grad_encode_c256_kernel(
   }
 }
 
-__global__ __launch_bounds__(256) inline void dense_v_tm_val_lap_finish_c256_kernel(
+static __global__ __launch_bounds__(256) void dense_v_tm_val_lap_finish_c256_kernel(
     std::size_t B_c,
     std::size_t ne,
     const float* __restrict__ add_vl,  // [2 * bn, 256]: [val; lap]

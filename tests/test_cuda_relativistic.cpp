@@ -878,7 +878,7 @@ void test_zora_so_large_ne_130_parity(cuda::CudaContext& ctx) {
 }  // namespace
 
 int main() {
-  if (cuda::device_count() == 0) {
+  if (cuda::device_count() <= 0) {
     std::printf("No CUDA devices visible; skipping test_cuda_relativistic.\n");
     return 0;
   }

@@ -3086,6 +3086,7 @@ void GpuSpringOptimizer<T>::upload_state(CudaContext& ctx,
       d_anchor_params_.upload(host_state.anchor_params.data(), host_state.anchor_params.size(),
                               ctx.stream());
     }
+    ctx.synchronize();
   } else {
     std::vector<float> tmp(P);
     for (std::size_t j = 0; j < P; ++j) tmp[j] = static_cast<float>(host_state.phi[j]);

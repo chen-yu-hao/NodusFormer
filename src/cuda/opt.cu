@@ -131,8 +131,10 @@ void invert_psd_scaled_fp64_on_gpu(CudaContext& ctx,
     FERMINET_CUDA_CHECK(
         cudaMemcpyAsync(&h_m, d_M_f64, sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
     ctx.synchronize();
-    const T v = static_cast<T>(scale_out / std::max(h_m, 1.0e-30));
-    d_inv_out.upload(&v, 1, ctx.stream());
+    T* stg = ctx.staging_ptr<T>(1);
+    stg[0] = static_cast<T>(scale_out / std::max(h_m, 1.0e-30));
+    d_inv_out.upload(stg, 1, ctx.stream());
+    ctx.synchronize();
     return;
   }
 

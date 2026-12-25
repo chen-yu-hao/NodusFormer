@@ -354,6 +354,7 @@ void GpuTrainer<T>::update_fde(const ham::FDEPotentialSpec& spec) {
   spec.validate();
   fde_spec_ = spec;
   if (initialized_) {
+    ctx_.bind_device();
     if (cpu_ham_) cpu_ham_->update_fde(spec);
     if (ham_) ham_->update_fde(ctx_, spec);
   }
@@ -1412,6 +1413,7 @@ void GpuTrainer<T>::init_walkers() {
 
 template <typename T>
 void GpuTrainer<T>::initialize() {
+  ctx_.bind_device();
   if (initialized_) return;
   cfg_.validate();
   build_system_and_hamiltonian();
@@ -1428,6 +1430,15 @@ void GpuTrainer<T>::initialize() {
     if (lower(cfg_.mcmc.kernel) == "legacy") {
       throw std::invalid_argument(
           "GpuTrainer::initialize: smc.enabled requires a modern MCMC kernel (not legacy)");
+    }
+    const bool has_excited_eval =
+        (cfg_.optim.objective == "vmc_overlap") || cfg_.optim.basis_anchor.enabled ||
+        cfg_.optim.maxmin_anchor.enabled || cfg_.optim.symmetry.enabled ||
+        explicit_symm_cfg_.has_value();
+    if (cfg_.system.states >= 2 || has_excited_eval) {
+      throw std::invalid_argument(
+          "GpuTrainer::initialize: smc.enabled is incompatible with multi-state (system.states >= 2) "
+          "and GPU excited-state evaluators (vmc_overlap, basis_anchor, maxmin_anchor, symmetry)");
     }
   }
   build_symmetry_and_observables();
@@ -3388,14 +3399,20 @@ void GpuTrainer<T>::step_standard_energy_clip_and_opt_phase(StepPhaseContext& sc
     // Exact Born / Off-Policy Importance Weighting & Early-Stop Rollback Gate:
     bool use_is_weights = false;
     if (inner_m == 0) {
-      if (K_inner > 1) {
+      if (K_inner > 1 || (sctx.smc_weights_active && need_landscape_log_abs)) {
         if (d_op_log_abs0_.size() < B) d_op_log_abs0_.resize(B, false, ctx_.stream());
-        FERMINET_CUDA_CHECK(cudaMemcpyAsync(
-            d_op_log_abs0_.data(), d_log_abs_.data(), B * sizeof(T),
-            cudaMemcpyDeviceToDevice, ctx_.stream()));
+        if (sctx.smc_weights_active) {
+          detail::cast_f64_to_t_cuda<T>(
+              ctx_, B, sampler_state_.d_log_psi_prev.data(), d_op_log_abs0_.data());
+        } else {
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+              d_op_log_abs0_.data(), d_log_abs_.data(), B * sizeof(T),
+              cudaMemcpyDeviceToDevice, ctx_.stream()));
+        }
       }
       if (need_landscape_log_abs) {
-        sctx.ema_sampling_log_abs = (K_inner > 1) ? d_op_log_abs0_.data() : d_log_abs_.data();
+        sctx.ema_sampling_log_abs =
+            (K_inner > 1 || sctx.smc_weights_active) ? d_op_log_abs0_.data() : d_log_abs_.data();
       }
       if (sctx.pt_active_this_step) {
         if (d_is_weights_.size() < B) d_is_weights_.resize(B, false, ctx_.stream());
@@ -3444,6 +3461,19 @@ void GpuTrainer<T>::step_standard_energy_clip_and_opt_phase(StepPhaseContext& sc
               d_is_base_weights_f64_.data(), d_is_weights_f64_.data(), B * sizeof(double),
               cudaMemcpyDeviceToDevice, ctx_.stream()));
         }
+      } else if (sctx.smc_weights_active) {
+        base_ess_norm = sctx.ess_ratio;
+        landscape_telemetry_.last_is_ess_norm = sctx.ess_ratio;
+        if (K_inner > 1 && B > 0) {
+          if (d_is_base_weights_f64_.size() < B) {
+            d_is_base_weights_f64_.resize(B, false, ctx_.stream());
+          }
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+              d_is_base_weights_f64_.data(), d_smc_weights_f64_.data(), B * sizeof(double),
+              cudaMemcpyDeviceToDevice, ctx_.stream()));
+          blas::scal<double>(ctx_, B, 1.0 / static_cast<double>(B),
+                             d_is_base_weights_f64_.data());
+        }
       } else if (!sctx.lifecycle_active && sctx.in_anneal_window) {
         // Skip IS weights at exact alpha=2.0 (ESS_norm == 1.0), but keep the ESS controller
         // active so sctx.alpha_t does not latch permanently at 2.0 during t_ < T_anneal:
@@ -3463,7 +3493,9 @@ void GpuTrainer<T>::step_standard_energy_clip_and_opt_phase(StepPhaseContext& sc
               : detail::compute_off_policy_weights_cuda<T>(
                     ctx_, B, d_log_abs_.data(), d_op_log_abs0_.data(), d_opt_energy, sctx.alpha_t,
                     lcfg.off_policy_logr_clip, lcfg.logw_clip,
-                    sctx.tempered_active_this_step ? d_is_base_weights_f64_.data() : nullptr,
+                    (sctx.tempered_active_this_step || sctx.smc_weights_active)
+                        ? d_is_base_weights_f64_.data()
+                        : nullptr,
                     base_ess_norm, d_is_weights_.data(), d_is_weights_f64_.data());
       total_energy_ms += ms_since(t_e0);
 
@@ -5124,6 +5156,7 @@ std::vector<train::TrainStepStats> GpuTrainer<T>::run(
 
 template <typename T>
 GpuDetDiagnostics GpuTrainer<T>::det_diagnostics() {
+  ctx_.bind_device();
   if (auto* nf = dynamic_cast<const GpuNodusFormer<T>*>(base_wf_.get())) {
     return nf->det_diagnostics(ctx_);
   }
@@ -6047,6 +6080,7 @@ core::Tensor<double> GpuTrainer<T>::download_walkers() {
 
 template <typename T>
 void GpuTrainer<T>::upload_walkers(const double* h_walkers_b_x_d, std::size_t count) {
+  ctx_.bind_device();
   const std::size_t expected = cfg_.batch_size * sample_coord_dim_;
   if (count != expected) {
     throw std::invalid_argument("GpuTrainer::upload_walkers size mismatch");
@@ -6078,6 +6112,7 @@ core::Tensor<double> GpuTrainer<T>::download_spins() {
 
 template <typename T>
 void GpuTrainer<T>::upload_spins(const double* h_spins_b_x_ne, std::size_t count) {
+  ctx_.bind_device();
   const std::size_t B = cfg_.batch_size;
   const std::size_t ne = sys_.num_electrons();
   if (count != B * ne) {
@@ -6112,6 +6147,7 @@ template <typename T>
 void GpuTrainer<T>::sync_ema_params_to_host() const noexcept {
   if (!ema_initialized_ || !ema_host_dirty_ || d_ema_params_.empty()) return;
   try {
+    ctx_.bind_device();
     ema_params_.resize(d_ema_params_.size());
     if (cudaMemcpyAsync(ema_params_.data(), d_ema_params_.data(),
                         d_ema_params_.size() * sizeof(double), cudaMemcpyDeviceToHost,
@@ -6301,6 +6337,7 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
   if (!wf_) {
     throw std::logic_error("restore_checkpoint requires an initialized GpuTrainer");
   }
+  ctx_.bind_device();
   const ferminet::opt::RestoreOutcome r =
       ferminet::opt::load_checkpoint_npz(npz_path, cfg_.batch_size, opt_type_, wf_->num_params(),
                                          lower(cfg_.mcmc.kernel));
