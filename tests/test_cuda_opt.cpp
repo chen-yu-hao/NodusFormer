@@ -4853,6 +4853,271 @@ void test_p1_2a_concurrent_ozaki_fp64_accuracy(CudaContext& ctx) {
   std::printf("[PASS] P1.2a Concurrent 4-thread Ozaki FP64 Gram accuracy (max rel/abs diff = %.3e < 1e-12)\n", max_err);
 }
 
+void test_det_mitosis_curvature_transport_gpu(CudaContext& ctx) {
+  // Layout with K=3 determinants, M=2 cols/det (D_out = 6):
+  //   blk 0: Diagonal `det_log_weights` `[3]` (off 0, sz 3)
+  //   blk 1: Diagonal `env_pi` `[2, 6]` (off 3, sz 12)
+  //   blk 2: QmcBlockedDense `env_full_sigma` `[3, 3, 2, 6]` (`n_atoms=2`, `d_a=3`, `d_g=18`, off 15, sz 108)
+  //   blk 3: RepeatedDenseKronecker `backbone_mlp` `[4, 3]` (unaffected backbone, off 123, sz 12)
+  //   blk 4: RepeatedDenseKronecker `orbital_1e` `[4, 6]` WITH non-adjacent folded bias (bias_off 135, w_off 141, sz
+  //   30) blk 5..7: 3 per-det RepeatedDenseKronecker `lowrank_v/{0,1,2}` `[3, 2]` (off 165, 171, 177, sz 6 each)
+  constexpr std::size_t K = 3;
+  constexpr std::size_t M = 2;
+  constexpr std::size_t kp = 0;
+  constexpr std::size_t kd = 2;
+
+  std::vector<ParamBlockMeta> blks(8);
+  blks[0].name = "det_log_weights";
+  blks[0].offset = 0;
+  blks[0].size = 3;
+  blks[0].kfac_type = ParamBlockType::Diagonal;
+  blks[0].shape = {3};
+
+  blks[1].name = "env_pi";
+  blks[1].offset = 3;
+  blks[1].size = 12;
+  blks[1].kfac_type = ParamBlockType::Diagonal;
+  blks[1].shape = {2, 6};
+
+  blks[2].name = "env_full_sigma";
+  blks[2].offset = 15;
+  blks[2].size = 108;
+  blks[2].in_dim = 3;
+  blks[2].out_dim = 18;
+  blks[2].repeat_count = 2;  // n_atoms = 2
+  blks[2].kfac_type = ParamBlockType::QmcBlockedDense;
+  blks[2].shape = {3, 3, 2, 6};
+
+  blks[3].name = "backbone_mlp";
+  blks[3].offset = 123;
+  blks[3].size = 12;
+  blks[3].in_dim = 4;
+  blks[3].out_dim = 3;
+  blks[3].repeat_count = 2;
+  blks[3].kfac_type = ParamBlockType::RepeatedDenseKronecker;
+  blks[3].shape = {4, 3};
+
+  blks[4].name = "orbital_1e/0";
+  blks[4].bias_offset = 135;
+  blks[4].offset = 141;
+  blks[4].size = 30;
+  blks[4].in_dim = 4;
+  blks[4].out_dim = 6;
+  blks[4].repeat_count = 2;
+  blks[4].has_bias = true;
+  blks[4].kfac_type = ParamBlockType::RepeatedDenseKronecker;
+  blks[4].shape = {4, 6};
+
+  for (std::size_t k = 0; k < K; ++k) {
+    blks[5 + k].name = "lowrank_v/" + std::to_string(k);
+    blks[5 + k].offset = 165 + k * 6;
+    blks[5 + k].size = 6;
+    blks[5 + k].in_dim = 3;
+    blks[5 + k].out_dim = 2;
+    blks[5 + k].repeat_count = 2;
+    blks[5 + k].kfac_type = ParamBlockType::RepeatedDenseKronecker;
+    blks[5 + k].shape = {3, 2};
+  }
+  constexpr std::size_t P = 183;
+  constexpr std::size_t r = 12;
+
+  core::PCG64 rng(20261225ULL);
+  std::vector<double> h_params(P), h_grad(P), h_O(r * P);
+  rng.fill_normal(h_params.data(), P, 0.0, 0.2);
+  rng.fill_normal(h_grad.data(), P, 0.0, 0.05);
+  rng.fill_normal(h_O.data(), r * P, 0.0, 0.3);
+  // Make child det `kd = 2` initially near-dead (tiny scores) so parent->child transport is non-trivial:
+  for (std::size_t row = 0; row < r; ++row) {
+    h_O[row * P + kd] *= 1.0e-4;
+    for (std::size_t m = 0; m < M; ++m) {
+      h_O[row * P + 3 + kd * M + m] *= 1.0e-4;
+      h_O[row * P + 3 + 6 + kd * M + m] *= 1.0e-4;
+      h_O[row * P + 135 + kd * M + m] *= 1.0e-4;
+      for (std::size_t a = 0; a < 4; ++a) {
+        h_O[row * P + 141 + a * 6 + kd * M + m] *= 1.0e-4;
+      }
+    }
+    for (std::size_t j = 0; j < 6; ++j) {
+      h_O[row * P + 165 + kd * 6 + j] *= 1.0e-4;
+    }
+  }
+
+  DeviceBuffer<double> d_params, d_grad, d_O;
+  d_params.upload(h_params.data(), P, ctx.stream());
+  d_grad.upload(h_grad.data(), P, ctx.stream());
+  d_O.upload(h_O.data(), r * P, ctx.stream());
+  const ConstDeviceMatrixView<double> O_view(d_O.data(), r, P);
+
+  EkSpringConfig ek_cfg{};
+  ek_cfg.centered_marginal_kfac = true;
+  ek_cfg.ekfac_ema_decay = 0.99;
+  ek_cfg.cov_ema_decay = 0.95;
+  ek_cfg.eig_update_every = 25;
+  ek_cfg.cov_update_every = 1;
+  ek_cfg.subsample_size = r;
+
+  GpuEkSpringOptimizer<double> ek_opt(ek_cfg, blks, P, &ctx, d_params.data());
+
+  // 1) Cold `ekfac_step == 0` check (warmup_curvature accumulates cov without advancing `ekfac_step_`):
+  ek_opt.warmup_curvature_from_scores(ctx, O_view, /*refresh_eigenbases=*/true);
+  REQUIRE_TRUE(ek_opt.ekfac_step_count() == 0 && ek_opt.curvature().has_curvature(),
+               "warmup_curvature sets has_curvature() with ekfac_step == 0");
+  ek_opt.refresh_eigenbases_and_reset_kron_blocks(ctx, {2, 4, 5 + kd});
+  {
+    const auto st0 = ek_opt.download_state(ctx);
+    for (std::size_t j = 135; j < 165; ++j) {
+      REQUIRE_TRUE(st0.ekfac_diag_ema[j] == 0.0, "ekfac_step == 0 reset seeds exact 0.0 on orbital_1e (bias + weight)");
+    }
+  }
+
+  // 2) Run 4 live EK-SPRING steps (`ekfac_step_ == 4`) so `d_ekfac_diag_ema_` accumulates non-trivial values:
+  double ref_step_norm = 0.0;
+  for (int s = 0; s < 4; ++s) {
+    const auto st = ek_opt.step_from_subsample(ctx, d_params.data(), d_grad.data(), O_view, {}, r, -1.0, 0.1);
+    REQUIRE_TRUE(!st.nan_rolled_back && std::isfinite(st.step_norm) && st.step_norm > 0.0,
+                 "pre-mitosis EkSpring step finite");
+    ref_step_norm = st.step_norm;
+  }
+  REQUIRE_TRUE(ek_opt.ekfac_step_count() == 4, "ekfac_step_ == 4 after 4 steps");
+
+  auto& curv = ek_opt.curvature();
+  const auto dw_before = curv.download_block_ema_diag(ctx, 0);
+  const auto pi_before = curv.download_block_ema_diag(ctx, 1);
+  const auto qmc_g0_before = curv.download_block_ema_g(ctx, 2, 0);
+  const auto qmc_g1_before = curv.download_block_ema_g(ctx, 2, 1);
+  const auto bb_a_before = curv.download_block_ema_a(ctx, 3);
+  const auto bb_g_before = curv.download_block_ema_g(ctx, 3);
+  const auto o1_g_before = curv.download_block_ema_g(ctx, 4);
+  const auto lv0_a_before = curv.download_block_ema_a(ctx, 5 + kp);
+  const auto lv0_g_before = curv.download_block_ema_g(ctx, 5 + kp);
+  const auto lv1_a_before = curv.download_block_ema_a(ctx, 6);
+  const auto lv1_g_before = curv.download_block_ema_g(ctx, 6);
+  const auto ek_state_before = ek_opt.download_state(ctx);
+
+  // Execute full 3-part `det_mitosis` curvature transport (`kp = 0 -> kd = 2`):
+  curv.copy_diag_block_det_cols(ctx, 0, /*rows=*/1, K, /*cols_per_det=*/1, kp, kd);
+  curv.copy_diag_block_det_cols(ctx, 1, /*rows=*/2, K, M, kp, kd);
+  curv.copy_kron_g_det_cols(ctx, 2, K, M, kp, kd);
+  curv.copy_kron_g_det_cols(ctx, 4, K, M, kp, kd);
+  curv.copy_kron_block_factors(ctx, 5 + kp, 5 + kd);
+  REQUIRE_TRUE(!curv.eigenbases_ready() && !curv.inverses_ready(),
+               "mitosis factor copies invalidate cached eigenbases & inverses");
+
+  const std::vector<std::size_t> affected_kron = {2, 4, 5 + kd};
+  ek_opt.refresh_eigenbases_and_reset_kron_blocks(ctx, affected_kron);
+  REQUIRE_TRUE(curv.eigenbases_ready(), "refresh_eigenbases_and_reset_kron_blocks restores eigenbases_ready()");
+
+  // Verify (a): Diagonal blocks copied `kd <- kp` and preserved `k != kd`:
+  const auto dw_after = curv.download_block_ema_diag(ctx, 0);
+  const auto pi_after = curv.download_block_ema_diag(ctx, 1);
+  REQUIRE_TRUE(dw_after[kd] == dw_before[kp] && dw_after[0] == dw_before[0] && dw_after[1] == dw_before[1],
+               "det_log_weights d_ema_diag[kd] <- d_ema_diag[kp]");
+  for (std::size_t row = 0; row < 2; ++row) {
+    for (std::size_t k = 0; k < K; ++k) {
+      const std::size_t src_k = (k == kd) ? kp : k;
+      for (std::size_t m = 0; m < M; ++m) {
+        REQUIRE_TRUE(pi_after[row * 6 + k * M + m] == pi_before[row * 6 + src_k * M + m],
+                     "env_pi d_ema_diag[kd] <- d_ema_diag[kp]");
+      }
+    }
+  }
+
+  // Verify (b): Congruent `G' = T G T^T` + symmetry + PSD eigenvalues >= -1e-12 on orbital_1e & QmcBlockedDense:
+  auto check_congruent_psd = [&](const std::vector<double>& g_prev, const std::vector<double>& g_new, std::size_t dg) {
+    const std::size_t stride = K * M;
+    for (std::size_t i = 0; i < dg; ++i) {
+      const std::size_t gi = i / stride, ri = i % stride, di = ri / M;
+      const std::size_t si = (di == kd) ? (gi * stride + kp * M + (ri % M)) : i;
+      for (std::size_t j = 0; j < dg; ++j) {
+        const std::size_t gj = j / stride, rj = j % stride, dj = rj / M;
+        const std::size_t sj = (dj == kd) ? (gj * stride + kp * M + (rj % M)) : j;
+        REQUIRE_TRUE(std::abs(g_new[i * dg + j] - g_prev[si * dg + sj]) <= 1.0e-15,
+                     "congruent G' = T G T^T entry match");
+        REQUIRE_TRUE(std::abs(g_new[i * dg + j] - g_new[j * dg + i]) <= 1.0e-14, "G' symmetry");
+      }
+    }
+    std::vector<double> eig_vecs(dg * dg, 0.0);
+    std::vector<double> w(dg, 0.0);
+    REQUIRE_TRUE(core::linalg::eigh_symmetric(core::ConstMatrixView(g_new.data(), dg, dg), w.data(),
+                                              core::MatrixView<double>(eig_vecs.data(), dg, dg)) == 0,
+                 "eigh_symmetric succeeds on congruent G'");
+    for (double ev : w) {
+      REQUIRE_TRUE(std::isfinite(ev) && ev >= -1.0e-12, "congruent G' preserves PSD");
+    }
+  };
+  check_congruent_psd(o1_g_before, curv.download_block_ema_g(ctx, 4), 6);
+  check_congruent_psd(qmc_g0_before, curv.download_block_ema_g(ctx, 2, 0), 18);
+  check_congruent_psd(qmc_g1_before, curv.download_block_ema_g(ctx, 2, 1), 18);
+
+  // Per-det lowrank_v_kron[kd] copied from [kp]; [1] and backbone untouched:
+  REQUIRE_TRUE(max_abs_diff(curv.download_block_ema_a(ctx, 5 + kd).data(), lv0_a_before.data(), 9) == 0.0,
+               "lowrank_v_kron[kd] d_ema_a copied from [kp]");
+  REQUIRE_TRUE(max_abs_diff(curv.download_block_ema_g(ctx, 5 + kd).data(), lv0_g_before.data(), 4) == 0.0,
+               "lowrank_v_kron[kd] d_ema_g copied from [kp]");
+  REQUIRE_TRUE(max_abs_diff(curv.download_block_ema_a(ctx, 6).data(), lv1_a_before.data(), 9) == 0.0 &&
+                   max_abs_diff(curv.download_block_ema_g(ctx, 6).data(), lv1_g_before.data(), 4) == 0.0,
+               "unaffected lowrank_v_kron[1] preserved");
+  REQUIRE_TRUE(max_abs_diff(curv.download_block_ema_a(ctx, 3).data(), bb_a_before.data(), 16) == 0.0 &&
+                   max_abs_diff(curv.download_block_ema_g(ctx, 3).data(), bb_g_before.data(), 9) == 0.0,
+               "unaffected backbone Kronecker factors preserved");
+
+  // Verify (c): Affected Kronecker blocks' `d_ekfac_diag_ema` seeded to `(1 - beta^ek_steps) * d_kfac_diag`,
+  // while unaffected backbone & Diagonal blocks retain their exact pre-mitosis `d_ekfac_diag_ema`:
+  const auto ek_state_after = ek_opt.download_state(ctx);
+  const double want_seed = 1.0 - std::pow(ek_cfg.ekfac_ema_decay, static_cast<double>(ek_opt.ekfac_step_count()));
+  std::vector<bool> is_affected_param(P, false);
+  for (std::size_t j = 15; j < 123; ++j)
+    is_affected_param[j] = true;  // blk 2 (QmcBlockedDense)
+  for (std::size_t j = 135; j < 165; ++j)
+    is_affected_param[j] = true;  // blk 4 (folded bias 135..141 + weight 141..165)
+  for (std::size_t j = 165 + kd * 6; j < 165 + (kd + 1) * 6; ++j)
+    is_affected_param[j] = true;  // blk 5 + kd
+
+  for (std::size_t j = 0; j < P; ++j) {
+    if (is_affected_param[j]) {
+      const double want = want_seed * ek_state_after.kfac_diag[j];
+      REQUIRE_TRUE(std::abs(ek_state_after.ekfac_diag_ema[j] - want) <= 1.0e-14,
+                   "affected Kronecker d_ekfac_diag_ema seeded with bias-scaled refreshed d_kfac_diag");
+    } else {
+      REQUIRE_TRUE(ek_state_after.ekfac_diag_ema[j] == ek_state_before.ekfac_diag_ema[j],
+                   "unaffected block d_ekfac_diag_ema preserved across mitosis");
+    }
+  }
+
+  // Post-mitosis EkSpring step must be finite without any 100x un-bias-corrected step spike:
+  const auto post_st = ek_opt.step_from_subsample(ctx, d_params.data(), d_grad.data(), O_view, {}, r, -1.0, 0.1);
+  REQUIRE_TRUE(!post_st.nan_rolled_back && std::isfinite(post_st.step_norm) && post_st.step_norm > 0.0 &&
+                   post_st.step_norm < 5.0 * ref_step_norm,
+               "post-mitosis EkSpring step finite and free of bias-reset spike");
+
+  // Also verify KSpring & KFAC synchronous `update_inverses` after mitosis curvature transport:
+  KSpringConfig ks_cfg{};
+  ks_cfg.subsample_size = r;
+  GpuKSpringOptimizer<double> ks_opt(ks_cfg, blks, P, &ctx, d_params.data());
+  ks_opt.curvature().set_centered_marginal_mode(ctx, true);
+  ks_opt.curvature().update_ema_from_centered_scores(ctx, O_view, 0.95);
+  (void)ks_opt.step_from_subsample(ctx, d_params.data(), d_grad.data(), O_view, {}, r, -1.0, 0.1);
+  ks_opt.curvature().copy_diag_block_det_cols(ctx, 1, 2, K, M, kp, kd);
+  ks_opt.curvature().copy_kron_g_det_cols(ctx, 4, K, M, kp, kd);
+  ks_opt.curvature().copy_kron_block_factors(ctx, 5 + kp, 5 + kd);
+  ks_opt.curvature().update_inverses(ctx, ks_opt.curvature().last_identity_weight());
+  REQUIRE_TRUE(ks_opt.curvature().inverses_ready(), "KSpring curvature inverses synchronously refreshed");
+  const auto ks_post = ks_opt.step_from_subsample(ctx, d_params.data(), d_grad.data(), O_view, {}, r, -1.0, 0.1);
+  REQUIRE_TRUE(!ks_post.nan_rolled_back && std::isfinite(ks_post.step_norm), "post-mitosis KSpring step finite");
+
+  KfacConfig kf_cfg{};
+  GpuKfacOptimizer<double> kf_opt(kf_cfg, blks, P, &ctx);
+  kf_opt.set_centered_marginal_mode(ctx, true);
+  kf_opt.update_ema_from_centered_scores(ctx, O_view, 0.95);
+  (void)kf_opt.step(ctx, d_params.data(), d_grad.data(), {}, r, -1.0, 0.1);
+  kf_opt.copy_diag_block_det_cols(ctx, 0, 1, K, 1, kp, kd);
+  kf_opt.copy_kron_g_det_cols(ctx, 4, K, M, kp, kd);
+  kf_opt.update_inverses(ctx, kf_opt.last_identity_weight());
+  REQUIRE_TRUE(kf_opt.inverses_ready(), "KFAC inverses synchronously refreshed");
+  const auto kf_post = kf_opt.step(ctx, d_params.data(), d_grad.data(), {}, r, -1.0, 0.1);
+  REQUIRE_TRUE(std::isfinite(kf_post.step_norm), "post-mitosis KFAC step finite");
+}
+
 }  // namespace
 
 int main() {
@@ -5025,6 +5290,10 @@ int main() {
 
   test_p0_1d_optimizer_mismatch_throws(ctx);
   std::printf("[PASS] 14. P0.1d Optimizer num_params & blocks_ mismatch throws std::invalid_argument\n");
+
+  test_det_mitosis_curvature_transport_gpu(ctx);
+  std::printf(
+      "[PASS] 15. Determinant mitosis curvature transport (diag copy, PSD G' = T G T^T, bias-aware EKFAC reset)\n");
 
   test_p1_2a_concurrent_ozaki_fp64_accuracy(ctx);
 

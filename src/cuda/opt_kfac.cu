@@ -3372,6 +3372,47 @@ __global__ void kron_g_congruent_scale_kernel(double* __restrict__ g_mat,
   g_mat[idx] *= det_inv_c[i / cols_per_det] * det_inv_c[j / cols_per_det];
 }
 
+__global__ void diag_copy_det_cols_f64_kernel(std::size_t rows,
+                                              std::size_t K_det,
+                                              std::size_t cols_per_det,
+                                              std::size_t kp,
+                                              std::size_t kd,
+                                              double* __restrict__ diag_buf) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t total_kd = rows * cols_per_det;
+  if (idx >= total_kd)
+    return;
+  const std::size_t r = idx / cols_per_det;
+  const std::size_t m = idx % cols_per_det;
+  const std::size_t stride = K_det * cols_per_det;
+  diag_buf[r * stride + kd * cols_per_det + m] = diag_buf[r * stride + kp * cols_per_det + m];
+}
+
+__global__ void kron_g_copy_det_cols_f64_kernel(double* __restrict__ g_mat,
+                                                std::size_t dg,
+                                                std::size_t K_det,
+                                                std::size_t cols_per_det,
+                                                std::size_t kp,
+                                                std::size_t kd) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= dg * dg)
+    return;
+  const std::size_t stride = K_det * cols_per_det;
+  const std::size_t i = idx / dg;
+  const std::size_t j = idx % dg;
+  const std::size_t grp_i = i / stride;
+  const std::size_t rem_i = i % stride;
+  const std::size_t det_i = rem_i / cols_per_det;
+  const std::size_t grp_j = j / stride;
+  const std::size_t rem_j = j % stride;
+  const std::size_t det_j = rem_j / cols_per_det;
+  if (det_i != kd && det_j != kd)
+    return;
+  const std::size_t src_i = (det_i == kd) ? (grp_i * stride + kp * cols_per_det + (rem_i % cols_per_det)) : i;
+  const std::size_t src_j = (det_j == kd) ? (grp_j * stride + kp * cols_per_det + (rem_j % cols_per_det)) : j;
+  g_mat[idx] = g_mat[src_i * dg + src_j];
+}
+
 }  // namespace
 
 void scale_f64_span_cuda(CudaContext& ctx, double* d_buf, std::size_t count, double scale) {
@@ -3450,6 +3491,23 @@ double GpuKfacOptimizer<T>::rescale_kron_g_det_cols(CudaContext& ctx,
 }
 
 template <typename T>
+bool GpuKfacOptimizer<T>::has_curvature() const noexcept {
+  if (!initialized_)
+    return false;
+  if (inverses_ready_ || eigenbases_ready_ || data_seen_ > 0)
+    return true;
+  for (const auto& st : states_) {
+    if (st.weight_diag > 0.0)
+      return true;
+    for (const auto& sk : st.kron) {
+      if (sk.weight_a > 0.0 || sk.weight_g > 0.0)
+        return true;
+    }
+  }
+  return false;
+}
+
+template <typename T>
 void GpuKfacOptimizer<T>::rescale_kron_block_scalars(CudaContext& ctx,
                                                      std::size_t block_idx,
                                                      double scale_a,
@@ -3467,6 +3525,102 @@ void GpuKfacOptimizer<T>::rescale_kron_block_scalars(CudaContext& ctx,
   }
   if (sk.d_g > 0 && sk.d_ema_g.size() >= sk.d_g * sk.d_g && scale_g != 1.0) {
     scale_f64_span_cuda(ctx, sk.d_ema_g.data(), sk.d_g * sk.d_g, scale_g);
+    inverses_ready_ = false;
+    eigenbases_ready_ = false;
+  }
+}
+
+template <typename T>
+void GpuKfacOptimizer<T>::copy_diag_block_det_cols(CudaContext& ctx,
+                                                   std::size_t block_idx,
+                                                   std::size_t rows,
+                                                   std::size_t K,
+                                                   std::size_t cols_per_det,
+                                                   std::size_t kp,
+                                                   std::size_t kd) {
+  if (!initialized_ || block_idx >= states_.size() || rows == 0 || K == 0 || cols_per_det == 0 || kp >= K || kd >= K ||
+      kp == kd) {
+    return;
+  }
+  BlockStateGpu& st = states_[block_idx];
+  const std::size_t total = rows * K * cols_per_det;
+  if (st.d_ema_diag.size() != total)
+    return;
+  const std::size_t total_kd = rows * cols_per_det;
+  diag_copy_det_cols_f64_kernel<<<static_cast<unsigned int>((total_kd + kBlockThreads - 1) / kBlockThreads),
+                                  kBlockThreads, 0, ctx.stream()>>>(rows, K, cols_per_det, kp, kd,
+                                                                    st.d_ema_diag.data());
+  FERMINET_CUDA_LAUNCH_CHECK();
+  inverses_ready_ = false;
+}
+
+template <typename T>
+void GpuKfacOptimizer<T>::copy_kron_g_det_cols(CudaContext& ctx,
+                                               std::size_t block_idx,
+                                               std::size_t K,
+                                               std::size_t cols_per_det,
+                                               std::size_t kp,
+                                               std::size_t kd) {
+  if (!initialized_ || block_idx >= states_.size() || K == 0 || cols_per_det == 0 || kp >= K || kd >= K || kp == kd) {
+    return;
+  }
+  BlockStateGpu& st = states_[block_idx];
+  if (st.kron.empty())
+    return;
+  const std::size_t stride = K * cols_per_det;
+  bool any_copied = false;
+  for (auto& sk : st.kron) {
+    if (sk.d_g == 0 || (sk.d_g % stride) != 0 || sk.d_ema_g.size() < sk.d_g * sk.d_g)
+      continue;
+    const std::size_t total = sk.d_g * sk.d_g;
+    kron_g_copy_det_cols_f64_kernel<<<static_cast<unsigned int>((total + kBlockThreads - 1) / kBlockThreads),
+                                      kBlockThreads, 0, ctx.stream()>>>(sk.d_ema_g.data(), sk.d_g, K, cols_per_det, kp,
+                                                                        kd);
+    FERMINET_CUDA_LAUNCH_CHECK();
+    any_copied = true;
+  }
+  if (any_copied) {
+    inverses_ready_ = false;
+    eigenbases_ready_ = false;
+  }
+}
+
+template <typename T>
+void GpuKfacOptimizer<T>::copy_kron_block_factors(CudaContext& ctx,
+                                                  std::size_t src_block_idx,
+                                                  std::size_t dst_block_idx) {
+  if (!initialized_ || src_block_idx >= states_.size() || dst_block_idx >= states_.size() ||
+      src_block_idx == dst_block_idx) {
+    return;
+  }
+  const BlockStateGpu& src = states_[src_block_idx];
+  BlockStateGpu& dst = states_[dst_block_idx];
+  if (src.kron.empty() || src.kron.size() != dst.kron.size())
+    return;
+  bool any_copied = false;
+  for (std::size_t s = 0; s < src.kron.size(); ++s) {
+    const SubKroneckerGpu& sk_src = src.kron[s];
+    SubKroneckerGpu& sk_dst = dst.kron[s];
+    if (sk_src.d_a != sk_dst.d_a || sk_src.d_g != sk_dst.d_g)
+      return;
+    sk_dst.weight_a = sk_src.weight_a;
+    sk_dst.weight_g = sk_src.weight_g;
+    if (sk_src.d_a > 0 && sk_src.d_ema_a.size() >= sk_src.d_a * sk_src.d_a &&
+        sk_dst.d_ema_a.size() >= sk_dst.d_a * sk_dst.d_a) {
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(sk_dst.d_ema_a.data(), sk_src.d_ema_a.data(),
+                                          sk_src.d_a * sk_src.d_a * sizeof(double), cudaMemcpyDeviceToDevice,
+                                          ctx.stream()));
+      any_copied = true;
+    }
+    if (sk_src.d_g > 0 && sk_src.d_ema_g.size() >= sk_src.d_g * sk_src.d_g &&
+        sk_dst.d_ema_g.size() >= sk_dst.d_g * sk_dst.d_g) {
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(sk_dst.d_ema_g.data(), sk_src.d_ema_g.data(),
+                                          sk_src.d_g * sk_src.d_g * sizeof(double), cudaMemcpyDeviceToDevice,
+                                          ctx.stream()));
+      any_copied = true;
+    }
+  }
+  if (any_copied) {
     inverses_ready_ = false;
     eigenbases_ready_ = false;
   }

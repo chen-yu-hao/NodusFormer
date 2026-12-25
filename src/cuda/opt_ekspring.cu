@@ -4685,6 +4685,90 @@ void GpuEkSpringOptimizer<T>::warmup_curvature_from_scores(CudaContext& ctx,
   }
 }
 
+namespace {
+
+__global__ void reset_ekfac_span_f64_kernel(const double* __restrict__ src_kfac_diag,
+                                            double seed_scale,
+                                            double* __restrict__ dst_ekfac_ema,
+                                            std::size_t count) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < count) {
+    dst_ekfac_ema[idx] = seed_scale * src_kfac_diag[idx];
+  }
+}
+
+}  // namespace
+
+template <typename T>
+void GpuEkSpringOptimizer<T>::refresh_eigenbases_and_reset_kron_blocks(
+    CudaContext& ctx,
+    const std::vector<std::size_t>& affected_block_indices) {
+  ctx.bind_device();
+  if (!initialized_)
+    return;
+  flush_history();
+  flush_ring();
+
+  auto apply_to_kron_spans = [&](const auto& fn) {
+    if (d_ekfac_diag_ema_.size() != num_params_ || num_params_ == 0)
+      return;
+    for (std::size_t bi : affected_block_indices) {
+      if (bi >= blocks_.size())
+        continue;
+      const ParamBlockMeta& m = blocks_[bi];
+      auto run_span = [&](std::size_t off, std::size_t len) {
+        if (off >= num_params_ || len == 0)
+          return;
+        const std::size_t safe_len = std::min(len, num_params_ - off);
+        if (safe_len > 0)
+          fn(off, safe_len);
+      };
+      if (m.kfac_type == ParamBlockType::DenseKronecker || m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+        run_span(m.offset, m.in_dim * m.out_dim);
+        if (m.has_bias)
+          run_span(m.bias_offset, m.out_dim);
+      } else if (m.kfac_type == ParamBlockType::QmcBlockedDense) {
+        run_span(m.offset, m.size);
+      }
+    }
+  };
+
+  if (!curv_.has_curvature()) {
+    curv_.invalidate_eigenbases();
+    apply_to_kron_spans([&](std::size_t off, std::size_t len) {
+      FERMINET_CUDA_CHECK(cudaMemsetAsync(d_ekfac_diag_ema_.data() + off, 0, len * sizeof(double), ctx.stream()));
+    });
+    ctx.synchronize();
+    return;
+  }
+
+  if (num_params_ > 0 && d_kfac_diag_.size() != num_params_) {
+    d_kfac_diag_.resize(num_params_, true, ctx.stream());
+  }
+  curv_.update_eigenbases(ctx);
+  if (num_params_ > 0) {
+    curv_.extract_kfac_diag(ctx, d_kfac_diag_.data());
+  }
+
+  const double beta_ek = cfg_.ekfac_ema_decay;
+  const double seed_scale =
+      (ekfac_step_ <= 0)
+          ? 0.0
+          : ((beta_ek > 0.0) ? std::max(1.0 - std::pow(beta_ek, static_cast<double>(ekfac_step_)), 0.0) : 1.0);
+
+  apply_to_kron_spans([&](std::size_t off, std::size_t len) {
+    if (seed_scale == 0.0) {
+      FERMINET_CUDA_CHECK(cudaMemsetAsync(d_ekfac_diag_ema_.data() + off, 0, len * sizeof(double), ctx.stream()));
+    } else {
+      const unsigned int blks = static_cast<unsigned int>((len + kBlockThreads - 1) / kBlockThreads);
+      reset_ekfac_span_f64_kernel<<<blks, kBlockThreads, 0, ctx.stream()>>>(d_kfac_diag_.data() + off, seed_scale,
+                                                                            d_ekfac_diag_ema_.data() + off, len);
+      FERMINET_CUDA_LAUNCH_CHECK();
+    }
+  });
+  ctx.synchronize();
+}
+
 template <typename T>
 void GpuEkSpringOptimizer<T>::flush_ring() noexcept {
   ring_len_ = 0;
