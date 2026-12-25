@@ -106,6 +106,8 @@ jobs:
             cuda-cccl-12-6 \
             libcublas-dev-12-6 \
             libcusolver-dev-12-6 \
+            libcusparse-dev-12-6 \
+            libnvjitlink-dev-12-6 \
             libcurand-dev-12-6
 
       - name: Configure & build CUDA targets with launch checks
