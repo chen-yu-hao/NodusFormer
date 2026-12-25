@@ -34,13 +34,14 @@ from typing import Any
 import numpy as np
 from pyscf import fci, gto, mcscf, scf, symm
 
-# Auto-discover compiled `ferminet_cpp` extension relative to repo root
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-_BUILD_PY_DIR = _REPO_ROOT / "build_cuda" / "python"
-if _BUILD_PY_DIR.is_dir() and str(_BUILD_PY_DIR) not in sys.path:
-    sys.path.insert(0, str(_BUILD_PY_DIR))
+_PY_ROOT = Path(__file__).resolve().parent
+if str(_PY_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PY_ROOT))
 
-import ferminet_cpp as fc
+from nodusformer._bindings import import_ferminet_cpp
+from nodusformer._pyscf_bridge import pyscf_mol_to_ao_basis, pyscf_mol_to_system_spec
+
+fc = import_ferminet_cpp()
 
 HA2EV = 27.211386245988
 
@@ -124,14 +125,7 @@ def build_h2o_sa8_casscf_reference(
     sa_strs = fci.cistring.make_strings(range(ncas), na_cas)
 
     # Convert PySCF AO basis -> C++ fc.AOBasis and verify machine-precision AO parity
-    basis = fc.AOBasis(bool(mol.cart))
-    for ib in range(mol.nbas):
-        atom_idx = int(mol.bas_atom(ib))
-        center = np.asarray(mol.atom_coord(atom_idx), dtype=np.float64)
-        l = int(mol.bas_angular(ib))
-        exps = np.asarray(mol.bas_exp(ib), dtype=np.float64)
-        coeffs = np.ascontiguousarray(mol.bas_ctr_coeff(ib), dtype=np.float64)
-        basis.add_shell(center, l, exps, coeffs, bool(mol.cart), "raw", atom_idx)
+    basis = pyscf_mol_to_ao_basis(mol)
 
     rng = np.random.default_rng(0)
     pts = rng.normal(size=(16, 3))
@@ -205,11 +199,7 @@ def build_h2o_sa8_casscf_reference(
         if nrm > 0.0:
             ci_w[s] /= nrm
 
-    sys_atoms = [
-        fc.Atom(mol.atom_symbol(i), int(mol.atom_charge(i)), mol.atom_coord(i).tolist())
-        for i in range(mol.natm)
-    ]
-    sys_spec = fc.SystemSpec(sys_atoms, [int(mol.nelec[0]), int(mol.nelec[1])])
+    sys_spec = pyscf_mol_to_system_spec(mol)
     mo_coeff = np.ascontiguousarray(mc.mo_coeff, dtype=np.float64)
     scf_wf = fc.ScfWavefunction(sys_spec, basis, mo_coeff, None, occ_a, occ_b, ci_w)
 
@@ -246,6 +236,7 @@ def build_h2o_sa8_casscf_reference(
 
 def build_nfv2_res_nes_config(mol: gto.Mole, args: argparse.Namespace, ckpt_dir: Path) -> fc.FermiNetConfig:
     cfg = fc.FermiNetConfig()
+    cfg.apply_nodusformer_s1()
     cfg.apply_res(H=args.res_h, r=args.res_r, K=args.res_k, ck_ekfac=True)
     d = json.loads(cfg.to_json())
 
@@ -261,33 +252,7 @@ def build_nfv2_res_nes_config(mol: gto.Mole, args: argparse.Namespace, ckpt_dir:
     ]
 
     d["batch_size"] = int(args.batch_size)
-    d["network"]["network_type"] = "nodusformer"
     d["network"]["determinants"] = int(args.determinants)
-    d["network"]["full_det"] = True
-    d["network"]["bias_orbitals"] = True
-    d["network"]["rescale_inputs"] = True
-    d["network"]["envelope"] = "isotropic"
-    d["network"]["jastrow"] = "simple_ee"
-
-    # NodusFormer v2 S1_dv64
-    nf = d["network"]["nodusformer"]
-    nf["num_layers"] = 4
-    nf["embed_dim"] = 48
-    nf["num_heads"] = 4
-    nf["heads_dim"] = 16
-    nf["qk_dim"] = 16
-    nf["dense_steps"] = [1, 2, 3]
-    nf["lowrank_rank"] = 32
-    nf["attn_mode"] = "dense_v"
-    nf["use_attn_out_proj"] = True
-    nf["pair_rbf_profile"] = "core_resolved"
-    nf["use_l0_residual"] = True
-    nf["use_neural_pair_jastrow"] = True
-    nf["pair_jastrow_hidden_dim"] = 48
-    nf["pair_jastrow_scale"] = 0.5
-    nf["use_mb_jastrow"] = True
-    nf["mb_jastrow_hidden_dim"] = 48
-    nf["envelope_sigma_min"] = 0.05
 
     d["pretrain"]["method"] = "hf"
     d["pretrain"]["iterations"] = int(args.pretrain_iters)
@@ -384,7 +349,7 @@ def find_latest_ckpt(ckpt_dir: Path) -> Path | None:
 
 def main():
     p = argparse.ArgumentParser(description="H2O 8-state NES-VMC: NodusFormer v2 (S1_dv64) + RES(H=1)")
-    p.add_argument("--out-dir", type=Path, default=Path("/root/autodl-tmp/h2o_nes8_nfv2_res_h1"))
+    p.add_argument("--out-dir", type=Path, default=Path("runs/h2o_nes8_nfv2_res_h1"))
     p.add_argument("--device-id", type=int, default=0)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--precision", default="fp32", choices=["fp32", "fp64"])

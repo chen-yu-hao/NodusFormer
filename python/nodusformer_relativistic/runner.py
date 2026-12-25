@@ -6,9 +6,8 @@ import json
 from typing import Optional, Sequence, Union
 
 import numpy as np
-import pyscf.gto
 
-import ferminet_cpp as fc
+from nodusformer._bindings import import_ferminet_cpp
 
 from .scf import run_so_ecp_scf, run_zora_scf
 from .so_ecp import parse_pyscf_so_ecp, pyscf_mol_to_system_spec
@@ -38,6 +37,7 @@ def configure_relativistic_trainer(
       2c-ZORA GHF (`target_mj` / `parity`) for pretraining.
     - For scalar `hamiltonian == 'zora'`, solves 1c-ZORA RHF/UHF for pretraining.
   """
+  fc = import_ferminet_cpp()
   if pyscf_mol is not None:
     if not getattr(pyscf_mol, "_built", False):
       pyscf_mol.build()

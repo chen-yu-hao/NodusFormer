@@ -1,27 +1,24 @@
 # ------------------------------------------------------------------------------
-# cmake/cuda.cmake: CUDA 11.8 (`sm_89` RTX 4090) language setup & ferminet_cuda_core
+# cmake/cuda.cmake: CUDA language setup & ferminet_cuda_core
 # ------------------------------------------------------------------------------
 
 enable_language(CUDA)
+find_package(CUDAToolkit REQUIRED)
 
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_EXTENSIONS OFF)
-set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
+set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
 
 option(FERMINET_CUDA_FAST_MATH "Enable nvcc --use_fast_math (OFF preserves strict IEEE-754 FP32/FP64)" OFF)
+option(FERMINET_CUDA_LAUNCH_CHECK "Enable synchronous CUDA kernel launch checks" OFF)
 
-get_filename_component(_cuda_bin_dir "${CMAKE_CUDA_COMPILER}" DIRECTORY)
-get_filename_component(FERMINET_CUDA_ROOT "${_cuda_bin_dir}" DIRECTORY)
-set(FERMINET_CUDA_INCLUDE_DIR "${FERMINET_CUDA_ROOT}/include")
-set(FERMINET_CUDA_LIB_DIR "${FERMINET_CUDA_ROOT}/lib64")
-
-message(STATUS "CUDA root:          ${FERMINET_CUDA_ROOT}")
+message(STATUS "CUDA toolkit:       ${CUDAToolkit_INCLUDE_DIRS} (v${CUDAToolkit_VERSION})")
 message(STATUS "CUDA compiler:      ${CMAKE_CUDA_COMPILER} (host: ${CMAKE_CUDA_HOST_COMPILER})")
 message(STATUS "CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}")
 
 add_library(ferminet_cuda_options INTERFACE)
-target_include_directories(ferminet_cuda_options SYSTEM INTERFACE "${FERMINET_CUDA_INCLUDE_DIR}")
+target_include_directories(ferminet_cuda_options SYSTEM INTERFACE ${CUDAToolkit_INCLUDE_DIRS})
 target_compile_definitions(ferminet_cuda_options INTERFACE FERMINET_HAS_CUDA=1)
 
 target_compile_options(ferminet_cuda_options INTERFACE
@@ -34,29 +31,22 @@ target_compile_options(ferminet_cuda_options INTERFACE
 if(FERMINET_CUDA_FAST_MATH)
   target_compile_options(ferminet_cuda_options INTERFACE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
 endif()
-
-if(EXISTS "${FERMINET_CUDA_LIB_DIR}/libcudart_static.a")
-  set(_ferminet_cudart_lib "${FERMINET_CUDA_LIB_DIR}/libcudart_static.a")
-else()
-  set(_ferminet_cudart_lib "-lcudart")
+if(FERMINET_CUDA_LAUNCH_CHECK)
+  target_compile_definitions(ferminet_cuda_options INTERFACE FERMINET_CUDA_LAUNCH_CHECK_SYNC=1)
 endif()
 
 target_link_libraries(ferminet_cuda_options INTERFACE
-  "-L${FERMINET_CUDA_LIB_DIR}"
-  "-Wl,-rpath,${FERMINET_CUDA_LIB_DIR}"
-  "${_ferminet_cudart_lib}"
-  "-lcublas"
-  "-lcusolver"
-  "-lcurand"
-  "-ldl"
-  "-lpthread"
-  "-lrt"
+  CUDA::cudart
+  CUDA::cublas
+  CUDA::cusolver
+  CUDA::curand
 )
 
 add_library(ferminet_cuda_core STATIC
   src/cuda/runtime.cu
   src/cuda/blas.cu
   src/cuda/kernels.cu
+  src/cuda/slater_lu.cu
 )
 
 target_include_directories(ferminet_cuda_core PUBLIC

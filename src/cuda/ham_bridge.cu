@@ -1,4 +1,5 @@
 #include "ferminet/cuda/ham_vmc.hpp"
+#include "ham_extracted_internal.hpp"
 #include "ferminet/ham/elements.hpp"
 #include "ferminet/ham/gen_ecp.hpp"
 #include "ferminet/ham/hamiltonian.hpp"
@@ -19,183 +20,6 @@
 
 namespace ferminet::cuda::detail {
 
-constexpr int kBridgeMaxEcpChannels = 8;
-
-struct BridgeExpGroup {
-  double alpha;
-  double c0;
-  double c1;
-  double c2;
-  double c3;
-  int higher_offset;
-  int higher_count;
-};
-
-struct BridgeHigherPower {
-  int n_power;
-  double coeff;
-};
-
-struct BridgeLocalECPAtom {
-  int atom_idx;
-  double z_eff;
-  double z_res;
-  double delta_lin;
-  double r_cut;
-  int group_offset;
-  int group_count;
-};
-
-struct BridgePHAtom {
-  int atom_idx;
-  int species_id;
-  double z_val;
-  double r_cut_loc;
-  double r_cut_l2;
-};
-
-struct BridgeGenSharedExp {
-  double alpha;
-  int a_offset;
-  int a_count;
-  int g_offset;
-  int g_count;
-};
-
-struct BridgeGenMassAtom {
-  int atom_idx;
-  double r_cut_mass;
-  int group_offset;
-  int group_count;
-};
-
-struct BridgeGenErfTerm {
-  int n_power;
-  double alpha;
-  double coeff;
-};
-
-struct BridgeGenErfAtom {
-  int atom_idx;
-  double z_eff;
-  double erf_alpha;
-  double r_cut;
-  int term_offset;
-  int term_count;
-};
-
-struct BridgeEwaldAtomHook {
-  int hook_kind;
-  int local_entry_idx;
-  int common_offset;
-  int common_count;
-  int ew_only_offset;
-  int ew_only_count;
-  int loc_only_offset;
-  int loc_only_count;
-};
-
-struct BridgeNlGaussianTerm {
-  int n_power;
-  double alpha;
-  double coeff;
-};
-
-struct BridgeNlAtom {
-  int atom_idx;
-  int l_max;
-  int n_channels;
-  double r_cut;
-  int core_rule_idx;
-  int ch_term_offset[kBridgeMaxEcpChannels];
-  int ch_term_count[kBridgeMaxEcpChannels];
-};
-
-struct BridgeQuadRule {
-  int n_points;
-  int degree;
-  int pts_offset;
-  int weights_offset;
-};
-
-struct ExtractedHamTables {
-  std::shared_ptr<void> cpu_eval_erased;
-  SystemSpec eff_sys{};
-  ham::PPOptions nl_pp_opts{};
-  bool has_metric_mass = false;
-  bool has_nonlocal_ecp = false;
-  bool pbc_enabled = false;
-  double v_ii_obc = 0.0;
-
-  std::vector<double> atom_coords;
-  std::vector<double> atom_charges;
-  std::vector<int> atom_replaces_coulomb;
-  std::vector<int> atom_to_local_ecp;
-
-  std::vector<BridgeLocalECPAtom> loc_ecp_atoms;
-  std::vector<BridgeExpGroup> loc_ecp_groups;
-  std::vector<BridgeHigherPower> loc_ecp_higher;
-
-  int n_ph_atoms = 0;
-  int ph_pad_cols = 0;
-  int ph_n_grid = 1;
-  double ph_inv_dr = 1000.0;
-  int n_ph_shifts = 0;
-  std::vector<BridgePHAtom> ph_atoms;
-  std::vector<double> ph_v_loc_padded;
-  std::vector<double> ph_v_l2_padded;
-  std::vector<double> ph_shifts;
-
-  int n_gen_mass_atoms = 0;
-  int n_gen_shifts = 0;
-  std::vector<BridgeGenMassAtom> gen_mass_atoms;
-  std::vector<BridgeGenSharedExp> gen_groups;
-  std::vector<double> gen_poly_coeffs;
-  std::vector<double> gen_shifts;
-
-  int n_gen_erf_atoms = 0;
-  std::vector<BridgeGenErfAtom> gen_erf_atoms;
-  std::vector<BridgeGenErfTerm> gen_erf_terms;
-
-  double ew_gamma = 0.0;
-  double ew_v_ii = 0.0;
-  double ew_v_ei_const = 0.0;
-  double ew_v_ee_const = 0.0;
-  int n_ew_shifts = 0;
-  int num_g = 0;
-  std::array<double, 9> A_lll{};
-  std::array<double, 9> inv_A_lll{};
-  std::vector<double> ew_shifts;
-  std::vector<double> g_vecs;
-  std::vector<double> g_weights;
-  std::vector<double> s_ion_re;
-  std::vector<double> s_ion_im;
-  std::vector<BridgeEwaldAtomHook> ewald_atom_hooks;
-  std::vector<double> ewald_hook_shifts;
-
-  int n_nl_atoms = 0;
-  int n_nl_img = 1;
-  int outer_rule_idx = 0;
-  int max_rule_nq = 1;
-  std::vector<BridgeNlAtom> nl_atoms;
-  std::vector<BridgeNlGaussianTerm> nl_terms;
-  std::vector<BridgeQuadRule> quad_rules;
-  std::vector<double> quad_pts;
-  std::vector<double> quad_weights;
-  std::vector<double> nl_shifts;
-
-  bool fde_enabled = false;
-  ham::FDEPotentialSpec fde_spec{};
-
-  bool zora_active = false;
-  int zora_potential_kind = 0;
-  int zora_so_screening = 0;
-  double zora_c = 137.035999084;
-  double zora_mapa_p = 8.0;
-  std::vector<double> zora_yukawa_amps;
-  std::vector<double> zora_yukawa_alphas;
-};
-
 namespace {
 
 constexpr double kPi = 3.141592653589793238462643383279502884;
@@ -204,13 +28,15 @@ constexpr double kInvSqrtPi = 0.564189583547756286948079451560772586;
 std::string lower_trim_b(const std::string& s) {
   std::string out;
   for (unsigned char c : s) {
-    if (!std::isspace(c)) out.push_back(static_cast<char>(std::tolower(c)));
+    if (!std::isspace(c))
+      out.push_back(static_cast<char>(std::tolower(c)));
   }
   return out;
 }
 
 double solve_ewald_real_cutoff_b(double gamma, double tol) noexcept {
-  if (gamma <= 0.0 || tol <= 0.0) return 0.0;
+  if (gamma <= 0.0 || tol <= 0.0)
+    return 0.0;
   double lo = 1e-12;
   double hi = std::max(6.0 / gamma, 1.0);
   while (std::erfc(gamma * hi) / hi > tol && hi <= 1e6) {
@@ -276,7 +102,7 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
     for (std::size_t k = 0; k < le_entries.size(); ++k) {
       const auto& ae = le_entries[k];
       out.atom_to_local_ecp[ae.atom_idx] = static_cast<int>(k);
-      BridgeLocalECPAtom da{};
+      DevLocalECPAtom da{};
       da.atom_idx = static_cast<int>(ae.atom_idx);
       da.z_eff = ae.z_eff;
       da.z_res = ae.z_res;
@@ -285,7 +111,7 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
       da.group_offset = static_cast<int>(out.loc_ecp_groups.size());
       da.group_count = static_cast<int>(ae.exp_groups.size());
       for (const auto& g : ae.exp_groups) {
-        BridgeExpGroup dg{};
+        DevExpGroup dg{};
         dg.alpha = g.alpha;
         dg.c0 = g.c0;
         dg.c1 = g.c1;
@@ -294,7 +120,7 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
         dg.higher_offset = static_cast<int>(out.loc_ecp_higher.size());
         dg.higher_count = static_cast<int>(g.higher_n.size());
         for (const auto& [np, cn] : g.higher_n) {
-          out.loc_ecp_higher.push_back(BridgeHigherPower{np, cn});
+          out.loc_ecp_higher.push_back(DevHigherPower{np, cn});
         }
         out.loc_ecp_groups.push_back(dg);
       }
@@ -329,8 +155,7 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
       } else {
         sp_id = it->second;
       }
-      out.ph_atoms.push_back(BridgePHAtom{
-          static_cast<int>(ia), sp_id, eff.atoms[ia].charge, d.r_cut_loc, d.r_cut_l2});
+      out.ph_atoms.push_back(DevPHAtom{static_cast<int>(ia), sp_id, eff.atoms[ia].charge, d.r_cut_loc, d.r_cut_l2});
     }
 
     const int n_sp = static_cast<int>(unique_ph.size());
@@ -369,30 +194,34 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
   std::vector<ham::GenECPElementSpec> owned_gen(static_cast<std::size_t>(na));
   std::vector<const ham::GenECPElementSpec*> gen_ptrs(static_cast<std::size_t>(na), nullptr);
   auto symbol_selected = [&](const std::string& atom_sym) -> bool {
-    if (opts.pp_symbols.empty()) return true;
+    if (opts.pp_symbols.empty())
+      return true;
     const std::string canon_a = ham::canonical_element_symbol(atom_sym);
     for (const auto& s : opts.pp_symbols) {
-      if (s == atom_sym || ham::canonical_element_symbol(s) == canon_a) return true;
+      if (s == atom_sym || ham::canonical_element_symbol(s) == canon_a)
+        return true;
     }
     return false;
   };
   for (int ia = 0; ia < na; ++ia) {
     const Atom& atom = eff.atoms[ia];
-    const std::string canon = atom.atomic_number > 0
-                                  ? ham::element_by_atomic_number(atom.atomic_number).symbol
-                                  : ham::canonical_element_symbol(atom.symbol);
+    const std::string canon = atom.atomic_number > 0 ? ham::element_by_atomic_number(atom.atomic_number).symbol
+                                                     : ham::canonical_element_symbol(atom.symbol);
     auto it_cg = opts.custom_gen_ecp_specs.find(atom.symbol);
-    if (it_cg == opts.custom_gen_ecp_specs.end()) it_cg = opts.custom_gen_ecp_specs.find(canon);
+    if (it_cg == opts.custom_gen_ecp_specs.end())
+      it_cg = opts.custom_gen_ecp_specs.find(canon);
     if (it_cg != opts.custom_gen_ecp_specs.end() && symbol_selected(atom.symbol)) {
       owned_gen[ia] = it_cg->second;
       gen_ptrs[ia] = &owned_gen[ia];
       continue;
     }
-    if (opts.custom_ecp_specs.count(atom.symbol) || opts.custom_ecp_specs.count(canon)) continue;
+    if (opts.custom_ecp_specs.count(atom.symbol) || opts.custom_ecp_specs.count(canon))
+      continue;
 
     std::string spec_str;
     auto it_pe = opts.pp_per_element.find(atom.symbol);
-    if (it_pe == opts.pp_per_element.end()) it_pe = opts.pp_per_element.find(canon);
+    if (it_pe == opts.pp_per_element.end())
+      it_pe = opts.pp_per_element.find(canon);
     if (it_pe != opts.pp_per_element.end()) {
       spec_str = it_pe->second;
     } else if (!opts.pp_type.empty() && symbol_selected(atom.symbol)) {
@@ -400,9 +229,8 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
     }
     if (ham::is_builtin_gen_ecp_preset(spec_str) || spec_str.find(".json") != std::string::npos ||
         spec_str.find('{') != std::string::npos) {
-      owned_gen[ia] = ham::is_builtin_gen_ecp_preset(spec_str)
-                          ? ham::load_builtin_gen_ecp_preset(spec_str, canon)
-                          : ham::parse_gen_ecp_json(spec_str, canon);
+      owned_gen[ia] = ham::is_builtin_gen_ecp_preset(spec_str) ? ham::load_builtin_gen_ecp_preset(spec_str, canon)
+                                                               : ham::parse_gen_ecp_json(spec_str, canon);
       gen_ptrs[ia] = &owned_gen[ia];
     }
   }
@@ -410,7 +238,8 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
   if (cpu_eval.gen_mass_table().active()) {
     for (int ia = 0; ia < na; ++ia) {
       const auto* sp = gen_ptrs[ia];
-      if (!sp || !sp->has_mass_perturbation()) continue;
+      if (!sp || !sp->has_mass_perturbation())
+        continue;
 
       struct HostGrp {
         double alpha;
@@ -420,13 +249,15 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
       std::vector<HostGrp> grps;
       auto get_grp = [&](double alpha) -> HostGrp& {
         for (auto& g : grps) {
-          if (std::abs(g.alpha - alpha) <= 1e-14 * std::max(1.0, std::abs(g.alpha))) return g;
+          if (std::abs(g.alpha - alpha) <= 1e-14 * std::max(1.0, std::abs(g.alpha)))
+            return g;
         }
         grps.push_back(HostGrp{alpha, {}, {}});
         return grps.back();
       };
       for (const auto& t : sp->a_terms) {
-        if (t.coeff == 0.0) continue;
+        if (t.coeff == 0.0)
+          continue;
         auto& g = get_grp(t.alpha);
         if (g.a_c.size() <= static_cast<std::size_t>(t.power)) {
           g.a_c.resize(static_cast<std::size_t>(t.power) + 1, 0.0);
@@ -434,7 +265,8 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
         g.a_c[static_cast<std::size_t>(t.power)] += t.coeff;
       }
       for (const auto& t : sp->g_terms) {
-        if (t.coeff == 0.0) continue;
+        if (t.coeff == 0.0)
+          continue;
         auto& g = get_grp(t.alpha);
         if (g.g_c.size() <= static_cast<std::size_t>(t.power)) {
           g.g_c.resize(static_cast<std::size_t>(t.power) + 1, 0.0);
@@ -448,22 +280,22 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
         const double s = r * r;
         double a = 0.0, ap = 0.0, gv = 0.0, gp = 0.0;
         for (const auto& t : sp->a_terms) {
-          if (t.coeff == 0.0) continue;
+          if (t.coeff == 0.0)
+            continue;
           const double e = std::exp(-t.alpha * s);
           const double spw = (t.power == 0) ? 1.0 : std::pow(s, t.power);
           a += t.coeff * spw * e;
-          ap += (t.power == 0)
-                    ? (-t.alpha * t.coeff * e)
-                    : (t.coeff * (t.power * std::pow(s, t.power - 1) - t.alpha * spw) * e);
+          ap += (t.power == 0) ? (-t.alpha * t.coeff * e)
+                               : (t.coeff * (t.power * std::pow(s, t.power - 1) - t.alpha * spw) * e);
         }
         for (const auto& t : sp->g_terms) {
-          if (t.coeff == 0.0) continue;
+          if (t.coeff == 0.0)
+            continue;
           const double e = std::exp(-t.alpha * s);
           const double spw = (t.power == 0) ? 1.0 : std::pow(s, t.power);
           gv += t.coeff * spw * e;
-          gp += (t.power == 0)
-                    ? (-t.alpha * t.coeff * e)
-                    : (t.coeff * (t.power * std::pow(s, t.power - 1) - t.alpha * spw) * e);
+          gp += (t.power == 0) ? (-t.alpha * t.coeff * e)
+                               : (t.coeff * (t.power * std::pow(s, t.power - 1) - t.alpha * spw) * e);
         }
         const double dm = std::max(std::abs(a), std::abs(a + s * gv));
         const double b_mag = std::abs(2.0 * ap + 4.0 * gv + 2.0 * s * gp) * r;
@@ -473,13 +305,13 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
         }
       }
 
-      BridgeGenMassAtom dma{};
+      DevGenMassAtom dma{};
       dma.atom_idx = ia;
       dma.r_cut_mass = r_cut_m;
       dma.group_offset = static_cast<int>(out.gen_groups.size());
       dma.group_count = static_cast<int>(grps.size());
       for (const auto& g : grps) {
-        BridgeGenSharedExp dse{};
+        DevGenSharedExp dse{};
         dse.alpha = g.alpha;
         dse.a_offset = static_cast<int>(out.gen_poly_coeffs.size());
         dse.a_count = static_cast<int>(g.a_c.size());
@@ -495,8 +327,7 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
 
     std::vector<std::array<double, 3>> gm_sh;
     if (out.pbc_enabled) {
-      gm_sh = ham::compute_pbc_lattice_shifts(
-          out.A_lll.data(), cpu_eval.gen_mass_table().r_cut_max(), true);
+      gm_sh = ham::compute_pbc_lattice_shifts(out.A_lll.data(), cpu_eval.gen_mass_table().r_cut_max(), true);
     } else {
       gm_sh.push_back({0.0, 0.0, 0.0});
     }
@@ -520,7 +351,7 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
       out.atom_replaces_coulomb[ae.atom_idx] = 1;
       h_atom_to_generf[ae.atom_idx] = static_cast<int>(k);
       gen_erf_rcut_max = std::max(gen_erf_rcut_max, ae.r_cut);
-      BridgeGenErfAtom dge{};
+      DevGenErfAtom dge{};
       dge.atom_idx = static_cast<int>(ae.atom_idx);
       dge.z_eff = ae.z_eff;
       dge.erf_alpha = ae.erf_alpha;
@@ -528,7 +359,7 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
       dge.term_offset = static_cast<int>(out.gen_erf_terms.size());
       dge.term_count = static_cast<int>(ae.local_ecp.size());
       for (const auto& t : ae.local_ecp) {
-        out.gen_erf_terms.push_back(BridgeGenErfTerm{t.n, t.alpha, t.coeff});
+        out.gen_erf_terms.push_back(DevGenErfTerm{t.n, t.alpha, t.coeff});
       }
       out.gen_erf_atoms.push_back(dge);
     }
@@ -541,14 +372,12 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
     out.ew_v_ii = ew.v_ii();
     const double volume = ew.volume();
     const std::size_t n_tot = static_cast<std::size_t>(ne + na);
-    const double tol_eff =
-        std::max(1e-15, 1e-13 / static_cast<double>(std::max<std::size_t>(1, n_tot)));
-    double r_cut = (opts.ewald_options.real_cut_factor > 0.0)
-                       ? solve_ewald_real_cutoff_b(out.ew_gamma, tol_eff)
-                       : (6.0 / out.ew_gamma);
+    const double tol_eff = std::max(1e-15, 1e-13 / static_cast<double>(std::max<std::size_t>(1, n_tot)));
+    double r_cut = (opts.ewald_options.real_cut_factor > 0.0) ? solve_ewald_real_cutoff_b(out.ew_gamma, tol_eff)
+                                                              : (6.0 / out.ew_gamma);
     r_cut = std::max(r_cut, opts.ewald_options.real_cut_factor / out.ew_gamma);
-    const double g_cut = std::max(opts.ewald_options.rec_cut_factor * out.ew_gamma,
-                                  2.0 * out.ew_gamma * std::sqrt(-std::log(tol_eff)));
+    const double g_cut =
+        std::max(opts.ewald_options.rec_cut_factor * out.ew_gamma, 2.0 * out.ew_gamma * std::sqrt(-std::log(tol_eff)));
 
     const auto ew_sh = ham::compute_pbc_lattice_shifts(out.A_lll.data(), r_cut, true);
     const auto g_list = ham::compute_pbc_reciprocal_vectors(out.A_lll.data(), g_cut, true);
@@ -566,17 +395,15 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
       out.ew_shifts[3 * i + 2] = ew_sh[i][2];
       ew_ords[i] = shift_ordinal_b(ew_sh[i], out.inv_A_lll.data());
       if (!(ew_ords[i][0] == 0 && ew_ords[i][1] == 0 && ew_ords[i][2] == 0)) {
-        const double rn = std::sqrt(ew_sh[i][0] * ew_sh[i][0] +
-                                    ew_sh[i][1] * ew_sh[i][1] +
-                                    ew_sh[i][2] * ew_sh[i][2]);
+        const double rn = std::sqrt(ew_sh[i][0] * ew_sh[i][0] + ew_sh[i][1] * ew_sh[i][1] + ew_sh[i][2] * ew_sh[i][2]);
         madelung_real += std::erfc(out.ew_gamma * rn) / rn;
       }
     }
 
     double z_sum = 0.0;
-    for (const auto& atom : eff.atoms) z_sum += atom.charge;
-    const double g0_term =
-        opts.ewald_options.include_background ? (kPi / (volume * out.ew_gamma * out.ew_gamma)) : 0.0;
+    for (const auto& atom : eff.atoms)
+      z_sum += atom.charge;
+    const double g0_term = opts.ewald_options.include_background ? (kPi / (volume * out.ew_gamma * out.ew_gamma)) : 0.0;
     out.ew_v_ei_const = g0_term * z_sum * static_cast<double>(ne);
     out.ew_v_ee_const = 0.5 * static_cast<double>(ne) * madelung_real -
                         0.5 * g0_term * static_cast<double>(ne) * static_cast<double>(ne);
@@ -603,15 +430,16 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
       out.s_ion_im[m] = sim;
     }
 
-    out.ewald_atom_hooks.assign(
-        static_cast<std::size_t>(na), BridgeEwaldAtomHook{0, -1, 0, 0, 0, 0, 0, 0});
+    out.ewald_atom_hooks.assign(static_cast<std::size_t>(na), DevEwaldAtomHook{0, -1, 0, 0, 0, 0, 0, 0});
 
     auto register_hook_type = [&](int kind, double hk_rcut_max, const std::vector<int>& map_ia) {
       bool any = false;
       for (int idx : map_ia) {
-        if (idx >= 0) any = true;
+        if (idx >= 0)
+          any = true;
       }
-      if (!any) return;
+      if (!any)
+        return;
 
       const auto loc_shifts = ham::compute_pbc_lattice_shifts(out.A_lll.data(), hk_rcut_max, true);
       std::vector<std::array<int, 3>> loc_ords(loc_shifts.size());
@@ -620,7 +448,8 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
       }
       auto contains_ord = [](const std::vector<std::array<int, 3>>& vec, const std::array<int, 3>& o) {
         for (const auto& x : vec) {
-          if (x == o) return true;
+          if (x == o)
+            return true;
         }
         return false;
       };
@@ -652,8 +481,8 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
 
       for (int ia = 0; ia < na; ++ia) {
         if (map_ia[ia] >= 0) {
-          out.ewald_atom_hooks[ia] = BridgeEwaldAtomHook{
-              kind, map_ia[ia], common_off, common_cnt, ew_only_off, ew_only_cnt, loc_only_off, loc_only_cnt};
+          out.ewald_atom_hooks[ia] = DevEwaldAtomHook{kind,        map_ia[ia],  common_off,   common_cnt,
+                                                      ew_only_off, ew_only_cnt, loc_only_off, loc_only_cnt};
         }
       }
     };
@@ -680,7 +509,8 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
     auto get_or_add_rule = [&](const std::string& nm) -> int {
       ham::QuadratureRule r = ham::get_quadrature_rule(nm);
       for (std::size_t i = 0; i < host_rules.size(); ++i) {
-        if (host_rules[i].name == r.name) return static_cast<int>(i);
+        if (host_rules[i].name == r.name)
+          return static_cast<int>(i);
       }
       host_rules.push_back(std::move(r));
       return static_cast<int>(host_rules.size() - 1);
@@ -688,10 +518,10 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
 
     double max_rc = 0.0;
     for (const auto& ace : nl_at) {
-      if (ace.n_channels > kBridgeMaxEcpChannels) {
+      if (ace.n_channels > kMaxEcpChannels) {
         throw std::invalid_argument("GpuLocalEnergy: nonlocal ECP l_max exceeds kMaxEcpChannels");
       }
-      BridgeNlAtom dna{};
+      DevNlAtom dna{};
       dna.atom_idx = static_cast<int>(ace.atom_idx);
       dna.l_max = ace.l_max;
       dna.n_channels = ace.n_channels;
@@ -699,14 +529,14 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
       max_rc = std::max(max_rc, ace.r_cut);
       const std::string rname = is_auto ? ham::select_core_quad_rule_name(ace.l_max) : pp_opts.quad_rule;
       dna.core_rule_idx = get_or_add_rule(rname);
-      for (int l = 0; l < kBridgeMaxEcpChannels; ++l) {
+      for (int l = 0; l < kMaxEcpChannels; ++l) {
         dna.ch_term_offset[l] = static_cast<int>(out.nl_terms.size());
         dna.ch_term_count[l] = 0;
         if (l < ace.n_channels) {
           const auto& terms = ace.channel_terms[static_cast<std::size_t>(l)];
           dna.ch_term_count[l] = static_cast<int>(terms.size());
           for (const auto& t : terms) {
-            out.nl_terms.push_back(BridgeNlGaussianTerm{t.n, t.alpha, t.coeff});
+            out.nl_terms.push_back(DevNlGaussianTerm{t.n, t.alpha, t.coeff});
           }
         }
       }
@@ -720,7 +550,7 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
     for (const auto& rl : host_rules) {
       const int nq = static_cast<int>(rl.num_points());
       out.max_rule_nq = std::max(out.max_rule_nq, nq);
-      BridgeQuadRule dr{};
+      DevQuadRule dr{};
       dr.n_points = nq;
       dr.degree = rl.degree;
       dr.pts_offset = static_cast<int>(out.quad_pts.size());
@@ -779,8 +609,7 @@ ExtractedHamTables* make_extracted_from_sys(const SystemSpec& sys) {
   return build_extracted_tables(std::make_shared<ham::LocalEnergyEvaluator>(sys));
 }
 
-ExtractedHamTables* make_extracted_from_opts(const SystemSpec& sys,
-                                             const ham::HamiltonianOptions& opts) {
+ExtractedHamTables* make_extracted_from_opts(const SystemSpec& sys, const ham::HamiltonianOptions& opts) {
   return build_extracted_tables(std::make_shared<ham::LocalEnergyEvaluator>(sys, opts));
 }
 
@@ -803,8 +632,7 @@ void free_extracted_tables(ExtractedHamTables* p) noexcept {
   delete p;
 }
 
-void update_erased_cpu_eval_fde(std::shared_ptr<void>& cpu_eval_erased,
-                                const ham::FDEPotentialSpec& spec) {
+void update_erased_cpu_eval_fde(std::shared_ptr<void>& cpu_eval_erased, const ham::FDEPotentialSpec& spec) {
   if (cpu_eval_erased) {
     static_cast<ham::LocalEnergyEvaluator*>(cpu_eval_erased.get())->update_fde(spec);
   }

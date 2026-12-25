@@ -22,9 +22,10 @@ import json
 from typing import Any, Optional, Sequence
 
 import numpy as np
-from pyscf import dft
-from pyscf import gto
 
+from nodusformer._bindings import import_ferminet_cpp
+from nodusformer._pyscf_bridge import pyscf_mol_to_ao_basis
+from nodusformer._pyscf_bridge import pyscf_mol_to_system_spec
 from nodusformer_fde.fde_advanced import FDEPolarizableData
 from nodusformer_fde.fde_advanced import PseudobondCappedFDESystem
 from nodusformer_fde.fde_advanced import SpinPolarizedFDEBundle
@@ -38,18 +39,6 @@ from nodusformer_fde.fde_pyscf import compute_auto_box
 from nodusformer_fde.fde_pyscf import compute_linearized_fde_const_energy
 from nodusformer_fde.fde_smooth import FDESmoothPotentialData
 from nodusformer_fde.fde_smooth import build_smooth_fde_from_pyscf
-
-
-def _import_ferminet_cpp() -> Any:
-  """Imports NodusFormer's C++/CUDA pybind11 extension ``ferminet_cpp``."""
-  try:
-    import ferminet_cpp  # type: ignore[import-not-found]
-  except ImportError as exc:
-    raise ImportError(
-        "Could not import NodusFormer C++/CUDA extension 'ferminet_cpp'. "
-        "Ensure build_cuda/python is on PYTHONPATH."
-    ) from exc
-  return ferminet_cpp
 
 
 @dataclasses.dataclass
@@ -120,6 +109,8 @@ class NodusFDESystemBundle:
 
 def extract_pyscf_shells(mol: gto.Mole) -> list[dict[str, Any]]:
   """Extracts shell parameters from a PySCF ``gto.Mole`` in Bohr."""
+  from pyscf import gto
+
   if not getattr(mol, "_built", False):
     mol.build()
 
@@ -152,169 +143,9 @@ def extract_pyscf_shells(mol: gto.Mole) -> list[dict[str, Any]]:
   return shells
 
 
-def _probe_add_shell_convention(fcpp: Any) -> str:
-  """Detects ``ferminet_cpp.AOBasis`` shell-coefficient convention once at runtime."""
-  cached = getattr(_probe_add_shell_convention, "_cached", None)
-  if cached is not None:
-    return cached
-
-  ref_mol = gto.M(atom="H 0 0 0", basis="6-31g", unit="Bohr", verbose=0)
-  sh0 = extract_pyscf_shells(ref_mol)[0]
-  pt = np.array([[0.35, -0.25, 0.50]], dtype=np.float64)
-  ref_val = float(ref_mol.eval_gto("GTOval_sph", pt)[0, 0])
-
-  ang_s = 1.0 / np.sqrt(4.0 * np.pi)
-  candidates = {
-      "ctr_raw": sh0["ctr_coeffs"],
-      "bas_env": sh0["bas_env_coeffs"],
-      "fully_norm": sh0["bas_env_coeffs"] * ang_s,
-  }
-
-  best_mode = "bas_env"
-  best_err = float("inf")
-  for mode, _ in candidates.items():
-    try:
-      basis = _construct_ao_basis_with_mode(fcpp, [sh0], False, mode)
-      ao_val = float(np.asarray(basis.eval_ao(pt))[0, 0])
-      err = abs(ao_val - ref_val)
-      if err < best_err:
-        best_err = err
-        best_mode = mode
-    except Exception:  # pylint: disable=broad-except
-      continue
-
-  if best_err > 1e-10:
-    raise RuntimeError(
-        f"Failed to match ferminet_cpp.AOBasis against PySCF eval_gto "
-        f"(best error {best_err:.3e} with mode {best_mode!r})."
-    )
-  setattr(_probe_add_shell_convention, "_cached", best_mode)
-  return best_mode
-
-
-def _call_add_shell(
-    basis: Any,
-    center_bohr: np.ndarray,
-    l: int,
-    exponents: np.ndarray,
-    coeffs_2d: np.ndarray,
-    is_cartesian: bool,
-    atom_idx: int = 0,
-) -> None:
-  """Invokes ``basis.add_shell(...)`` accommodating minor pybind11 signature variants."""
-  center_list = [float(center_bohr[0]), float(center_bohr[1]), float(center_bohr[2])]
-  exp_arr = np.ascontiguousarray(exponents, dtype=np.float64)
-  _, n_ctr = coeffs_2d.shape
-  coeff_2d = np.ascontiguousarray(coeffs_2d, dtype=np.float64)
-  coeff_1d = np.ascontiguousarray(coeffs_2d.reshape(-1), dtype=np.float64)
-
-  for args in (
-      (center_list, int(l), exp_arr, coeff_2d, bool(is_cartesian)),
-      (center_list, int(l), exp_arr, coeff_2d),
-      (int(atom_idx), center_list, int(l), exp_arr, coeff_2d, bool(is_cartesian)),
-  ):
-    try:
-      basis.add_shell(*args)
-      return
-    except TypeError:
-      continue
-    except ValueError:
-      break
-
-  for ic in range(n_ctr):
-    c_col = np.ascontiguousarray(coeff_2d[:, ic], dtype=np.float64)
-    added = False
-    for args in (
-        (center_list, int(l), exp_arr, c_col, bool(is_cartesian)),
-        (center_list, int(l), exp_arr, c_col),
-        (int(atom_idx), center_list, int(l), exp_arr, c_col, bool(is_cartesian)),
-    ):
-      try:
-        basis.add_shell(*args)
-        added = True
-        break
-      except TypeError:
-        continue
-    if not added:
-      basis.add_shell(center_list, int(l), exp_arr, coeff_1d, int(n_ctr), bool(is_cartesian))
-      return
-
-
-def _construct_ao_basis_with_mode(
-    fcpp: Any,
-    shells: Sequence[dict[str, Any]],
-    is_cartesian: bool,
-    coeff_mode: str,
-) -> Any:
-  """Builds ``ferminet_cpp.AOBasis`` from extracted shell dicts under ``coeff_mode``."""
-  try:
-    basis = fcpp.AOBasis(cartesian=bool(is_cartesian))
-  except TypeError:
-    try:
-      basis = fcpp.AOBasis(bool(is_cartesian))
-    except TypeError:
-      basis = fcpp.AOBasis()
-
-  for sh in shells:
-    l = int(sh["l"])
-    if coeff_mode == "ctr_raw":
-      coeffs = sh["ctr_coeffs"]
-    elif coeff_mode == "bas_env":
-      coeffs = sh["bas_env_coeffs"]
-    elif coeff_mode == "fully_norm":
-      if l == 0:
-        ang = 1.0 / np.sqrt(4.0 * np.pi)
-      elif l == 1:
-        ang = np.sqrt(3.0 / (4.0 * np.pi))
-      else:
-        ang = 1.0
-      coeffs = sh["bas_env_coeffs"] * ang
-    else:
-      raise ValueError(f"Unknown coeff_mode: {coeff_mode!r}")
-
-    _call_add_shell(
-        basis,
-        sh["center_bohr"],
-        l,
-        sh["exponents"],
-        coeffs,
-        is_cartesian,
-        atom_idx=int(sh["atom_idx"]),
-    )
-  return basis
-
-
 def pyscf_mol_to_nodus_ao_basis(mol: gto.Mole) -> Any:
   """Converts an arbitrary PySCF ``gto.Mole`` into a ``ferminet_cpp.AOBasis``."""
-  if not getattr(mol, "_built", False):
-    mol.build()
-  fcpp = _import_ferminet_cpp()
-  shells = extract_pyscf_shells(mol)
-  is_cart = bool(getattr(mol, "cart", False))
-  basis = fcpp.AOBasis(cartesian=is_cart)
-  for sh in shells:
-    center_list = [
-        float(sh["center_bohr"][0]),
-        float(sh["center_bohr"][1]),
-        float(sh["center_bohr"][2]),
-    ]
-    basis.add_shell(
-        center_list,
-        int(sh["l"]),
-        sh["exponents"],
-        sh["bas_env_coeffs"],
-        cartesian=is_cart,
-        coeff_mode="bas_env",
-        atom_idx=int(sh["atom_idx"]),
-    )
-
-  nao_cpp = int(basis.nao() if callable(getattr(basis, "nao", None)) else basis.nao)
-  nao_expected = int(mol.nao_cart() if is_cart else mol.nao_nr())
-  if nao_cpp != nao_expected:
-    raise RuntimeError(
-        f"Constructed AOBasis has nao={nao_cpp}, expected {nao_expected} from PySCF."
-    )
-  return basis
+  return pyscf_mol_to_ao_basis(mol)
 
 
 def build_nodus_system_spec(
@@ -325,33 +156,13 @@ def build_nodus_system_spec(
     symbol_overrides: Optional[dict[int, str]] = None,
 ) -> Any:
   """Builds ``ferminet_cpp.SystemSpec`` for active subsystem A in Bohr."""
-  if not getattr(mol, "_built", False):
-    mol.build()
-  fcpp = _import_ferminet_cpp()
-
-  atoms_A = []
-  for ia in atom_idx_A:
-    ia_int = int(ia)
-    pure_sym = str(mol.atom_pure_symbol(ia_int))
-    sym = (
-        str(symbol_overrides[ia_int])
-        if symbol_overrides is not None and ia_int in symbol_overrides
-        else pure_sym
-    )
-    coord = np.asarray(mol.atom_coord(ia_int), dtype=np.float64)
-    z_charge = float(mol.atom_charge(ia_int))
-    z_nuc = int(gto.charge(pure_sym))
-    n_core = max(0, int(round(z_nuc - z_charge)))
-    atoms_A.append(
-        fcpp.Atom(
-            sym,
-            z_nuc,
-            [float(coord[0]), float(coord[1]), float(coord[2])],
-            z_charge,
-            n_core,
-        )
-    )
-  return fcpp.SystemSpec(atoms_A, [int(nelec_A[0]), int(nelec_A[1])])
+  return pyscf_mol_to_system_spec(
+      mol,
+      atom_indices=atom_idx_A,
+      use_effective_charges=True,
+      symbol_overrides=symbol_overrides,
+      nspins=nelec_A,
+  )
 
 
 def attach_polarizable_to_fde_spec(
@@ -400,7 +211,7 @@ def make_nodus_smooth_fde_spec(
     polarizable: Optional[FDEPolarizableData] = None,
 ) -> Any:
   """Constructs a ``C^2`` smooth ``ferminet_cpp.FDEPotentialSpec.from_smooth(...)``."""
-  fcpp = _import_ferminet_cpp()
+  fcpp = import_ferminet_cpp()
   bs_alpha = np.ascontiguousarray(smooth_data.bspline_coeffs_3d, dtype=np.float64)
   bs_beta = (
       np.ascontiguousarray(smooth_data.bspline_coeffs_beta_3d, dtype=np.float64)
@@ -537,7 +348,7 @@ def make_nodus_fde_potential_spec(
     c_val = 0.0 if const_energy is None else float(const_energy)
     beta_use = v_emb_beta_3d
 
-  fcpp = _import_ferminet_cpp()
+  fcpp = import_ferminet_cpp()
   beta_arr = (
       np.ascontiguousarray(beta_use, dtype=np.float64) if beta_use is not None else None
   )
@@ -728,7 +539,7 @@ def build_nodus_fde_system(
     fde_data.const_energy = const_energy_val
     smooth_data = None
 
-  fcpp = _import_ferminet_cpp()
+  fcpp = import_ferminet_cpp()
   system_A = build_nodus_system_spec(super_mol, metadata.atom_idx_A, metadata.nelec_A)
   ao_basis_super = pyscf_mol_to_nodus_ao_basis(super_mol)
   mo_A_contig = np.ascontiguousarray(mo_A, dtype=np.float64)
@@ -840,7 +651,7 @@ def build_nodus_spin_polarized_fde_system(
       return_metadata=True,
   )
 
-  fcpp = _import_ferminet_cpp()
+  fcpp = import_ferminet_cpp()
   system_A = build_nodus_system_spec(super_mol, spin_bundle.atom_idx_A, nspins_A)
   ao_basis_super = pyscf_mol_to_nodus_ao_basis(super_mol)
   scf_wf_A = fcpp.ScfWavefunction(
@@ -883,7 +694,7 @@ def build_nodus_spin_polarized_fde_system(
 
 def make_nodus_c_cap_ecp_spec(symbol: str = "C_cap") -> Any:
   """Creates the calibrated 1-valence-electron ``C_cap`` spherical ``ECPAtomSpec``."""
-  fcpp = _import_ferminet_cpp()
+  fcpp = import_ferminet_cpp()
   return fcpp.ECPAtomSpec.make_link_atom_c_cap(
       symbol=str(symbol),
       core_electrons=2,
@@ -937,7 +748,7 @@ def build_nodus_pseudobond_capped_system(
       ia: str(cap_symbol) for ia in range(n_real_A, n_tot_capped)
   }
 
-  fcpp = _import_ferminet_cpp()
+  fcpp = import_ferminet_cpp()
   system_A = build_nodus_system_spec(
       pb.mol_A_capped,
       range(n_tot_capped),
@@ -997,7 +808,7 @@ def run_nodus_self_consistent_fat_vmc(
   """Runs 2-macro-cycle ``GpuTrainer <-> FaT-PBE0`` relaxation with ``.update_fde``."""
   if not getattr(mol_A, "_built", False):
     mol_A.build()
-  fcpp = _import_ferminet_cpp()
+  fcpp = import_ferminet_cpp()
   system_A = build_nodus_system_spec(mol_A, range(mol_A.natm), mol_A.nelec)
   ao_basis_A = pyscf_mol_to_nodus_ao_basis(mol_A)
 
@@ -1051,7 +862,7 @@ def build_nodus_config_for_subsystem_A(
     overrides: Optional[dict[str, Any]] = None,
 ) -> Any:
   """Builds a ``ferminet_cpp.FermiNetConfig`` configured for active subsystem A."""
-  fcpp = _import_ferminet_cpp()
+  fcpp = import_ferminet_cpp()
   sys_A = bundle.system_A
 
   mol_json = []

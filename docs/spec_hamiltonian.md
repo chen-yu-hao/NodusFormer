@@ -1,6 +1,6 @@
 # FermiNet C++ Specification: Hamiltonian, Pseudopotentials (ECP / PH / Gen-PH), PBC Ewald, Observables & GTO/SCF
 
-**Source Audit Scope** (100% line-by-line inspection of `/data2/lyl/VMC/ferminet`):
+**Source Audit Scope** (100% line-by-line inspection of upstream `ferminet`):
 - Core operators: `ferminet/hamiltonian.py`, `ferminet/constants.py`
 - Semi-local ECP: `ferminet/pseudopotential.py`, `ferminet/utils/pseudopotential.py`
 - Position-dependent mass Pseudo-Hamiltonians: `ferminet/pseudo_hamiltonian.py`, `ferminet/gen_ecp.py`, `ferminet/tools/optimize_gen_ecp.py`

@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
+
+pytest.importorskip("pyscf.gto")
+pytest.importorskip("scipy")
+fc = pytest.importorskip("ferminet_cpp")
+
 import pyscf.gto
 import pyscf.scf
-import pytest
 import scipy.linalg
 
-import ferminet_cpp as fc
 import nodusformer_relativistic as nr
 
 

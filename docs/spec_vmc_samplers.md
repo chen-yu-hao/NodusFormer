@@ -1,6 +1,6 @@
 # Specification: VMC Samplers, Loss Functions, Pretraining, and Basis-Anchored / Max-Min Excited-State VMC
 
-> **Scope & Provenance**: Complete mathematical and algorithmic specification of `ferminet/mcmc.py`, `ferminet/samplers/*`, `ferminet/loss.py`, `ferminet/pretrain.py`, `ferminet/basis_anchor.py`, `ferminet/overlap_estimators.py`, `ferminet/basis_anchored_vmc.py`, `ferminet/maxmin_anchor.py`, `ferminet/benchmark_basis_anchor.py`, `ferminet/plot_overlap_tails.py`, `scripts/*`, and all corresponding unit tests in `ferminet/tests/` for the C++ rewrite in `/data2/lyl/VMC/ferminet_cpp`.
+> **Scope & Provenance**: Complete mathematical and algorithmic specification of `ferminet/mcmc.py`, `ferminet/samplers/*`, `ferminet/loss.py`, `ferminet/pretrain.py`, `ferminet/basis_anchor.py`, `ferminet/overlap_estimators.py`, `ferminet/basis_anchored_vmc.py`, `ferminet/maxmin_anchor.py`, `ferminet/benchmark_basis_anchor.py`, `ferminet/plot_overlap_tails.py`, `scripts/*`, and all corresponding unit tests in `ferminet/tests/` for the C++ rewrite in NodusFormer (`ferminet_cpp`).
 
 ---
 

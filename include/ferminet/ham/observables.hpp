@@ -20,10 +20,12 @@ double eval_s2_local(const Wavefunction& wf,
 
 /// Evaluate multi-state `S x S` `<S^2>` matrix `S2_mat = Psi_mat^{-1} * (S^2 Psi)_mat`
 /// matching `ferminet/observables.py::make_s2(..., states=S)`.
+/// Writes the real part into `s2_s_x_s_out` and, when non-null, the imaginary part into `imag_out`.
 void eval_s2_matrix(const Wavefunction& wf,
                     core::ConstMatrixView R_states,
                     core::Arena& arena,
-                    core::Tensor<double>& s2_s_x_s_out);
+                    core::Tensor<double>& s2_s_x_s_out,
+                    core::Tensor<double>* imag_out = nullptr);
 
 /// Evaluate raw electronic position sum `sum_{i=0}^{N_e-1} r_i` (`ferminet/observables.py::make_dipole`).
 std::array<double, 3> eval_electronic_position_sum(core::ConstMatrixView R) noexcept;
@@ -33,10 +35,12 @@ std::array<double, 3> eval_molecular_dipole(const SystemSpec& sys, core::ConstMa
 
 /// Evaluate multi-state `S x S x 3` electronic dipole matrix `Psi_mat^{-1} * D_d * Psi_mat`
 /// matching `ferminet/observables.py::make_dipole(..., states=S)`.
+/// Writes the real part into `dipole_s_x_s_x_3_out` and, when non-null, the imaginary part into `imag_out`.
 void eval_dipole_matrix(const Wavefunction& wf,
                         core::ConstMatrixView R_states,
                         core::Arena& arena,
-                        core::Tensor<double>& dipole_s_x_s_x_3_out);
+                        core::Tensor<double>& dipole_s_x_s_x_3_out,
+                        core::Tensor<double>* imag_out = nullptr);
 
 /// Evaluate bare OBC Hellmann-Feynman nuclear forces `F_I = -dV/dR_I` (`[N_atoms, 3]`) for walker `R`.
 void eval_hellmann_feynman_forces_obc(const SystemSpec& sys,

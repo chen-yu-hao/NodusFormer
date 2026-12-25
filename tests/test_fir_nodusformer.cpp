@@ -39,13 +39,15 @@ double max_rel_err(const double* a, const double* b, std::size_t n) {
 
 double max_abs_err(const double* a, const double* b, std::size_t n) {
   double mx = 0.0;
-  for (std::size_t i = 0; i < n; ++i) mx = std::max(mx, std::abs(a[i] - b[i]));
+  for (std::size_t i = 0; i < n; ++i)
+    mx = std::max(mx, std::abs(a[i] - b[i]));
   return mx;
 }
 
 // Set `register_jastrow/reg_scale` to a non-zero value so every Register Jastrow path is exercised.
 void set_nonzero_reg_scale(FirNodusFormerWavefunction& wf, double val) {
-  if (!wf.layout().reg.enabled) return;
+  if (!wf.layout().reg.enabled)
+    return;
   std::vector<double> th(wf.num_params());
   wf.get_params(th.data());
   th[wf.layout().reg.reg_scale.off] = val;
@@ -91,13 +93,11 @@ struct RecordingKfac final : public KfacBlockAccumulator {
         diag_vecs(blks.size()) {
     for (std::size_t b = 0; b < blks.size(); ++b) {
       const auto& bm = blks[b];
-      if (bm.kfac_type == ParamBlockType::DenseKronecker ||
-          bm.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+      if (bm.kfac_type == ParamBlockType::DenseKronecker || bm.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
         const std::size_t da = bm.in_dim + (bm.has_bias ? 1 : 0);
         A_mats[b].resize({da, da}, true);
         G_mats[b].resize({bm.out_dim, bm.out_dim}, true);
-      } else if (bm.kfac_type == ParamBlockType::Diagonal ||
-                 bm.kfac_type == ParamBlockType::ScaleShiftDiagonal) {
+      } else if (bm.kfac_type == ParamBlockType::Diagonal || bm.kfac_type == ParamBlockType::ScaleShiftDiagonal) {
         diag_vecs[b].assign(bm.size, 0.0);
       }
     }
@@ -109,14 +109,12 @@ struct RecordingKfac final : public KfacBlockAccumulator {
                         core::ConstMatrixView dY_re,
                         core::ConstMatrixView dY_im) override {
     const auto& bm = blocks.at(b);
-    check(bm.kfac_type == ParamBlockType::DenseKronecker ||
-              bm.kfac_type == ParamBlockType::RepeatedDenseKronecker,
+    check(bm.kfac_type == ParamBlockType::DenseKronecker || bm.kfac_type == ParamBlockType::RepeatedDenseKronecker,
           "accumulate_dense called on non-Kronecker block " + bm.name);
     check(has_bias == bm.has_bias, "has_bias mismatch on KFAC block " + bm.name);
     check(X.cols() == bm.in_dim && dY_re.cols() == bm.out_dim && X.rows() == dY_re.rows(),
           "shape mismatch on KFAC block " + bm.name);
-    core::vjp::accumulate_kronecker_stats(X, has_bias, dY_re, dY_im,
-                                          A_mats[b].matrix_view(), G_mats[b].matrix_view(),
+    core::vjp::accumulate_kronecker_stats(X, has_bias, dY_re, dY_im, A_mats[b].matrix_view(), G_mats[b].matrix_view(),
                                           1.0, 2.0);
     dense_hits[b]++;
   }
@@ -135,13 +133,9 @@ struct RecordingKfac final : public KfacBlockAccumulator {
     qmc_hits[b]++;
   }
 
-  void accumulate_diagonal(std::size_t b,
-                           const double* dparam_re,
-                           const double* dparam_im,
-                           std::size_t n) override {
+  void accumulate_diagonal(std::size_t b, const double* dparam_re, const double* dparam_im, std::size_t n) override {
     const auto& bm = blocks.at(b);
-    check(bm.kfac_type == ParamBlockType::Diagonal ||
-              bm.kfac_type == ParamBlockType::ScaleShiftDiagonal,
+    check(bm.kfac_type == ParamBlockType::Diagonal || bm.kfac_type == ParamBlockType::ScaleShiftDiagonal,
           "accumulate_diagonal called on non-diagonal block " + bm.name);
     check(n == bm.size, "diagonal size mismatch on KFAC block " + bm.name);
     for (std::size_t i = 0; i < n; ++i) {
@@ -171,14 +165,13 @@ void verify_jet_fd(const std::string& label,
   std::vector<JetEvalResult> jets(S);
   core::Tensor<double> grad_mat({S, D}, true);
   core::Tensor<double> grad_ph({S, D}, true);
-  wf.eval_states_jet(core::ConstMatrixView(R.data(), 1, D), jets.data(),
-                     grad_mat.matrix_view(), grad_ph.matrix_view(), arena, metric_chol_LT);
+  wf.eval_states_jet(core::ConstMatrixView(R.data(), 1, D), jets.data(), grad_mat.matrix_view(), grad_ph.matrix_view(),
+                     arena, metric_chol_LT);
 
   for (std::size_t s = 0; s < S; ++s) {
-    check(jets[s].psi.sign_or_phase == primal_states[s].sign_or_phase,
-          label + ": jet vs primal sign mismatch");
-    const double lerr = std::abs(jets[s].psi.log_abs - primal_states[s].log_abs) /
-                        std::max(1.0, std::abs(primal_states[s].log_abs));
+    check(jets[s].psi.sign_or_phase == primal_states[s].sign_or_phase, label + ": jet vs primal sign mismatch");
+    const double lerr =
+        std::abs(jets[s].psi.log_abs - primal_states[s].log_abs) / std::max(1.0, std::abs(primal_states[s].log_abs));
     check(lerr < 1e-12, label + ": jet vs primal log_abs mismatch");
   }
 
@@ -194,7 +187,10 @@ void verify_jet_fd(const std::string& label,
 
   for (std::size_t e = 0; e < N; ++e) {
     for (int c = 0; c < 3; ++c) {
-      Rp1 = R; Rm1 = R; Rp2 = R; Rm2 = R;
+      Rp1 = R;
+      Rm1 = R;
+      Rp2 = R;
+      Rm2 = R;
       for (int a = 0; a < 3; ++a) {
         const double dir = metric_chol_LT ? metric_chol_LT[e * 9 + a * 3 + c] : ((a == c) ? 1.0 : 0.0);
         Rp1[e * 3 + a] += h_g * dir;
@@ -208,11 +204,13 @@ void verify_jet_fd(const std::string& label,
       wf.eval_states_log_psi(core::ConstMatrixView(Rm2.data(), 1, D), vm2.data(), arena);
       for (std::size_t s = 0; s < S; ++s) {
         fd_grad(s, e * 3 + static_cast<std::size_t>(c)) =
-            (-vp2[s].log_abs + 8.0 * vp1[s].log_abs - 8.0 * vm1[s].log_abs + vm2[s].log_abs) /
-            (12.0 * h_g);
+            (-vp2[s].log_abs + 8.0 * vp1[s].log_abs - 8.0 * vm1[s].log_abs + vm2[s].log_abs) / (12.0 * h_g);
       }
 
-      Rp1 = R; Rm1 = R; Rp2 = R; Rm2 = R;
+      Rp1 = R;
+      Rm1 = R;
+      Rp2 = R;
+      Rm2 = R;
       for (int a = 0; a < 3; ++a) {
         const double dir = metric_chol_LT ? metric_chol_LT[e * 9 + a * 3 + c] : ((a == c) ? 1.0 : 0.0);
         Rp1[e * 3 + a] += h_l * dir;
@@ -226,8 +224,7 @@ void verify_jet_fd(const std::string& label,
       wf.eval_states_log_psi(core::ConstMatrixView(Rm2.data(), 1, D), vm2.data(), arena);
       for (std::size_t s = 0; s < S; ++s) {
         const double f0 = jets[s].psi.log_abs;
-        fd_lap[s] += (-vp2[s].log_abs + 16.0 * vp1[s].log_abs - 30.0 * f0 +
-                      16.0 * vm1[s].log_abs - vm2[s].log_abs) /
+        fd_lap[s] += (-vp2[s].log_abs + 16.0 * vp1[s].log_abs - 30.0 * f0 + 16.0 * vm1[s].log_abs - vm2[s].log_abs) /
                      (12.0 * h_l * h_l);
       }
     }
@@ -235,10 +232,8 @@ void verify_jet_fd(const std::string& label,
 
   double max_ge = 0.0, max_le = 0.0;
   for (std::size_t s = 0; s < S; ++s) {
-    const double ge = max_rel_err(grad_mat.matrix_view().row_ptr(s),
-                                  fd_grad.matrix_view().row_ptr(s), D);
-    const double le = std::abs(jets[s].lap_log_abs - fd_lap[s]) /
-                      std::max(1.0, std::abs(fd_lap[s]));
+    const double ge = max_rel_err(grad_mat.matrix_view().row_ptr(s), fd_grad.matrix_view().row_ptr(s), D);
+    const double le = std::abs(jets[s].lap_log_abs - fd_lap[s]) / std::max(1.0, std::abs(fd_lap[s]));
     max_ge = std::max(max_ge, ge);
     max_le = std::max(max_le, le);
   }
@@ -260,21 +255,24 @@ void verify_param_grad_fd(const std::string& label,
   std::vector<PsiVal> states(S);
   core::Tensor<double> dp_ana({S, P}, true);
   core::Tensor<double> dp_ph({S, P}, true);
-  wf.eval_states_param_grad(core::ConstMatrixView(R.data(), 1, D), states.data(),
-                            dp_ana.matrix_view(), dp_ph.matrix_view(), arena, nullptr);
+  wf.eval_states_param_grad(core::ConstMatrixView(R.data(), 1, D), states.data(), dp_ana.matrix_view(),
+                            dp_ph.matrix_view(), arena, nullptr);
 
   // Pick at least 3 indices from EVERY parameter block (including bias indices)
   std::vector<std::size_t> test_idx;
   for (const auto& bm : wf.param_blocks()) {
     if (bm.has_bias) {
       test_idx.push_back(bm.bias_offset);
-      if (bm.out_dim > 1) test_idx.push_back(bm.bias_offset + bm.out_dim - 1);
+      if (bm.out_dim > 1)
+        test_idx.push_back(bm.bias_offset + bm.out_dim - 1);
     }
     const std::size_t w_sz = bm.has_bias ? (bm.size - bm.out_dim) : bm.size;
     if (w_sz > 0) {
       test_idx.push_back(bm.offset);
-      if (w_sz > 1) test_idx.push_back(bm.offset + w_sz / 2);
-      if (w_sz > 2) test_idx.push_back(bm.offset + w_sz - 1);
+      if (w_sz > 1)
+        test_idx.push_back(bm.offset + w_sz / 2);
+      if (w_sz > 2)
+        test_idx.push_back(bm.offset + w_sz - 1);
     }
   }
   std::sort(test_idx.begin(), test_idx.end());
@@ -301,12 +299,12 @@ void verify_param_grad_fd(const std::string& label,
       const double fd = (vp[s].log_abs - vm[s].log_abs) / (2.0 * eps);
       const double ana = dp_ana(s, idx);
       const double err = std::abs(ana - fd) / std::max(1.0, std::max(std::abs(ana), std::abs(fd)));
-      if (err > max_err) max_err = err;
+      if (err > max_err)
+        max_err = err;
     }
   }
   wf.set_params(theta0.data());
-  std::printf("[PASS] ParamVJP FD %-29s | checked=%zu/%zu err=%.2e\n",
-              label.c_str(), test_idx.size(), P, max_err);
+  std::printf("[PASS] ParamVJP FD %-29s | checked=%zu/%zu err=%.2e\n", label.c_str(), test_idx.size(), P, max_err);
   check(max_err < tol, label + ": param_grad FD error " + std::to_string(max_err));
 }
 
@@ -338,8 +336,7 @@ void verify_orbitals_vjp_fd(const std::string& label,
   std::vector<double> dp(P, 0.0);
   wf.eval_orbitals_vjp(
       core::ConstMatrixView(R.data(), 1, D), orbs_out,
-      [&](const std::vector<core::Tensor<double>>& orbs,
-          std::vector<core::Tensor<double>>& cot) {
+      [&](const std::vector<core::Tensor<double>>& orbs, std::vector<core::Tensor<double>>& cot) {
         const double inv_n = 1.0 / static_cast<double>(n_orb);
         for (std::size_t i = 0; i < n_orb; ++i) {
           cot[0].data()[i] = 2.0 * (orbs[0].data()[i] - target[i]) * inv_n;
@@ -347,16 +344,17 @@ void verify_orbitals_vjp_fd(const std::string& label,
       },
       dp.data(), arena);
 
-  check(max_abs_err(orbs_out[0].data(), orbs0[0].data(), n_orb) < 1e-13,
-        label + ": eval_orbitals_vjp primal mismatch");
+  check(max_abs_err(orbs_out[0].data(), orbs0[0].data(), n_orb) < 1e-13, label + ": eval_orbitals_vjp primal mismatch");
 
   std::vector<std::size_t> test_idx;
   for (const auto& bm : wf.param_blocks()) {
-    if (bm.has_bias) test_idx.push_back(bm.bias_offset);
+    if (bm.has_bias)
+      test_idx.push_back(bm.bias_offset);
     const std::size_t w_sz = bm.has_bias ? (bm.size - bm.out_dim) : bm.size;
     if (w_sz > 0) {
       test_idx.push_back(bm.offset);
-      if (w_sz > 1) test_idx.push_back(bm.offset + w_sz - 1);
+      if (w_sz > 1)
+        test_idx.push_back(bm.offset + w_sz - 1);
     }
   }
   std::sort(test_idx.begin(), test_idx.end());
@@ -380,11 +378,11 @@ void verify_orbitals_vjp_fd(const std::string& label,
     th[idx] = theta0[idx];
     const double fd = (mp - mm) / (2.0 * eps);
     const double err = std::abs(dp[idx] - fd) / std::max(1.0, std::max(std::abs(dp[idx]), std::abs(fd)));
-    if (err > max_err) max_err = err;
+    if (err > max_err)
+      max_err = err;
   }
   wf.set_params(theta0.data());
-  std::printf("[PASS] OrbVJP FD   %-29s | checked=%zu/%zu err=%.2e\n",
-              label.c_str(), test_idx.size(), P, max_err);
+  std::printf("[PASS] OrbVJP FD   %-29s | checked=%zu/%zu err=%.2e\n", label.c_str(), test_idx.size(), P, max_err);
   check(max_err < tol, label + ": eval_orbitals_vjp FD error " + std::to_string(max_err));
 }
 
@@ -421,8 +419,7 @@ void test_param_tree_and_metadata() {
   const auto& blks = wf.param_blocks();
 
   // Verify dense_steps auto-derivation for L=4 -> {1, 3}
-  check(wf.layout().dense_steps == std::vector<std::size_t>({1, 3}),
-        "auto dense_steps for L=4 must be {1, 3}");
+  check(wf.layout().dense_steps == std::vector<std::size_t>({1, 3}), "auto dense_steps for L=4 must be {1, 3}");
 
   // Verify `fir_sparse_pair_repeat_count`:
   // N=5, c=2.0 -> ceil(0.25*8) = 2 -> 5 * 2 = 10
@@ -435,9 +432,11 @@ void test_param_tree_and_metadata() {
   std::vector<int> covered(wf.num_params(), 0);
   for (const auto& bm : blks) {
     const std::size_t w_sz = bm.has_bias ? (bm.size - bm.out_dim) : bm.size;
-    for (std::size_t i = 0; i < w_sz; ++i) covered[bm.offset + i]++;
+    for (std::size_t i = 0; i < w_sz; ++i)
+      covered[bm.offset + i]++;
     if (bm.has_bias) {
-      for (std::size_t i = 0; i < bm.out_dim; ++i) covered[bm.bias_offset + i]++;
+      for (std::size_t i = 0; i < bm.out_dim; ++i)
+        covered[bm.bias_offset + i]++;
     }
   }
   for (std::size_t i = 0; i < wf.num_params(); ++i) {
@@ -453,7 +452,8 @@ void test_param_tree_and_metadata() {
   // Verify key FiR-NodusFormer block metadata contracts
   auto find_blk = [&](const std::string& name) -> const ParamBlockMeta& {
     for (const auto& bm : blks) {
-      if (bm.name == name) return bm;
+      if (bm.name == name)
+        return bm;
     }
     check(false, "missing expected ParamBlockMeta: " + name);
     return blks[0];
@@ -475,8 +475,7 @@ void test_param_tree_and_metadata() {
   check(find_blk("register_jastrow/mlp/w1").repeat_count == 1, "reg/mlp/w1 repeat_count");
   check(find_blk("register_jastrow/mlp/w2").kfac_type == ParamBlockType::DenseKronecker, "reg/mlp/w2 type");
   check(find_blk("register_jastrow/mlp/w2").has_bias == false, "reg/mlp/w2 has_bias");
-  check(find_blk("register_jastrow/reg_scale").kfac_type == ParamBlockType::ScaleShiftDiagonal,
-        "reg/reg_scale type");
+  check(find_blk("register_jastrow/reg_scale").kfac_type == ParamBlockType::ScaleShiftDiagonal, "reg/reg_scale type");
   check(wf.params_data()[wf.layout().reg.reg_scale.off] == 0.0, "reg_scale must init to 0.0");
   check(find_blk("register_jastrow/w_aq").repeat_count == 5, "reg/w_aq repeat_count");
   check(find_blk("register_jastrow/w_gv").repeat_count == 5, "reg/w_gv repeat_count");
@@ -535,16 +534,18 @@ void test_antisymmetry_multistate_spinpol_1e() {
     set_nonzero_reg_scale(wf, 0.35);
 
     std::vector<double> R = {
-        0.5, -0.3, 0.4,   // e0 (alpha)
-        -0.6, 0.7, -0.2,  // e1 (alpha)
-        1.2, 0.4, 0.8,    // e2 (alpha)
-        -0.3, -0.9, 0.6,  // e3 (beta)
-        0.9, 0.2, -1.1,   // e4 (beta)
+        0.5,  -0.3, 0.4,   // e0 (alpha)
+        -0.6, 0.7,  -0.2,  // e1 (alpha)
+        1.2,  0.4,  0.8,   // e2 (alpha)
+        -0.3, -0.9, 0.6,   // e3 (beta)
+        0.9,  0.2,  -1.1,  // e4 (beta)
     };
     std::vector<double> R_swap_a = R;
-    for (int c = 0; c < 3; ++c) std::swap(R_swap_a[c], R_swap_a[3 + c]);
+    for (int c = 0; c < 3; ++c)
+      std::swap(R_swap_a[c], R_swap_a[3 + c]);
     std::vector<double> R_swap_b = R;
-    for (int c = 0; c < 3; ++c) std::swap(R_swap_b[9 + c], R_swap_b[12 + c]);
+    for (int c = 0; c < 3; ++c)
+      std::swap(R_swap_b[9 + c], R_swap_b[12 + c]);
 
     PsiVal s0[2], sa[2], sb[2];
     wf.eval_states_log_psi(core::ConstMatrixView(R.data(), 1, 15), s0, arena);
@@ -594,11 +595,11 @@ void test_antisymmetry_multistate_spinpol_1e() {
 
     // Swap e0 <-> e2
     std::vector<double> R_sw = R;
-    for (int c = 0; c < 3; ++c) std::swap(R_sw[c], R_sw[6 + c]);
+    for (int c = 0; c < 3; ++c)
+      std::swap(R_sw[c], R_sw[6 + c]);
     PsiVal p0 = wf.eval_log_psi(core::ConstMatrixView(R.data(), 1, 9), arena);
     PsiVal p1 = wf.eval_log_psi(core::ConstMatrixView(R_sw.data(), 1, 9), arena);
-    check(std::abs(p0.sign_or_phase + p1.sign_or_phase) < 1e-12 &&
-              std::abs(p0.log_abs - p1.log_abs) < 1e-11,
+    check(std::abs(p0.sign_or_phase + p1.sign_or_phase) < 1e-12 && std::abs(p0.log_abs - p1.log_abs) < 1e-11,
           "spin-polarized antisymmetry failed");
   }
 
@@ -653,8 +654,7 @@ void test_c2_continuity_cutoffs() {
     const double c = 5.0;
     double g = 0, dg = 0, d2g = 0;
     check(eval_p4_cutoff_u(0.0, c, g, dg, d2g), "u=0 must be active");
-    check(std::abs(g - 1.0) < 1e-15 && std::abs(dg) < 1e-15 &&
-              std::abs(d2g - (-30.0 / (c * c * c * c))) < 1e-14,
+    check(std::abs(g - 1.0) < 1e-15 && std::abs(dg) < 1e-15 && std::abs(d2g - (-30.0 / (c * c * c * c))) < 1e-14,
           "u=0 cutoff derivatives mismatch");
     const double r_near = c * (1.0 - 1e-6);
     check(eval_p4_cutoff_u(r_near * r_near, c, g, dg, d2g), "r near c- must be active");
@@ -663,12 +663,8 @@ void test_c2_continuity_cutoffs() {
           "u=c^2 must be inactive and zero");
   }
 
-  auto check_sweep = [&](const std::string& name,
-                         const FirNodusFormerWavefunction& wf,
-                         std::vector<double> R_base,
-                         std::size_t move_elec,
-                         const double origin[3],
-                         double cutoff) {
+  auto check_sweep = [&](const std::string& name, const FirNodusFormerWavefunction& wf, std::vector<double> R_base,
+                         std::size_t move_elec, const double origin[3], double cutoff) {
     const std::size_t D = R_base.size();
     const double dir[3] = {0.6, 0.8, 0.0};  // unit vector
     const double eps = 1e-5;
@@ -683,17 +679,13 @@ void test_c2_continuity_cutoffs() {
     JetEvalResult j0 = wf.eval_jet(core::ConstMatrixView(R_0.data(), 1, D), g0.data(), nullptr, arena);
     JetEvalResult jp = wf.eval_jet(core::ConstMatrixView(R_p.data(), 1, D), gp.data(), nullptr, arena);
 
-    const double dval = std::max(std::abs(jm.psi.log_abs - j0.psi.log_abs),
-                                 std::abs(jp.psi.log_abs - j0.psi.log_abs));
-    const double dgrad = std::max(max_rel_err(gm.data(), g0.data(), D),
-                                  max_rel_err(gp.data(), g0.data(), D));
+    const double dval = std::max(std::abs(jm.psi.log_abs - j0.psi.log_abs), std::abs(jp.psi.log_abs - j0.psi.log_abs));
+    const double dgrad = std::max(max_rel_err(gm.data(), g0.data(), D), max_rel_err(gp.data(), g0.data(), D));
     // For a smooth C^2 function with Lipschitz 2nd derivative, jumping by eps = 1e-5 changes
     // value/grad/lap by O(eps) (whereas a C^1/C^0 kink would have an O(1) jump in lap/grad!).
-    const double dlap = std::max(std::abs(jm.lap_log_abs - j0.lap_log_abs),
-                                 std::abs(jp.lap_log_abs - j0.lap_log_abs)) /
+    const double dlap = std::max(std::abs(jm.lap_log_abs - j0.lap_log_abs), std::abs(jp.lap_log_abs - j0.lap_log_abs)) /
                         std::max(1.0, std::abs(j0.lap_log_abs));
-    std::printf("[PASS] C2 continuity %-23s | dval=%.2e dgrad=%.2e dlap=%.2e\n",
-                name.c_str(), dval, dgrad, dlap);
+    std::printf("[PASS] C2 continuity %-23s | dval=%.2e dgrad=%.2e dlap=%.2e\n", name.c_str(), dval, dgrad, dlap);
     check(dval < 1e-3 && dgrad < 1e-3 && dlap < 5e-3,
           name + ": C2 discontinuity across cutoff (dlap=" + std::to_string(dlap) + ")");
   };
@@ -705,10 +697,10 @@ void test_c2_continuity_cutoffs() {
   };
   sys.nspins = {2, 2};
   std::vector<double> R_init = {
-      0.3, 0.2, 0.1,    // e0
-      1.5, 0.2, 0.1,    // e1
-      -0.6, -0.5, 0.4,  // e2
-      2.2, -0.4, -0.3,  // e3
+      0.3,  0.2,  0.1,   // e0
+      1.5,  0.2,  0.1,   // e1
+      -0.6, -0.5, 0.4,   // e2
+      2.2,  -0.4, -0.3,  // e3
   };
 
   // 3b. `ee_cutoff` continuity (with dense_steps={1,3} and Register Jastrow active!)
@@ -764,8 +756,8 @@ void test_c2_continuity_cutoffs() {
   }
 
   // 3d. `envelope_cutoff` continuity across kIsotropic, kBottleneck, kDiagonal, kFull
-  for (EnvelopeKind ek : {EnvelopeKind::kIsotropic, EnvelopeKind::kBottleneck,
-                          EnvelopeKind::kDiagonal, EnvelopeKind::kFull}) {
+  for (EnvelopeKind ek :
+       {EnvelopeKind::kIsotropic, EnvelopeKind::kBottleneck, EnvelopeKind::kDiagonal, EnvelopeKind::kFull}) {
     FirNodusFormerConfig cfg;
     cfg.determinants = 2;
     cfg.embed_dim = 10;
@@ -826,11 +818,7 @@ void test_fd_matrix() {
   };
   sys.nspins = {3, 2};
   std::vector<double> R = {
-      0.4, -0.3, 0.5,
-      -0.6, 0.8, 0.2,
-      0.2, 1.5, 0.9,
-      -0.5, -1.2, 1.0,
-      0.9, 0.1, -0.7,
+      0.4, -0.3, 0.5, -0.6, 0.8, 0.2, 0.2, 1.5, 0.9, -0.5, -1.2, 1.0, 0.9, 0.1, -0.7,
   };
   auto LT = make_anisotropic_metric(5);
 
@@ -932,10 +920,7 @@ void test_zero_neighbor_and_dense_equivalence() {
   };
   sys.nspins = {2, 2};
   std::vector<double> R = {
-      0.5, -0.3, 0.4,
-      -0.8, 0.6, -0.2,
-      1.3, 0.7, 0.9,
-      -0.2, -1.1, 0.8,
+      0.5, -0.3, 0.4, -0.8, 0.6, -0.2, 1.3, 0.7, 0.9, -0.2, -1.1, 0.8,
   };
   auto LT = make_anisotropic_metric(4);
 
@@ -972,16 +957,15 @@ void test_zero_neighbor_and_dense_equivalence() {
     wf.eval_param_grad(core::ConstMatrixView(R.data(), 1, 12), dp.data(), nullptr, arena, &kfac);
     for (std::size_t b = 0; b < wf.param_blocks().size(); ++b) {
       const auto& bm = wf.param_blocks()[b];
-      const bool is_sparse_edge =
-          (bm.name.find("/pair_w") != std::string::npos ||
-           bm.name == "neural_jastrow/w1" || bm.name == "neural_jastrow/w2");
+      const bool is_sparse_edge = (bm.name.find("/pair_w") != std::string::npos || bm.name == "neural_jastrow/w1" ||
+                                   bm.name == "neural_jastrow/w2");
       if (is_sparse_edge) {
         check(kfac.dense_hits[b] == 0, "E_u=0 should skip sparse-edge KFAC block " + bm.name);
       } else {
-        const int hits = (bm.kfac_type == ParamBlockType::DenseKronecker ||
-                          bm.kfac_type == ParamBlockType::RepeatedDenseKronecker)
-                             ? kfac.dense_hits[b]
-                             : kfac.diag_hits[b];
+        const int hits =
+            (bm.kfac_type == ParamBlockType::DenseKronecker || bm.kfac_type == ParamBlockType::RepeatedDenseKronecker)
+                ? kfac.dense_hits[b]
+                : kfac.diag_hits[b];
         check(hits == 1, "E_u=0 should still hit non-edge KFAC block " + bm.name);
       }
     }
@@ -1033,8 +1017,7 @@ void test_zero_neighbor_and_dense_equivalence() {
 
     NodusFormerWavefunction wf_nf(sys, nf_cfg, 707ULL);
     FirNodusFormerWavefunction wf_fir(sys, fir_cfg, 707ULL);
-    check(wf_nf.num_params() == wf_fir.num_params(),
-          "dense-limit param count must match NodusFormerWavefunction");
+    check(wf_nf.num_params() == wf_fir.num_params(), "dense-limit param count must match NodusFormerWavefunction");
     // Copy exact NodusFormer parameters into FiR-NodusFormer
     wf_fir.set_params(wf_nf.params_data());
 
@@ -1057,8 +1040,7 @@ void test_zero_neighbor_and_dense_equivalence() {
     JetEvalResult j_nf = wf_nf.eval_jet(Rv, g_nf.data(), nullptr, arena, LT.data());
     JetEvalResult j_fir = wf_fir.eval_jet(Rv, g_fir.data(), nullptr, arena, LT.data());
     const double e_grad = max_rel_err(g_nf.data(), g_fir.data(), D);
-    const double e_lap = std::abs(j_nf.lap_log_abs - j_fir.lap_log_abs) /
-                         std::max(1.0, std::abs(j_nf.lap_log_abs));
+    const double e_lap = std::abs(j_nf.lap_log_abs - j_fir.lap_log_abs) / std::max(1.0, std::abs(j_nf.lap_log_abs));
 
     // Param grad
     std::vector<double> dp_nf(P), dp_fir(P);
@@ -1066,9 +1048,8 @@ void test_zero_neighbor_and_dense_equivalence() {
     wf_fir.eval_param_grad(Rv, dp_fir.data(), nullptr, arena);
     const double e_dp = max_rel_err(dp_nf.data(), dp_fir.data(), P);
 
-    std::printf(
-        "[PASS] dense-limit vs NodusFormer | orb=%.2e log=%.2e grad=%.2e lap=%.2e dp=%.2e\n",
-        e_orb, e_log, e_grad, e_lap, e_dp);
+    std::printf("[PASS] dense-limit vs NodusFormer | orb=%.2e log=%.2e grad=%.2e lap=%.2e dp=%.2e\n", e_orb, e_log,
+                e_grad, e_lap, e_dp);
     check(e_orb < 1e-12 && e_log < 1e-12 && e_grad < 1e-11 && e_lap < 1e-11 && e_dp < 1e-11,
           "dense-limit FiR-NodusFormer vs NodusFormer mismatch");
   }
@@ -1121,14 +1102,14 @@ void test_woodbury_single_electron() {
 
   const std::size_t N = 8, D = 24, S = 2;
   std::vector<double> R = {
-      0.2, 0.3, -0.1,   // e0 near atom 0
-      3.4, -0.4, 0.2,   // e1 near atom 1
-      7.1, 0.5, -0.3,   // e2 near atom 2
-      10.4, -0.2, 0.4,  // e3 near atom 3
-      -0.3, -0.4, 0.5,  // e4 near atom 0
-      3.8, 0.6, -0.4,   // e5 near atom 1
-      6.8, -0.3, 0.5,   // e6 near atom 2
-      10.8, 0.4, -0.5,  // e7 near atom 3
+      0.2,  0.3,  -0.1,  // e0 near atom 0
+      3.4,  -0.4, 0.2,   // e1 near atom 1
+      7.1,  0.5,  -0.3,  // e2 near atom 2
+      10.4, -0.2, 0.4,   // e3 near atom 3
+      -0.3, -0.4, 0.5,   // e4 near atom 0
+      3.8,  0.6,  -0.4,  // e5 near atom 1
+      6.8,  -0.3, 0.5,   // e6 near atom 2
+      10.8, 0.4,  -0.5,  // e7 near atom 3
   };
 
   auto st = wf.init_single_electron(core::ConstMatrixView(R.data(), N, 3), arena);
@@ -1149,28 +1130,28 @@ void test_woodbury_single_electron() {
     core::Tensor<double> cands({nq, 3});
     // Candidate moves for electron 1 (near x=3.4):
     double pts[nq][3] = {
-        {3.5, 0.1, -0.2},   // stay near atom 1 (same neighbors)
-        {0.5, 0.1, 0.0},    // jump into atom 0 cluster (change neighbors!)
-        {5.4, 0.0, 0.0},    // isolated in middle (0 neighbors!)
-        {1.8, 0.3, 0.0},    // straddling jastrow_cutoff vs ee_cutoff
-        {10.6, 0.0, 0.1},   // jump into atom 3 cluster
-        {15.1, 0.0, 0.0},   // outside en_cutoff=4.2, inside envelope_cutoff=5.0 (finite!)
-        {15.5, 0.0, 0.0},   // outside envelope_cutoff=5.0 too -> exact zero node (sign=0, -inf)
+        {3.5, 0.1, -0.2},  // stay near atom 1 (same neighbors)
+        {0.5, 0.1, 0.0},   // jump into atom 0 cluster (change neighbors!)
+        {5.4, 0.0, 0.0},   // isolated in middle (0 neighbors!)
+        {1.8, 0.3, 0.0},   // straddling jastrow_cutoff vs ee_cutoff
+        {10.6, 0.0, 0.1},  // jump into atom 3 cluster
+        {15.1, 0.0, 0.0},  // outside en_cutoff=4.2, inside envelope_cutoff=5.0 (finite!)
+        {15.5, 0.0, 0.0},  // outside envelope_cutoff=5.0 too -> exact zero node (sign=0, -inf)
     };
     for (std::size_t q = 0; q < nq; ++q) {
-      for (int a = 0; a < 3; ++a) cands(q, a) = pts[q][a];
+      for (int a = 0; a < 3; ++a)
+        cands(q, a) = pts[q][a];
     }
 
     std::vector<PsiVal> batch_ms(nq * S);
-    wf.ratios_states_single_electron_batch(*st, /*elec_idx=*/1, cands.matrix_view(),
-                                           batch_ms.data(), arena);
+    wf.ratios_states_single_electron_batch(*st, /*elec_idx=*/1, cands.matrix_view(), batch_ms.data(), arena);
     std::vector<PsiVal> batch_s0(nq);
-    wf.ratios_single_electron_batch(*st, /*elec_idx=*/1, cands.matrix_view(),
-                                    batch_s0.data(), arena);
+    wf.ratios_single_electron_batch(*st, /*elec_idx=*/1, cands.matrix_view(), batch_s0.data(), arena);
 
     for (std::size_t q = 0; q < nq; ++q) {
       std::vector<double> R_tr = R;
-      for (int a = 0; a < 3; ++a) R_tr[3 + a] = pts[q][a];
+      for (int a = 0; a < 3; ++a)
+        R_tr[3 + a] = pts[q][a];
       PsiVal ref_new[2];
       wf.eval_states_log_psi(core::ConstMatrixView(R_tr.data(), 1, D), ref_new, arena);
       for (std::size_t s = 0; s < S; ++s) {
@@ -1178,14 +1159,12 @@ void test_woodbury_single_electron() {
         const PsiVal r_got = batch_ms[q * S + s];
         check(r_got.sign_or_phase == r_ref.sign_or_phase, "batch multi-state ratio sign mismatch");
         if (r_ref.sign_or_phase == 0.0) {
-          check(r_got.log_abs == -std::numeric_limits<double>::infinity(),
-                "zero-node ratio must have -inf log_abs");
+          check(r_got.log_abs == -std::numeric_limits<double>::infinity(), "zero-node ratio must have -inf log_abs");
         } else {
           max_ratio_err = std::max(max_ratio_err, std::abs(r_got.log_abs - r_ref.log_abs));
         }
       }
-      check(batch_s0[q].sign_or_phase == batch_ms[q * S].sign_or_phase,
-            "ratios_single_electron_batch sign mismatch");
+      check(batch_s0[q].sign_or_phase == batch_ms[q * S].sign_or_phase, "ratios_single_electron_batch sign mismatch");
       if (batch_ms[q * S].sign_or_phase != 0.0) {
         check(std::abs(batch_s0[q].log_abs - batch_ms[q * S].log_abs) < 1e-14,
               "ratios_single_electron_batch vs multi-state mismatch");
@@ -1216,17 +1195,16 @@ void test_woodbury_single_electron() {
     const PsiVal rat = wf.ratio_single_electron(*st, e, np, arena);
 
     std::vector<double> R_next = R_cur;
-    for (int a = 0; a < 3; ++a) R_next[e * 3 + a] = np[a];
+    for (int a = 0; a < 3; ++a)
+      R_next[e * 3 + a] = np[a];
     PsiVal psi_prev[2], psi_next[2];
     wf.eval_states_log_psi(core::ConstMatrixView(R_cur.data(), 1, D), psi_prev, arena);
     wf.eval_states_log_psi(core::ConstMatrixView(R_next.data(), 1, D), psi_next, arena);
     const PsiVal rat_ref = PsiVal::ratio(psi_next[0], psi_prev[0]);
 
-    check(rat.sign_or_phase == rat_ref.sign_or_phase,
-          "trial " + std::to_string(trial) + " ratio sign mismatch");
+    check(rat.sign_or_phase == rat_ref.sign_or_phase, "trial " + std::to_string(trial) + " ratio sign mismatch");
     if (rat_ref.sign_or_phase == 0.0) {
-      check(rat.log_abs == -std::numeric_limits<double>::infinity(),
-            "zero-node trial ratio must be -inf");
+      check(rat.log_abs == -std::numeric_limits<double>::infinity(), "zero-node trial ratio must be -inf");
       continue;  // reject zero-density move (exact Metropolis behavior)
     }
     max_ratio_err = std::max(max_ratio_err, std::abs(rat.log_abs - rat_ref.log_abs));
@@ -1244,12 +1222,12 @@ void test_woodbury_single_electron() {
   {
     double far_pt[3] = {50.0, 50.0, 50.0};
     wf.accept_single_electron(*st, 0, far_pt, arena);
-    check(st->current_psi.sign_or_phase == 0.0 &&
-              st->current_psi.log_abs == -std::numeric_limits<double>::infinity(),
+    check(st->current_psi.sign_or_phase == 0.0 && st->current_psi.log_abs == -std::numeric_limits<double>::infinity(),
           "accepting zero-node move should record (0, -inf)");
     double back_pt[3] = {0.1, 0.2, 0.3};
     wf.accept_single_electron(*st, 0, back_pt, arena);
-    for (int a = 0; a < 3; ++a) R_cur[a] = back_pt[a];
+    for (int a = 0; a < 3; ++a)
+      R_cur[a] = back_pt[a];
     PsiVal rec_ref[2];
     wf.eval_states_log_psi(core::ConstMatrixView(R_cur.data(), 1, D), rec_ref, arena);
     check(st->current_psi.sign_or_phase == rec_ref[0].sign_or_phase &&
@@ -1263,14 +1241,14 @@ void test_woodbury_single_electron() {
   {
     auto check_rebuilt_accept = [&](const double* np, const std::string& what) {
       std::vector<double> R_mv = R_cur;
-      for (int a = 0; a < 3; ++a) R_mv[a] = np[a];
+      for (int a = 0; a < 3; ++a)
+        R_mv[a] = np[a];
       PsiVal ref_old[2], ref_new[2];
       wf.eval_states_log_psi(core::ConstMatrixView(R_cur.data(), 1, D), ref_old, arena);
       wf.eval_states_log_psi(core::ConstMatrixView(R_mv.data(), 1, D), ref_new, arena);
       const PsiVal r_ref = PsiVal::ratio(ref_new[0], ref_old[0]);
       const PsiVal r_got = wf.ratio_single_electron(*st, 0, np, arena);
-      check(r_got.sign_or_phase == r_ref.sign_or_phase &&
-                std::abs(r_got.log_abs - r_ref.log_abs) < 1e-11,
+      check(r_got.sign_or_phase == r_ref.sign_or_phase && std::abs(r_got.log_abs - r_ref.log_abs) < 1e-11,
             "stale-state ratio after " + what + " mismatch");
       wf.accept_single_electron(*st, 0, np, arena);
       R_cur = R_mv;
@@ -1281,7 +1259,8 @@ void test_woodbury_single_electron() {
 
     std::vector<double> theta(wf.num_params());
     wf.get_params(theta.data());
-    for (std::size_t p = 0; p < theta.size(); p += 7) theta[p] *= 1.03;
+    for (std::size_t p = 0; p < theta.size(); p += 7)
+      theta[p] *= 1.03;
     wf.set_params(theta.data());
     const double np1[3] = {0.15, 0.25, 0.35};
     check_rebuilt_accept(np1, "set_params");
@@ -1297,21 +1276,20 @@ void test_woodbury_single_electron() {
     // Rebuilt state is current again: Woodbury ratio (electron 2) matches full evaluation.
     const double np4[3] = {7.0, 0.4, -0.2};
     std::vector<double> R_mv = R_cur;
-    for (int a = 0; a < 3; ++a) R_mv[2 * 3 + a] = np4[a];
+    for (int a = 0; a < 3; ++a)
+      R_mv[2 * 3 + a] = np4[a];
     PsiVal ref_old[2], ref_new[2];
     wf.eval_states_log_psi(core::ConstMatrixView(R_cur.data(), 1, D), ref_old, arena);
     wf.eval_states_log_psi(core::ConstMatrixView(R_mv.data(), 1, D), ref_new, arena);
     const PsiVal r_ref = PsiVal::ratio(ref_new[0], ref_old[0]);
     const PsiVal r_got = wf.ratio_single_electron(*st, 2, np4, arena);
-    check(r_got.sign_or_phase == r_ref.sign_or_phase &&
-              std::abs(r_got.log_abs - r_ref.log_abs) < 1e-11,
+    check(r_got.sign_or_phase == r_ref.sign_or_phase && std::abs(r_got.log_abs - r_ref.log_abs) < 1e-11,
           "Woodbury ratio after stale-state rebuild mismatch");
   }
 
-  std::printf("[PASS] Woodbury single-electron  | 25 moves ratio_err=%.2e accept_err=%.2e\n",
-              max_ratio_err, max_accept_err);
-  check(max_ratio_err < 1e-11 && max_accept_err < 1e-11,
-        "Woodbury single-electron parity exceeded 1e-11");
+  std::printf("[PASS] Woodbury single-electron  | 25 moves ratio_err=%.2e accept_err=%.2e\n", max_ratio_err,
+              max_accept_err);
+  check(max_ratio_err < 1e-11 && max_accept_err < 1e-11, "Woodbury single-electron parity exceeded 1e-11");
 }
 
 // =============================================================================
@@ -1323,15 +1301,12 @@ void test_kfac_exact_verification() {
 
   SystemSpec sys;
   sys.atoms = {
-      Atom{"C", 6, {0.0, 0.0, 0.0}},
-      Atom{"H", 1, {4.0, 0.0, 0.0}},  // far atom outside en_cutoff!
+      Atom{"C", 6, {0.0, 0.0, 0.0}}, Atom{"H", 1, {4.0, 0.0, 0.0}},  // far atom outside en_cutoff!
   };
   sys.nspins = {2, 2};
   std::vector<double> R = {
-      0.3, 0.2, 0.1,
-      -0.4, 0.5, -0.2,
-      0.6, -0.4, 0.3,
-      3.8, 0.2, -0.1,  // electron 3 close to atom 1, far from atom 0 and other electrons!
+      0.3, 0.2,  0.1, -0.4, 0.5, -0.2,
+      0.6, -0.4, 0.3, 3.8,  0.2, -0.1,  // electron 3 close to atom 1, far from atom 0 and other electrons!
   };
 
   FirNodusFormerConfig cfg;
@@ -1343,9 +1318,9 @@ void test_kfac_exact_verification() {
   cfg.qk_dim = 4;
   cfg.mlp_hidden_dims = {10};
   cfg.lowrank_rank = 2;
-  cfg.ee_cutoff = 2.0;        // electrons {0,1,2} form triangle (E_u=3, E=6), electron 3 isolated!
-  cfg.en_cutoff = 2.0;        // electrons {0,1,2} see atom 0 only; electron 3 sees atom 1 only!
-  cfg.jastrow_cutoff = 1.2;   // smaller subset of pairs!
+  cfg.ee_cutoff = 2.0;       // electrons {0,1,2} form triangle (E_u=3, E=6), electron 3 isolated!
+  cfg.en_cutoff = 2.0;       // electrons {0,1,2} see atom 0 only; electron 3 sees atom 1 only!
+  cfg.jastrow_cutoff = 1.2;  // smaller subset of pairs!
   cfg.use_neural_pair_jastrow = true;
   cfg.pair_jastrow_ctx_dim = 4;
   cfg.pair_jastrow_hidden_dim = 6;
@@ -1365,8 +1340,7 @@ void test_kfac_exact_verification() {
   // 1. Every single block must be hit once, with finite symmetric PSD matrices!
   for (std::size_t b = 0; b < wf.param_blocks().size(); ++b) {
     const auto& bm = wf.param_blocks()[b];
-    if (bm.kfac_type == ParamBlockType::DenseKronecker ||
-        bm.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+    if (bm.kfac_type == ParamBlockType::DenseKronecker || bm.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
       check(kfac.dense_hits[b] == 1, "KFAC block not hit: " + bm.name);
       const auto& A = kfac.A_mats[b];
       const auto& G = kfac.G_mats[b];
@@ -1387,8 +1361,7 @@ void test_kfac_exact_verification() {
       // Verify `diag_vecs[b][i] == 2 * dp[offset + i]^2` for EVERY diagonal block!
       for (std::size_t i = 0; i < bm.size; ++i) {
         const double expected = 2.0 * dp[bm.offset + i] * dp[bm.offset + i];
-        const double err = std::abs(kfac.diag_vecs[b][i] - expected) /
-                           std::max(1.0, std::abs(expected));
+        const double err = std::abs(kfac.diag_vecs[b][i] - expected) / std::max(1.0, std::abs(expected));
         check(err < 1e-12, "Diagonal KFAC mismatch on " + bm.name);
       }
     }
@@ -1450,8 +1423,50 @@ void test_kfac_exact_verification() {
     check(std::abs(A(last, last) - 1.0) < 1e-13, "register_jastrow/mlp/w1 A bias entry != 1.0");
   }
 
-  std::printf("[PASS] KFAC exact verification   | all %zu blocks verified to <1e-12\n",
-              wf.param_blocks().size());
+  std::printf("[PASS] KFAC exact verification   | all %zu blocks verified to <1e-12\n", wf.param_blocks().size());
+}
+
+void test_layer_primitives_parity() {
+  SystemSpec he;
+  he.atoms = {Atom{"He", 2, {0.0, 0.0, 0.0}}};
+  he.nspins = {1, 1};
+  FirNodusFormerConfig cfg;
+  cfg.determinants = 2;
+  cfg.num_layers = 2;
+  cfg.embed_dim = 8;
+  cfg.num_heads = 2;
+  cfg.heads_dim = 4;
+  cfg.qk_dim = 4;
+  cfg.mlp_hidden_dims = {8};
+  cfg.lowrank_rank = 2;
+  cfg.feature_layer.rescale_inputs = true;
+  cfg.use_layer_norm = true;
+
+  FirNodusFormerWavefunction wf(he, cfg, 27182ULL);
+  core::Arena arena(8ULL << 20);
+  const double r_he[6] = {0.31, -0.27, 0.44, -0.19, 0.52, -0.15};
+  core::ConstMatrixView R(r_he, 2, 3);
+  std::vector<double> grad(6, 0.0), dp(wf.num_params(), 0.0);
+  const auto jr = wf.eval_jet(R, grad.data(), nullptr, arena);
+  const auto pv = wf.eval_param_grad(R, dp.data(), nullptr, arena);
+  check(std::isfinite(jr.lap_log_abs) && std::abs(jr.psi.log_abs - pv.log_abs) < 1e-13,
+        "Stage 3.2c FIR-NodusFormer primal/jet log_abs mismatch");
+
+  std::vector<double> params(wf.num_params());
+  wf.get_params(params.data());
+  const double h_p = 1e-6;
+  for (std::size_t idx : {wf.layout().norm_a0.off, wf.layout().norm_g[0].off, wf.layout().attn_l0.pair_w.off_w}) {
+    auto pp = params, pm = params;
+    pp[idx] += h_p;
+    pm[idx] -= h_p;
+    wf.set_params(pp.data());
+    const double lp = wf.eval_log_psi(R, arena).log_abs;
+    wf.set_params(pm.data());
+    const double lm = wf.eval_log_psi(R, arena).log_abs;
+    const double fd = (lp - lm) / (2.0 * h_p);
+    check(std::abs(dp[idx] - fd) < 1e-6, "Stage 3.2c FIR-NodusFormer VJP FD mismatch");
+  }
+  std::printf("[PASS] Stage 3.2c layer_primitives parity (FIR-NodusFormer)\n");
 }
 
 }  // namespace
@@ -1464,6 +1479,7 @@ int main() {
   test_zero_neighbor_and_dense_equivalence();
   test_woodbury_single_electron();
   test_kfac_exact_verification();
+  test_layer_primitives_parity();
 
   std::printf("ALL CPU FIR-NODUSFORMER TESTS PASSED!\n");
   return 0;

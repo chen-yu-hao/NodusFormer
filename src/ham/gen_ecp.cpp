@@ -37,16 +37,22 @@ inline void horner_val_and_deriv(double s,
 }
 
 inline double int_pow_pos(double r, double r2, int p) noexcept {
-  if (p <= 0) return 1.0;
-  if (p == 1) return r;
-  if (p == 2) return r2;
-  if (p == 3) return r2 * r;
-  if (p == 4) return r2 * r2;
+  if (p <= 0)
+    return 1.0;
+  if (p == 1)
+    return r;
+  if (p == 2)
+    return r2;
+  if (p == 3)
+    return r2 * r;
+  if (p == 4)
+    return r2 * r2;
   double acc = 1.0;
   double base = r;
   int e = p;
   while (e > 0) {
-    if (e & 1) acc *= base;
+    if (e & 1)
+      acc *= base;
     base *= base;
     e >>= 1;
   }
@@ -61,7 +67,8 @@ void eval_spec_a_g_np(const GenECPElementSpec& spec,
                       double& gp_v) noexcept {
   a_v = ap_v = g_v = gp_v = 0.0;
   for (const auto& t : spec.a_terms) {
-    if (t.coeff == 0.0) continue;
+    if (t.coeff == 0.0)
+      continue;
     const double e = std::exp(-t.alpha * s);
     const double sp = (t.power == 0) ? 1.0 : std::pow(s, t.power);
     a_v += t.coeff * sp * e;
@@ -73,7 +80,8 @@ void eval_spec_a_g_np(const GenECPElementSpec& spec,
     }
   }
   for (const auto& t : spec.g_terms) {
-    if (t.coeff == 0.0) continue;
+    if (t.coeff == 0.0)
+      continue;
     const double e = std::exp(-t.alpha * s);
     const double sq = (t.power == 0) ? 1.0 : std::pow(s, t.power);
     g_v += t.coeff * sq * e;
@@ -87,7 +95,8 @@ void eval_spec_a_g_np(const GenECPElementSpec& spec,
 }
 
 double compute_spec_mass_cutoff(const GenECPElementSpec& spec, double tol) noexcept {
-  if (!spec.has_mass_perturbation() || tol <= 0.0) return 0.0;
+  if (!spec.has_mass_perturbation() || tol <= 0.0)
+    return 0.0;
   // Scan fine grid from r = 20.0 down to 0.0 to find exact last radius exceeding tol
   constexpr int kSteps = 4000;
   constexpr double kRMax = 20.0;
@@ -106,7 +115,8 @@ double compute_spec_mass_cutoff(const GenECPElementSpec& spec, double tol) noexc
 }
 
 double compute_erf_local_cutoff(const GenECPElementSpec& spec, double tol) noexcept {
-  if (!spec.erf_alpha.has_value() || tol <= 0.0) return 0.0;
+  if (!spec.erf_alpha.has_value() || tol <= 0.0)
+    return 0.0;
   const double a0 = *spec.erf_alpha;
   constexpr int kSteps = 4000;
   constexpr double kRMax = 20.0;
@@ -134,9 +144,11 @@ struct MiniJsonVal {
   std::vector<std::pair<std::string, MiniJsonVal>> obj;
 
   const MiniJsonVal* find(const std::string& key) const {
-    if (type != kObj) return nullptr;
+    if (type != kObj)
+      return nullptr;
     for (const auto& kv : obj) {
-      if (kv.first == key) return &kv.second;
+      if (kv.first == key)
+        return &kv.second;
     }
     return nullptr;
   }
@@ -153,7 +165,8 @@ class MiniJsonParser {
 
  private:
   void skip_ws() {
-    while (pos_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+    while (pos_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[pos_])))
+      ++pos_;
   }
 
   char peek() {
@@ -221,7 +234,8 @@ class MiniJsonParser {
       }
       while (true) {
         std::string key = parse_str();
-        if (peek() != ':') throw std::invalid_argument("Expected ':' in JSON object");
+        if (peek() != ':')
+          throw std::invalid_argument("Expected ':' in JSON object");
         ++pos_;
         v.obj.emplace_back(std::move(key), parse_val());
         const char sep = peek();
@@ -274,34 +288,36 @@ class MiniJsonParser {
 
 GenECPElementSpec spec_from_json_obj(const MiniJsonVal& obj, const std::string& fallback_sym) {
   GenECPElementSpec sp;
-  if (const auto* s = obj.find("symbol")) sp.symbol = s->str;
-  if (sp.symbol.empty()) sp.symbol = canonical_element_symbol(fallback_sym);
-  if (const auto* ce = obj.find("core_electrons")) sp.core_electrons = static_cast<int>(ce->num);
-  if (const auto* ze = obj.find("z_eff")) sp.z_eff = ze->num;
+  if (const auto* s = obj.find("symbol"))
+    sp.symbol = s->str;
+  if (sp.symbol.empty())
+    sp.symbol = canonical_element_symbol(fallback_sym);
+  if (const auto* ce = obj.find("core_electrons"))
+    sp.core_electrons = static_cast<int>(ce->num);
+  if (const auto* ze = obj.find("z_eff"))
+    sp.z_eff = ze->num;
   if (const auto* ea = obj.find("erf_alpha")) {
-    if (ea->type == MiniJsonVal::kNum) sp.erf_alpha = ea->num;
+    if (ea->type == MiniJsonVal::kNum)
+      sp.erf_alpha = ea->num;
   }
   if (const auto* at = obj.find("a_terms")) {
     for (const auto& t : at->arr) {
       if (t.arr.size() >= 3) {
-        sp.a_terms.push_back(
-            GenPolyGaussianTerm{static_cast<int>(t.arr[0].num), t.arr[1].num, t.arr[2].num});
+        sp.a_terms.push_back(GenPolyGaussianTerm{static_cast<int>(t.arr[0].num), t.arr[1].num, t.arr[2].num});
       }
     }
   }
   if (const auto* gt = obj.find("g_terms")) {
     for (const auto& t : gt->arr) {
       if (t.arr.size() >= 3) {
-        sp.g_terms.push_back(
-            GenPolyGaussianTerm{static_cast<int>(t.arr[0].num), t.arr[1].num, t.arr[2].num});
+        sp.g_terms.push_back(GenPolyGaussianTerm{static_cast<int>(t.arr[0].num), t.arr[1].num, t.arr[2].num});
       }
     }
   }
   if (const auto* lt = obj.find("local_ecp")) {
     for (const auto& t : lt->arr) {
       if (t.arr.size() >= 3) {
-        sp.local_ecp.push_back(
-            ECPGaussianTerm{-1, static_cast<int>(t.arr[0].num), t.arr[1].num, t.arr[2].num});
+        sp.local_ecp.push_back(ECPGaussianTerm{-1, static_cast<int>(t.arr[0].num), t.arr[1].num, t.arr[2].num});
       }
     }
   }
@@ -311,8 +327,7 @@ GenECPElementSpec spec_from_json_obj(const MiniJsonVal& obj, const std::string& 
         const int lv = static_cast<int>(ch_pair.arr[0].num);
         for (const auto& t : ch_pair.arr[1].arr) {
           if (t.arr.size() >= 3) {
-            sp.delta_nl_ecp.push_back(
-                ECPGaussianTerm{lv, static_cast<int>(t.arr[0].num), t.arr[1].num, t.arr[2].num});
+            sp.delta_nl_ecp.push_back(ECPGaussianTerm{lv, static_cast<int>(t.arr[0].num), t.arr[1].num, t.arr[2].num});
           }
         }
       }
@@ -325,17 +340,20 @@ GenECPElementSpec spec_from_json_obj(const MiniJsonVal& obj, const std::string& 
 
 bool GenECPElementSpec::has_mass_perturbation() const noexcept {
   for (const auto& t : a_terms) {
-    if (t.coeff != 0.0) return true;
+    if (t.coeff != 0.0)
+      return true;
   }
   for (const auto& t : g_terms) {
-    if (t.coeff != 0.0) return true;
+    if (t.coeff != 0.0)
+      return true;
   }
   return false;
 }
 
 bool GenECPElementSpec::is_pure_local() const noexcept {
   for (const auto& t : delta_nl_ecp) {
-    if (t.coeff != 0.0) return false;
+    if (t.coeff != 0.0)
+      return false;
   }
   return true;
 }
@@ -361,9 +379,11 @@ std::string normalize_gen_preset_key(const std::string& raw) {
   std::string out;
   out.reserve(raw.size());
   for (unsigned char ch : raw) {
-    if (std::isspace(ch)) continue;
+    if (std::isspace(ch))
+      continue;
     char c = static_cast<char>(std::tolower(ch));
-    if (c == '-') c = '_';
+    if (c == '-')
+      c = '_';
     out.push_back(c);
   }
   return out;
@@ -374,16 +394,15 @@ GenECPElementSpec decode_raw_gen_entry(const detail::RawGenECPEntry& r) {
   sp.symbol = r.symbol;
   sp.core_electrons = r.core_electrons;
   sp.z_eff = r.z_eff;
-  if (r.has_erf_alpha) sp.erf_alpha = r.erf_alpha;
+  if (r.has_erf_alpha)
+    sp.erf_alpha = r.erf_alpha;
   sp.a_terms.reserve(r.n_a_terms);
   for (std::size_t k = 0; k < r.n_a_terms; ++k) {
-    sp.a_terms.push_back(
-        GenPolyGaussianTerm{r.a_terms[k].power, r.a_terms[k].alpha, r.a_terms[k].coeff});
+    sp.a_terms.push_back(GenPolyGaussianTerm{r.a_terms[k].power, r.a_terms[k].alpha, r.a_terms[k].coeff});
   }
   sp.g_terms.reserve(r.n_g_terms);
   for (std::size_t k = 0; k < r.n_g_terms; ++k) {
-    sp.g_terms.push_back(
-        GenPolyGaussianTerm{r.g_terms[k].power, r.g_terms[k].alpha, r.g_terms[k].coeff});
+    sp.g_terms.push_back(GenPolyGaussianTerm{r.g_terms[k].power, r.g_terms[k].alpha, r.g_terms[k].coeff});
   }
   sp.local_ecp.reserve(r.n_local_terms);
   for (std::size_t k = 0; k < r.n_local_terms; ++k) {
@@ -398,8 +417,7 @@ GenECPElementSpec decode_raw_gen_entry(const detail::RawGenECPEntry& r) {
   return sp;
 }
 
-const detail::RawGenECPEntry* select_raw_gen_registry(const std::string& preset,
-                                                      std::size_t& count) noexcept {
+const detail::RawGenECPEntry* select_raw_gen_registry(const std::string& preset, std::size_t& count) {
   const std::string k = normalize_gen_preset_key(preset);
   if (k == "gen_ecp" || k == "gen_ph" || k == "genph") {
     return detail::raw_gen_ecp_registry(count);
@@ -407,8 +425,8 @@ const detail::RawGenECPEntry* select_raw_gen_registry(const std::string& preset,
   if (k == "gen_ph_sf6" || k == "gen_ecp_sf6" || k == "sf6_gen_ph" || k == "sf6_gen_ecp") {
     return detail::raw_gen_ecp_sf6_registry(count);
   }
-  if (k == "gen_ph_sf6_pure" || k == "gen_ecp_sf6_pure" || k == "sf6_gen_ph_pure" ||
-      k == "sf6_gen_ecp_pure" || k == "gen_ph_sf6_pure_local") {
+  if (k == "gen_ph_sf6_pure" || k == "gen_ecp_sf6_pure" || k == "sf6_gen_ph_pure" || k == "sf6_gen_ecp_pure" ||
+      k == "gen_ph_sf6_pure_local") {
     return detail::raw_gen_ecp_sf6_pure_registry(count);
   }
   count = 0;
@@ -417,12 +435,13 @@ const detail::RawGenECPEntry* select_raw_gen_registry(const std::string& preset,
 
 }  // namespace
 
-bool is_builtin_gen_ecp_element(const std::string& symbol) noexcept {
+bool is_builtin_gen_ecp_element(const std::string& symbol) {
   const std::string canon = canonical_element_symbol(symbol);
   std::size_t count = 0;
   const detail::RawGenECPEntry* reg = detail::raw_gen_ecp_registry(count);
   for (std::size_t i = 0; i < count; ++i) {
-    if (canon == reg[i].symbol) return true;
+    if (canon == reg[i].symbol)
+      return true;
   }
   return false;
 }
@@ -438,13 +457,12 @@ std::vector<std::string> builtin_gen_ecp_elements() {
   return out;
 }
 
-bool is_builtin_gen_ecp_preset(const std::string& preset) noexcept {
+bool is_builtin_gen_ecp_preset(const std::string& preset) {
   std::size_t count = 0;
   return select_raw_gen_registry(preset, count) != nullptr;
 }
 
-GenECPElementSpec load_builtin_gen_ecp_preset(const std::string& preset,
-                                              const std::string& symbol) {
+GenECPElementSpec load_builtin_gen_ecp_preset(const std::string& preset, const std::string& symbol) {
   std::size_t count = 0;
   const detail::RawGenECPEntry* reg = select_raw_gen_registry(preset, count);
   if (!reg) {
@@ -456,16 +474,14 @@ GenECPElementSpec load_builtin_gen_ecp_preset(const std::string& preset,
       return decode_raw_gen_entry(reg[i]);
     }
   }
-  throw std::invalid_argument("Built-in GenECP preset '" + preset +
-                              "' not registered for element: " + symbol);
+  throw std::invalid_argument("Built-in GenECP preset '" + preset + "' not registered for element: " + symbol);
 }
 
 GenECPElementSpec load_builtin_gen_ecp(const std::string& symbol) {
   return load_builtin_gen_ecp_preset("gen_ecp", symbol);
 }
 
-GenECPElementSpec parse_gen_ecp_json(const std::string& json_text_or_path,
-                                     const std::string& symbol) {
+GenECPElementSpec parse_gen_ecp_json(const std::string& json_text_or_path, const std::string& symbol) {
   std::string content = json_text_or_path;
   if (json_text_or_path.find('{') == std::string::npos) {
     std::ifstream ifs(json_text_or_path);
@@ -523,11 +539,13 @@ GenMassTable::GenMassTable(const SystemSpec& sys,
                            double mass_cutoff_tol)
     : sys_(sys) {
   const std::size_t na = sys_.atoms.size();
-  if (per_atom_specs.size() != na) return;
+  if (per_atom_specs.size() != na)
+    return;
 
   for (std::size_t ia = 0; ia < na; ++ia) {
     const GenECPElementSpec* sp = per_atom_specs[ia];
-    if (!sp || !sp->has_mass_perturbation()) continue;
+    if (!sp || !sp->has_mass_perturbation())
+      continue;
 
     AtomMassEntry entry;
     entry.atom_idx = ia;
@@ -545,7 +563,8 @@ GenMassTable::GenMassTable(const SystemSpec& sys,
     };
 
     for (const auto& t : sp->a_terms) {
-      if (t.coeff == 0.0) continue;
+      if (t.coeff == 0.0)
+        continue;
       auto& grp = find_or_add_exp(t.alpha);
       if (grp.a_coeffs.size() <= static_cast<std::size_t>(t.power)) {
         grp.a_coeffs.resize(static_cast<std::size_t>(t.power) + 1, 0.0);
@@ -553,7 +572,8 @@ GenMassTable::GenMassTable(const SystemSpec& sys,
       grp.a_coeffs[static_cast<std::size_t>(t.power)] += t.coeff;
     }
     for (const auto& t : sp->g_terms) {
-      if (t.coeff == 0.0) continue;
+      if (t.coeff == 0.0)
+        continue;
       auto& grp = find_or_add_exp(t.alpha);
       if (grp.g_coeffs.size() <= static_cast<std::size_t>(t.power)) {
         grp.g_coeffs.resize(static_cast<std::size_t>(t.power) + 1, 0.0);
@@ -564,7 +584,8 @@ GenMassTable::GenMassTable(const SystemSpec& sys,
     entries_.push_back(std::move(entry));
   }
 
-  if (entries_.empty()) return;
+  if (entries_.empty())
+    return;
 
   pbc_enabled_ = sys_.pbc.enabled;
   if (pbc_enabled_) {
@@ -578,7 +599,8 @@ GenMassTable::GenMassTable(const SystemSpec& sys,
 void GenMassTable::accumulate_mass_and_drift(core::ConstMatrixView R,
                                              double* mass_ne_x_9,
                                              double* drift_ne_x_3) const noexcept {
-  if (!active()) return;
+  if (!active())
+    return;
   const std::size_t ne = sys_.num_electrons();
   assert(R.size() == ne * 3);
   const core::ConstMatrixView R_ne_x_3(R.data(), ne, 3);
@@ -607,7 +629,8 @@ void GenMassTable::accumulate_mass_and_drift(core::ConstMatrixView R,
         const double dy = dy0 + sh[1];
         const double dz = dz0 + sh[2];
         const double s = dx * dx + dy * dy + dz * dz;
-        if (entry.r_cut_mass > 0.0 && s >= rc2) continue;
+        if (entry.r_cut_mass > 0.0 && s >= rc2)
+          continue;
 
         double a_tot = 0.0;
         double g_tot = 0.0;
@@ -661,10 +684,12 @@ GenErfLocalTable::GenErfLocalTable(const SystemSpec& sys,
                                    double local_cutoff_tol)
     : sys_(sys) {
   const std::size_t na = sys_.atoms.size();
-  if (per_atom_specs.size() != na) return;
+  if (per_atom_specs.size() != na)
+    return;
   for (std::size_t ia = 0; ia < na; ++ia) {
     const GenECPElementSpec* sp = per_atom_specs[ia];
-    if (!sp || !sp->erf_alpha.has_value()) continue;
+    if (!sp || !sp->erf_alpha.has_value())
+      continue;
     AtomErfEntry ae;
     ae.atom_idx = ia;
     ae.z_eff = sys_.atoms[ia].charge;
@@ -681,14 +706,25 @@ double GenErfLocalTable::eval_sr_single(std::size_t idx, double r, double r2) co
   const double r_safe = std::max(r, 1e-12);
   double v = 0.0;
   for (const auto& t : ae.local_ecp) {
-    if (t.coeff == 0.0) continue;
+    if (t.coeff == 0.0)
+      continue;
     const double e = std::exp(-t.alpha * r2);
     switch (t.n) {
-      case 0: v += t.coeff * e / (r_safe * r_safe); break;
-      case 1: v += t.coeff * e / r_safe; break;
-      case 2: v += t.coeff * e; break;
-      case 3: v += t.coeff * r * e; break;
-      default: v += t.coeff * int_pow_pos(r, r2, t.n - 2) * e; break;
+      case 0:
+        v += t.coeff * e / (r_safe * r_safe);
+        break;
+      case 1:
+        v += t.coeff * e / r_safe;
+        break;
+      case 2:
+        v += t.coeff * e;
+        break;
+      case 3:
+        v += t.coeff * r * e;
+        break;
+      default:
+        v += t.coeff * int_pow_pos(r, r2, t.n - 2) * e;
+        break;
     }
   }
   return v;
@@ -700,7 +736,8 @@ double GenErfLocalTable::eval_obc_single(std::size_t idx, double r, double r2) c
 }
 
 double GenErfLocalTable::eval_local_obc(core::ConstMatrixView R) const noexcept {
-  if (!active()) return 0.0;
+  if (!active())
+    return 0.0;
   const std::size_t ne = sys_.num_electrons();
   assert(R.size() == ne * 3);
   const core::ConstMatrixView R_ne_x_3(R.data(), ne, 3);
@@ -722,21 +759,21 @@ double GenErfLocalTable::eval_local_obc(core::ConstMatrixView R) const noexcept 
 
 CoreLocalEwaldHook GenErfLocalTable::make_ewald_hook() const {
   CoreLocalEwaldHook hk;
-  if (!active()) return hk;
+  if (!active())
+    return hk;
   hk.r_cut_max = r_cut_max_;
-  for (const auto& ae : entries_) hk.atom_indices.push_back(ae.atom_idx);
+  for (const auto& ae : entries_)
+    hk.atom_indices.push_back(ae.atom_idx);
   GenErfLocalTable copy_self = *this;
   hk.eval_common = [copy_self](std::size_t k, double r, double r2, double gamma) -> double {
     const auto& ae = copy_self.entries()[k];
-    const double v_diff = ae.z_eff * (erf_over_r_exact(r, r2, gamma) -
-                                      erf_over_r_exact(r, r2, ae.erf_alpha));
+    const double v_diff = ae.z_eff * (erf_over_r_exact(r, r2, gamma) - erf_over_r_exact(r, r2, ae.erf_alpha));
     return v_diff + copy_self.eval_sr_single(k, r, r2);
   };
   hk.eval_local_only = [copy_self](std::size_t k, double r, double r2) -> double {
     const auto& ae = copy_self.entries()[k];
     const double r_safe = std::max(r, 1e-12);
-    return ae.z_eff * (std::erfc(ae.erf_alpha * r_safe) / r_safe) +
-           copy_self.eval_sr_single(k, r, r2);
+    return ae.z_eff * (std::erfc(ae.erf_alpha * r_safe) / r_safe) + copy_self.eval_sr_single(k, r, r2);
   };
   return hk;
 }

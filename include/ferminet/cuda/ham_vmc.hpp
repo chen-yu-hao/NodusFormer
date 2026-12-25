@@ -7,15 +7,12 @@
 #include <string>
 #include <vector>
 
+#include "ferminet/core/rng.hpp"
 #include "ferminet/cuda/blas.hpp"
 #include "ferminet/cuda/buffer.hpp"
 #include "ferminet/cuda/kernels.hpp"
 #include "ferminet/cuda/runtime.hpp"
 
-#if defined(__CUDACC__) && !defined(__extension__)
-#define FERMINET_CUDA_HAM_UNDEF_EXT 1
-#define __extension__
-#endif
 #include "ferminet/ham/ecp.hpp"
 #include "ferminet/ham/ewald.hpp"
 #include "ferminet/ham/fde.hpp"
@@ -31,23 +28,20 @@ struct HamiltonianOptions;
 class LocalEnergyEvaluator;
 }  // namespace ferminet::ham
 #endif
-#if defined(FERMINET_CUDA_HAM_UNDEF_EXT)
-#undef __extension__
-#undef FERMINET_CUDA_HAM_UNDEF_EXT
-#endif
 
 namespace ferminet::cuda {
+
+namespace detail {
+struct ExtractedHamTables;
+}  // namespace detail
 
 // =============================================================================
 // 1. Decoupled Device Wavefunction Batch Callbacks (`T = float` & `T = double`)
 // =============================================================================
 
 template <typename T>
-using GpuLogPsiBatchFn = std::function<void(CudaContext& ctx,
-                                            std::size_t batch_size,
-                                            const T* d_R_b_x_d,
-                                            T* d_sign_out,
-                                            T* d_log_abs_out)>;
+using GpuLogPsiBatchFn =
+    std::function<void(CudaContext& ctx, std::size_t batch_size, const T* d_R_b_x_d, T* d_sign_out, T* d_log_abs_out)>;
 
 template <typename T>
 using GpuJetBatchFn = std::function<void(CudaContext& ctx,
@@ -94,7 +88,8 @@ class GpuLocalEnergy {
   /// Construct from `SystemSpec` and full `ham::HamiltonianOptions` (OBC/PBC, `ccecp`, `bfd`, `ph`, `gen_ecp`).
   GpuLocalEnergy(const SystemSpec& sys, const ham::HamiltonianOptions& opts);
 
-  /// Convenience constructor from `SystemSpec`, `ham::PPOptions`, and optional global `pp_type` (`"ccecp"`, `"bfd"`, etc.).
+  /// Convenience constructor from `SystemSpec`, `ham::PPOptions`, and optional global `pp_type` (`"ccecp"`, `"bfd"`,
+  /// etc.).
   GpuLocalEnergy(const SystemSpec& sys,
                  const ham::PPOptions& pp_opts,
                  const std::string& pp_type = "",
@@ -219,7 +214,7 @@ class GpuLocalEnergy {
   double vee_scale_ = 1.0;
   double vee_soft_eps_ = 0.0;
 
-  void init_from_extracted(void* extracted_ptr);
+  void init_from_extracted(detail::ExtractedHamTables* extracted_ptr);
 };
 
 /// Standalone batch CUDA evaluator for Frozen Density Embedding potential on `[B, 3 * N_A]` walkers.
@@ -406,10 +401,7 @@ class GpuScfTarget {
   std::size_t num_electrons() const noexcept { return spec_.system.num_electrons(); }
   std::size_t coord_dim() const noexcept { return spec_.system.coord_dim(); }
 
-  void eval_ao_batch(CudaContext& ctx,
-                     std::size_t num_points,
-                     const T* d_pts_x_3,
-                     T* d_ao_out) const;
+  void eval_ao_batch(CudaContext& ctx, std::size_t num_points, const T* d_pts_x_3, T* d_ao_out) const;
 
   void eval_target_matrices_batch(CudaContext& ctx,
                                   std::size_t batch_size,
@@ -470,8 +462,7 @@ class GpuScfTarget {
   }
 
   GpuJetBatchFn<T> make_jet_fn() const {
-    return [this](CudaContext& ctx, std::size_t B, const T* d_R, T* d_s, T* d_la, T* d_g, T* d_lap,
-                  const T* d_chol) {
+    return [this](CudaContext& ctx, std::size_t B, const T* d_R, T* d_s, T* d_la, T* d_g, T* d_lap, const T* d_chol) {
       this->eval_jet_batch(ctx, B, d_R, d_s, d_la, d_g, d_lap, d_chol);
     };
   }

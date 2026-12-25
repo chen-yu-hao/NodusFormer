@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "ferminet/core/rng.hpp"
 #include "ferminet/cuda/blas.hpp"
 #include "ferminet/cuda/buffer.hpp"
 #include "ferminet/cuda/kernels.hpp"
@@ -12,15 +13,7 @@
 #include "ferminet/net/envelopes.hpp"
 #include "ferminet/net/features.hpp"
 #include "ferminet/net/jastrow.hpp"
-#if defined(__CUDACC__) && !defined(__extension__)
-#define FERMINET_CUDA_SCOPED_EMPTY_EXTENSION_COMMON 1
-#define __extension__
-#endif
 #include "ferminet/net/orbital_det.hpp"
-#ifdef FERMINET_CUDA_SCOPED_EMPTY_EXTENSION_COMMON
-#undef __extension__
-#undef FERMINET_CUDA_SCOPED_EMPTY_EXTENSION_COMMON
-#endif
 
 namespace ferminet::cuda::detail {
 
@@ -36,9 +29,10 @@ struct GpuFeatureParams {
   int d2_in = 0;
   double inv_lattice[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
   double metric[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
-  double z_scale[64]{};
+  const double* d_z_scale = nullptr;
+  int z_scale_len = 0;
 
-  static GpuFeatureParams from_spec(const net::FeatureLayerSpec& s) noexcept {
+  static GpuFeatureParams from_spec(const net::FeatureLayerSpec& s, const double* d_z_scale_ptr = nullptr) noexcept {
     GpuFeatureParams p;
     p.kind = (s.cfg.kind == net::FeatureLayerKind::kPbc) ? 1 : 0;
     p.rescale_inputs = s.cfg.rescale_inputs ? 1 : 0;
@@ -52,17 +46,15 @@ struct GpuFeatureParams {
       p.inv_lattice[i] = s.inv_lattice[static_cast<std::size_t>(i)];
       p.metric[i] = s.metric[static_cast<std::size_t>(i)];
     }
-    for (int i = 0; i < 64; ++i) {
-      p.z_scale[i] =
-          (static_cast<std::size_t>(i) < s.z_scale.size()) ? s.z_scale[static_cast<std::size_t>(i)] : 1.0;
-    }
+    p.d_z_scale = d_z_scale_ptr;
+    p.z_scale_len = (d_z_scale_ptr != nullptr) ? static_cast<int>(s.z_scale.size()) : 0;
     return p;
   }
 };
 
 /// Device-passable POD summary of `JastrowSpec`.
 struct GpuJastrowParams {
-  int enabled = 0;      // 0 = kNone, 1 = kSimpleEE, 2 = kSpatialEE
+  int enabled = 0;  // 0 = kNone, 1 = kSimpleEE, 2 = kSpatialEE
   int pbc_enabled = 0;
   int n_alpha = 0;
   int nelec = 0;
@@ -78,8 +70,10 @@ struct GpuJastrowParams {
   static GpuJastrowParams from_spec(const net::JastrowSpec& s) noexcept {
     GpuJastrowParams p;
     if (s.nelec >= 2) {
-      if (s.kind == net::JastrowKind::kSimpleEE) p.enabled = 1;
-      else if (s.kind == net::JastrowKind::kSpatialEE) p.enabled = 2;
+      if (s.kind == net::JastrowKind::kSimpleEE)
+        p.enabled = 1;
+      else if (s.kind == net::JastrowKind::kSpatialEE)
+        p.enabled = 2;
     }
     p.pbc_enabled = s.pbc_enabled ? 1 : 0;
     p.n_alpha = static_cast<int>(s.n_alpha);
@@ -123,15 +117,26 @@ void add_constant_scalar_batch(CudaContext& ctx, T delta, T* d_vec, std::size_t 
 /// `B_c / B_total` across arbitrary walker chunk sizes.
 // Fixed reduction order for LapNet FP32 orbital and backbone projections across walker chunk sizes.
 template <typename T>
-void lapnet_linear_jet(CudaContext& ctx, ConstDeviceJetView<T> x, ConstDeviceMatrixView<T> weights,
-                       const T* bias, DeviceJetView<T> y);
+void lapnet_linear_jet(CudaContext& ctx,
+                       ConstDeviceJetView<T> x,
+                       ConstDeviceMatrixView<T> weights,
+                       const T* bias,
+                       DeviceJetView<T> y);
 
 template <typename T>
-void layernorm_vjp_walkers(CudaContext& ctx, std::size_t B_c, std::size_t ne,
-                           ConstDeviceMatrixView<T> ln_in, ConstDeviceMatrixView<T> dY,
-                           DeviceMatrixView<T> dX_out, const T* P_params,
-                           std::size_t offset, std::size_t scale, double eps, T* d_grad_params_acc,
-                           DeviceMatrixView<T> spring_dO, bool accumulate);
+void layernorm_vjp_walkers(CudaContext& ctx,
+                           std::size_t B_c,
+                           std::size_t ne,
+                           ConstDeviceMatrixView<T> ln_in,
+                           ConstDeviceMatrixView<T> dY,
+                           DeviceMatrixView<T> dX_out,
+                           const T* P_params,
+                           std::size_t offset,
+                           std::size_t scale,
+                           double eps,
+                           T* d_grad_params_acc,
+                           DeviceMatrixView<T> spring_dO,
+                           bool accumulate);
 
 template <typename T>
 void linear_vjp_chunked(CudaContext& ctx,
@@ -403,10 +408,11 @@ void cuda_eval_orbitals_and_slater_jet_batch(CudaContext& ctx,
                                              T* d_log_abs_out,
                                              T* d_grad_r_out,
                                              T* d_lap_r_out,
-                                             std::size_t state_idx = 0, bool plane_gemm = false);
+                                             std::size_t state_idx = 0,
+                                             bool plane_gemm = false);
 
-/// Evaluate orbital heads + Warp-Slater + Jastrow VJP for `state_idx` down to `dh_to_orb_out` (`[B_c * N_e, d_orb_in]`),
-/// accumulating `orbital`, `envelope`, and `jastrow` parameter gradients (`+=` into `d_grad_params_acc`),
+/// Evaluate orbital heads + Warp-Slater + Jastrow VJP for `state_idx` down to `dh_to_orb_out` (`[B_c * N_e,
+/// d_orb_in]`), accumulating `orbital`, `envelope`, and `jastrow` parameter gradients (`+=` into `d_grad_params_acc`),
 /// `spring_dO` (`[B_c, P]`), and `kfac_stats`!
 template <typename T>
 void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
@@ -435,7 +441,8 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
 
 /// Evaluate batched HF orbital-MSE loss + VJP down to `dh_to_orb_out` (`[B_c * N_e, d_orb_in]`),
 /// accumulating `orbital`, `envelope`, and `jastrow` parameter gradients (`+=` into `d_grad_params_acc`),
-/// and returning this chunk's contribution to total MSE loss (`sum_{b in chunk} loss_b`, already normalized by `B_total`).
+/// and returning this chunk's contribution to total MSE loss (`sum_{b in chunk} loss_b`, already normalized by
+/// `B_total`).
 template <typename T>
 double cuda_eval_orbitals_mse_vjp_batch(CudaContext& ctx,
                                         std::size_t B_c,

@@ -18,22 +18,20 @@ namespace ferminet::cuda::opt {
 /// Batched forward `log|Psi|` evaluation on fixed walkers (`B` walkers) at `num_pts` candidate
 /// parameter vectors `d_params_list[0..num_pts-1]` -> `d_log_abs_list[0..num_pts-1]`.
 template <typename T>
-using SecondOrderLogPsiMultiFn = std::function<void(
-    CudaContext& ctx, std::size_t num_pts, const T* const* d_params_list, T* const* d_log_abs_list)>;
+using SecondOrderLogPsiMultiFn = GpuLogPsiMultiParamsFn<T>;
 
 /// Batched local-energy evaluation on fixed walkers (`B` walkers) at `num_pts` candidate parameter
 /// vectors `d_params_list[0..num_pts-1]` -> `d_E_L_list[0..num_pts-1]` (using the step's exact
 /// common RNG seed so nonlocal ECP / penalty evaluations stay 100% correlated).
 template <typename T>
-using SecondOrderEnergyMultiFn = std::function<void(
-    CudaContext& ctx, std::size_t num_pts, const T* const* d_params_list, T* const* d_E_L_list)>;
+using SecondOrderEnergyMultiFn = GpuLogPsiMultiParamsFn<T>;
 
 /// Optional exact centered weighted tangent projection `Y [B, k] = O_bar * V^T` from an already
 /// materialized score matrix (`d_V_k_x_p` is `[k, P]` row-major; `d_Y_b_x_k` is `[B, k]` row-major).
 /// When empty, SLM falls back to 2-point centered FD of `log|Psi|` (zero `[B, P]` VRAM!).
 template <typename T>
-using SecondOrderApplyOBarBasisFn = std::function<void(
-    CudaContext& ctx, ConstDeviceMatrixView<T> d_V_k_x_p, DeviceMatrixView<T> d_Y_b_x_k)>;
+using SecondOrderApplyOBarBasisFn =
+    std::function<void(CudaContext& ctx, ConstDeviceMatrixView<T> d_V_k_x_p, DeviceMatrixView<T> d_Y_b_x_k)>;
 
 // =============================================================================
 // Diagnostics & Persistent State Structs
@@ -73,12 +71,12 @@ struct SlmSubspaceSolveOut {
   double c0_overlap = 0.0;
   double raw_alpha_norm = 0.0;
   double eff_alpha_norm = 0.0;
-  std::vector<double> alpha_eff;        ///< `[k_eff]` rescaled & capped subspace coefficients
+  std::vector<double> alpha_eff;  ///< `[k_eff]` rescaled & capped subspace coefficients
 };
 
 struct CsTrDecision {
   bool accepted = false;
-  int winner_idx = -1;                  ///< `0` (aggressive), `1` (current), `2` (conservative), `-1` (rejected)
+  int winner_idx = -1;  ///< `0` (aggressive), `1` (current), `2` (conservative), `-1` (rejected)
   double new_nc = 0.0;
   double new_lambda = 0.0;
   CorrelatedBatchSummary cs{};
@@ -86,7 +84,7 @@ struct CsTrDecision {
 
 struct SlmStepDecision {
   bool accepted = false;
-  int winner_idx = -1;                  ///< `0` (0.1*a_t), `1` (a_t), `2` (10*a_t), `-1` (fallback)
+  int winner_idx = -1;  ///< `0` (0.1*a_t), `1` (a_t), `2` (10*a_t), `-1` (fallback)
   std::size_t k_in = 0;
   std::size_t k_eff = 0;
   double max_orth_err = 0.0;
@@ -95,7 +93,7 @@ struct SlmStepDecision {
   double alpha_norm = 0.0;
   double delta_eig = 0.0;
   bool used_sym_fallback = false;
-  std::vector<double> dH0;              ///< `[(k_eff+1)*(k_eff+1)]` unshifted strong-ZV Hamiltonian
+  std::vector<double> dH0;  ///< `[(k_eff+1)*(k_eff+1)]` unshifted strong-ZV Hamiltonian
   CorrelatedBatchSummary cs{};
 };
 
@@ -184,22 +182,21 @@ SlmSubspaceSolveOut solve_slm_eigenproblem_host(std::size_t k_eff,
 ///   - Stage 1: cheap forward `log|Psi|` ESS screen (prunes candidates with `ESS < ess_min` BEFORE `E_L`!)
 ///   - Stage 2: paired zero-variance correlated energy difference on surviving candidates only!
 template <typename T>
-CorrelatedBatchSummary evaluate_correlated_candidates_gpu(
-    CudaContext& ctx,
-    std::size_t B,
-    std::size_t P,
-    const T* d_params,
-    const T* d_log_abs_0,
-    const T* d_E_L_0,
-    const T* d_walker_weights,
-    std::size_t num_candidates,
-    const T* const* d_deltas,
-    const double* pred_dE_lin,
-    const std::uint8_t* valid_mask,
-    double ess_min,
-    double ucb_kappa,
-    const SecondOrderLogPsiMultiFn<T>& log_psi_multi_fn,
-    const SecondOrderEnergyMultiFn<T>& energy_multi_fn);
+CorrelatedBatchSummary evaluate_correlated_candidates_gpu(CudaContext& ctx,
+                                                          std::size_t B,
+                                                          std::size_t P,
+                                                          const T* d_params,
+                                                          const T* d_log_abs_0,
+                                                          const T* d_E_L_0,
+                                                          const T* d_walker_weights,
+                                                          std::size_t num_candidates,
+                                                          const T* const* d_deltas,
+                                                          const double* pred_dE_lin,
+                                                          const std::uint8_t* valid_mask,
+                                                          double ess_min,
+                                                          double ucb_kappa,
+                                                          const SecondOrderLogPsiMultiFn<T>& log_psi_multi_fn,
+                                                          const SecondOrderEnergyMultiFn<T>& energy_multi_fn);
 
 /// Stateful GPU controller for #6 CS-LM-TR and #5 Subspace-Projected Linear Method (SLM),
 /// compatible with both `GpuSpringOptimizer<T>` and `GpuEkSpringOptimizer<T>`.
@@ -231,45 +228,45 @@ class GpuSecondOrderController {
   }
 
   /// Build the 3 CS-LM-TR candidate specs: index 0 = aggressive, 1 = current, 2 = conservative.
-  std::vector<SecondOrderCandidateSpec> build_cs_tr_specs(
-      double base_lambda, double base_nc, bool force_scale_mode = false) const;
+  std::vector<SecondOrderCandidateSpec> build_cs_tr_specs(double base_lambda,
+                                                          double base_nc,
+                                                          bool force_scale_mode = false) const;
 
   /// Build the multi-damping SLM basis specs (pure `mu = 0` solves) + optional base fallback step
   /// at the final index.
-  std::vector<SecondOrderCandidateSpec> build_slm_basis_specs(
-      double ref_lambda, double ref_nc, bool include_base_fallback = true) const;
+  std::vector<SecondOrderCandidateSpec> build_slm_basis_specs(double ref_lambda,
+                                                              double ref_nc,
+                                                              bool include_base_fallback = true) const;
 
   /// Evaluate 3 CS-LM-TR candidates via 2-stage correlated sampling, select UCB winner, check
   /// conservative acceptance `dE < 0.5 * SE`, and adapt `(nc_dyn, lambda_dyn)`!
-  CsTrDecision evaluate_and_decide_cs_tr(
-      CudaContext& ctx,
-      std::size_t B,
-      std::size_t P,
-      const T* d_params,
-      const T* d_log_abs_0,
-      const T* d_E_L_0,
-      const T* d_walker_weights,
-      const T* const* d_deltas,
-      const std::vector<SecondOrderCandidateOut>& cand_outs,
-      const SecondOrderLogPsiMultiFn<T>& log_psi_multi_fn,
-      const SecondOrderEnergyMultiFn<T>& energy_multi_fn);
+  CsTrDecision evaluate_and_decide_cs_tr(CudaContext& ctx,
+                                         std::size_t B,
+                                         std::size_t P,
+                                         const T* d_params,
+                                         const T* d_log_abs_0,
+                                         const T* d_E_L_0,
+                                         const T* d_walker_weights,
+                                         const T* const* d_deltas,
+                                         const std::vector<SecondOrderCandidateOut>& cand_outs,
+                                         const SecondOrderLogPsiMultiFn<T>& log_psi_multi_fn,
+                                         const SecondOrderEnergyMultiFn<T>& energy_multi_fn);
 
   /// Execute a full Subspace-Projected Linear Method (SLM) step from `d_basis_vecs` (up to `slm_dim`),
   /// orthonormalizing `S_sub = I`, assembling exact strong-ZV `dH`, testing 3 shifts via correlated
   /// sampling, and writing the winning step into `d_slm_delta_out` (`[P]`) on acceptance!
-  SlmStepDecision run_slm_step(
-      CudaContext& ctx,
-      std::size_t B,
-      std::size_t P,
-      const T* d_params,
-      const T* d_log_abs_0,
-      const T* d_E_L_0,
-      const T* d_walker_weights,
-      const std::vector<const T*>& d_basis_vecs,
-      const SecondOrderLogPsiMultiFn<T>& log_psi_multi_fn,
-      const SecondOrderEnergyMultiFn<T>& energy_multi_fn,
-      const SecondOrderApplyOBarBasisFn<T>& exact_o_bar_basis_fn,
-      T* d_slm_delta_out);
+  SlmStepDecision run_slm_step(CudaContext& ctx,
+                               std::size_t B,
+                               std::size_t P,
+                               const T* d_params,
+                               const T* d_log_abs_0,
+                               const T* d_E_L_0,
+                               const T* d_walker_weights,
+                               const std::vector<const T*>& d_basis_vecs,
+                               const SecondOrderLogPsiMultiFn<T>& log_psi_multi_fn,
+                               const SecondOrderEnergyMultiFn<T>& energy_multi_fn,
+                               const SecondOrderApplyOBarBasisFn<T>& exact_o_bar_basis_fn,
+                               T* d_slm_delta_out);
 
  private:
   ferminet::opt::SecondOrderConfig cfg_;

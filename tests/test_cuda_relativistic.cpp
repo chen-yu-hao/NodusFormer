@@ -49,18 +49,12 @@ void check_true(bool cond, const char* expr, const char* file, int line, const s
   }
 }
 
-void check_close(double actual,
-                 double expected,
-                 double tol,
-                 const char* label,
-                 const char* file,
-                 int line) {
+void check_close(double actual, double expected, double tol, const char* label, const char* file, int line) {
   const double abs_err = std::abs(actual - expected);
   const double scale = std::max(1.0, std::max(std::abs(actual), std::abs(expected)));
   const double err = std::min(abs_err, abs_err / scale);
   if (!(err <= tol) || std::isnan(actual) || std::isnan(expected)) {
-    std::fprintf(stderr,
-                 "[FAIL] %s:%d (%s): actual=%.16e expected=%.16e abs_err=%.3e scaled_err=%.3e (tol=%.1e)\n",
+    std::fprintf(stderr, "[FAIL] %s:%d (%s): actual=%.16e expected=%.16e abs_err=%.3e scaled_err=%.3e (tol=%.1e)\n",
                  file, line, label, actual, expected, abs_err, err, tol);
     ++g_failures;
   }
@@ -160,10 +154,8 @@ void test_rmsnorm_largen_and_scalar_zora_parity(cuda::CudaContext& ctx) {
     cuda::DeviceBuffer<double> d_X(B * D), d_el(B), d_gr(B * D), d_dibp(B), d_dop(B);
     d_X.upload(X.data(), B * D, ctx.stream());
 
-    for (auto pkind : {ham::ZoraPotentialKind::kNuclear,
-                       ham::ZoraPotentialKind::kScreened,
-                       ham::ZoraPotentialKind::kAtomicMapa,
-                       ham::ZoraPotentialKind::kAtomicSapa}) {
+    for (auto pkind : {ham::ZoraPotentialKind::kNuclear, ham::ZoraPotentialKind::kScreened,
+                       ham::ZoraPotentialKind::kAtomicMapa, ham::ZoraPotentialKind::kAtomicSapa}) {
       ham::HamiltonianOptions hopts;
       hopts.relativistic = ham::RelativisticHamiltonianKind::kZora;
       hopts.zora_options.potential = pkind;
@@ -171,25 +163,14 @@ void test_rmsnorm_largen_and_scalar_zora_parity(cuda::CudaContext& ctx) {
       cuda::GpuLocalEnergy<double> gpu_le(cpu_le);
 
       cuda::DeviceBuffer<double> d_sgn_z(B), d_la_z(B);
-      cuda::GpuJetBatchFn<double> jet_fn = [&](cuda::CudaContext& c,
-                                               std::size_t bs,
-                                               const double* d_r,
-                                               double* d_s,
-                                               double* d_l,
-                                               double* d_g,
-                                               double* d_lp,
-                                               const double* d_chol) {
+      cuda::GpuJetBatchFn<double> jet_fn = [&](cuda::CudaContext& c, std::size_t bs, const double* d_r, double* d_s,
+                                               double* d_l, double* d_g, double* d_lp, const double* d_chol) {
         gpu_wf.eval_jet_batch(c, bs, d_r, d_s, d_l, d_g, d_lp, d_chol);
       };
-      cuda::GpuLogPsiBatchFn<double> lp_fn = [&](cuda::CudaContext& c,
-                                                 std::size_t bs,
-                                                 const double* d_r,
-                                                 double* d_s,
-                                                 double* d_l) {
-        gpu_wf.eval_log_psi_batch(c, bs, d_r, d_s, d_l);
-      };
-      gpu_le.eval_batch(ctx, B, d_X.data(), jet_fn, lp_fn, 42ULL, 0ULL,
-                        d_el.data(), d_sgn_z.data(), d_la_z.data(), d_gr.data(), nullptr);
+      cuda::GpuLogPsiBatchFn<double> lp_fn = [&](cuda::CudaContext& c, std::size_t bs, const double* d_r, double* d_s,
+                                                 double* d_l) { gpu_wf.eval_log_psi_batch(c, bs, d_r, d_s, d_l); };
+      gpu_le.eval_batch(ctx, B, d_X.data(), jet_fn, lp_fn, 42ULL, 0ULL, d_el.data(), d_sgn_z.data(), d_la_z.data(),
+                        d_gr.data(), nullptr);
       gpu_le.eval_scaled_zora_d_ibp_batch(ctx, B, d_X.data(), d_gr.data(), nullptr, d_dibp.data());
       gpu_le.eval_scaled_zora_d_op_batch(ctx, B, d_X.data(), jet_fn, d_dop.data());
 
@@ -240,7 +221,8 @@ void test_gpu_spinor_wavefunction_parity(cuda::CudaContext& ctx) {
       {"Psiformer-disc-spinBB", "psiformer", "discrete", 1, net::JastrowKind::kSimpleEE, 0, false, 0.0, "", 2, 1},
       {"Psiformer-disc-MJ", "psiformer", "discrete", 0, net::JastrowKind::kSimpleEE, 0, true, 1.5, "", 2, 1},
       {"Psiformer-T-spatialEE", "psiformer", "discrete", 0, net::JastrowKind::kSpatialEE, 0, false, 0.0, "T", 2, 2},
-      {"Psiformer-D4A2-spatialEE", "psiformer", "discrete", 0, net::JastrowKind::kSpatialEE, 0, false, 0.0, "D4_A2", 2, 2},
+      {"Psiformer-D4A2-spatialEE", "psiformer", "discrete", 0, net::JastrowKind::kSpatialEE, 0, false, 0.0, "D4_A2", 2,
+       2},
       {"FermiNet-cont-only", "ferminet", "continuous", 0, net::JastrowKind::kSpatialEE, 0, false, 0.0, "", 2, 1},
       {"FermiNet-parity-only", "ferminet", "discrete", 0, net::JastrowKind::kSpatialEE, -1, false, 0.0, "", 2, 1},
       {"FermiNet-cont-parity", "ferminet", "continuous", 0, net::JastrowKind::kSpatialEE, -1, false, 0.0, "", 2, 1},
@@ -286,9 +268,7 @@ void test_gpu_spinor_wavefunction_parity(cuda::CudaContext& ctx) {
     rng.fill_normal(X.data(), X.size(), 0.0, 0.45);
     for (std::size_t b = 0; b < B; ++b) {
       for (std::size_t i = 0; i < ne; ++i) {
-        S(b, i) = (tc.srep == "continuous")
-                      ? (2.0 * M_PI * rng.uniform_01())
-                      : (((b + i) % 2 == 0) ? 1.0 : -1.0);
+        S(b, i) = (tc.srep == "continuous") ? (2.0 * M_PI * rng.uniform_01()) : (((b + i) % 2 == 0) ? 1.0 : -1.0);
       }
     }
 
@@ -297,9 +277,8 @@ void test_gpu_spinor_wavefunction_parity(cuda::CudaContext& ctx) {
     d_X.upload(X.data(), B * D, ctx.stream());
     d_S.upload(S.data(), B * ne, ctx.stream());
 
-    gpu_wf.eval_jet_with_spins_fp64_batch(
-        ctx, B, d_X.data(), d_S.data(), d_ph.data(), d_la.data(),
-        d_gr.data(), d_gi.data(), d_lr.data(), d_li.data(), nullptr);
+    gpu_wf.eval_jet_with_spins_fp64_batch(ctx, B, d_X.data(), d_S.data(), d_ph.data(), d_la.data(), d_gr.data(),
+                                          d_gi.data(), d_lr.data(), d_li.data(), nullptr);
 
     std::vector<double> h_ph(B), h_la(B), h_gr(B * D), h_gi(B * D), h_lr(B), h_li(B);
     d_ph.download(h_ph.data(), B, ctx.stream());
@@ -322,9 +301,8 @@ void test_gpu_spinor_wavefunction_parity(cuda::CudaContext& ctx) {
     cuda::DeviceKfacStats<double> d_kfac(cpu_wf.param_blocks());
     d_kfac.zero_async(ctx);
 
-    gpu_wf.eval_param_grad_complex_batch(
-        ctx, B, d_X.data(), d_S.data(), d_wr.data(), d_wi.data(), d_gp.data(),
-        d_Or.matrix_view(B, P), d_Oi.matrix_view(B, P), &d_kfac);
+    gpu_wf.eval_param_grad_complex_batch(ctx, B, d_X.data(), d_S.data(), d_wr.data(), d_wi.data(), d_gp.data(),
+                                         d_Or.matrix_view(B, P), d_Oi.matrix_view(B, P), &d_kfac);
 
     std::vector<double> h_gp(P), h_Or(B * P), h_Oi(B * P);
     d_gp.download(h_gp.data(), P, ctx.stream());
@@ -333,7 +311,8 @@ void test_gpu_spinor_wavefunction_parity(cuda::CudaContext& ctx) {
 
     // Also verify F32 `log_psi` parity (~1e-6):
     std::vector<float> X_f32(B * D);
-    for (std::size_t i = 0; i < B * D; ++i) X_f32[i] = static_cast<float>(X.data()[i]);
+    for (std::size_t i = 0; i < B * D; ++i)
+      X_f32[i] = static_cast<float>(X.data()[i]);
     cuda::DeviceBuffer<float> d_Xf32(B * D);
     cuda::DeviceBuffer<double> d_ph32(B), d_la32(B);
     d_Xf32.upload(X_f32.data(), B * D, ctx.stream());
@@ -382,10 +361,10 @@ void test_gpu_spinor_wavefunction_parity(cuda::CudaContext& ctx) {
 
       cuda::GpuSpinorGhfTarget<double> gpu_ghf(ctx, ghf);
       cuda::DeviceBuffer<double> d_tre(B * ne * ne), d_tim(B * ne * ne), d_gmse(P);
-      gpu_ghf.eval_target_and_slogdet_batch(
-          ctx, B, d_X.data(), d_S.data(), tc.srep == "continuous", d_tre.data(), d_tim.data());
-      const double gpu_mse = gpu_wf.eval_ghf_orbitals_mse_grad_batch(
-          ctx, B, d_X.data(), d_S.data(), d_tre.data(), d_tim.data(), d_gmse.data());
+      gpu_ghf.eval_target_and_slogdet_batch(ctx, B, d_X.data(), d_S.data(), tc.srep == "continuous", d_tre.data(),
+                                            d_tim.data());
+      const double gpu_mse = gpu_wf.eval_ghf_orbitals_mse_grad_batch(ctx, B, d_X.data(), d_S.data(), d_tre.data(),
+                                                                     d_tim.data(), d_gmse.data());
       std::vector<double> h_gmse(P);
       d_gmse.download(h_gmse.data(), P, ctx.stream());
       ctx.synchronize();
@@ -396,10 +375,11 @@ void test_gpu_spinor_wavefunction_parity(cuda::CudaContext& ctx) {
         ConstMatrixView Rb(X.data() + b * D, ne, 3);
         const double* sb = S.data() + b * ne;
         std::vector<double> tre(ne * ne), tim(ne * ne), gb(P, 0.0);
-        ham::eval_spinor_ghf_slater_matrix(
-            ghf, Rb, sb, tc.srep == "continuous", tre.data(), tim.data(), nullptr, arena);
+        ham::eval_spinor_ghf_slater_matrix(ghf, Rb, sb, tc.srep == "continuous", tre.data(), tim.data(), nullptr,
+                                           arena);
         cpu_mse += cpu_wf.eval_ghf_orbitals_mse_vjp(Rb, sb, tre.data(), tim.data(), gb.data(), arena);
-        for (std::size_t p = 0; p < P; ++p) c_gmse[p] += gb[p] / static_cast<double>(B);
+        for (std::size_t p = 0; p < P; ++p)
+          c_gmse[p] += gb[p] / static_cast<double>(B);
       }
       cpu_mse /= static_cast<double>(B);
       CHECK_CLOSE(gpu_mse, cpu_mse, 1e-11, "GPU vs CPU 2c-GHF pretrain MSE loss");
@@ -452,7 +432,8 @@ void test_gpu_relativistic_engine_and_spring_parity(cuda::CudaContext& ctx) {
     Tensor<double> X({B, D}), S({B, ne});
     rng.fill_normal(X.data(), X.size(), 0.0, 0.5);
     for (std::size_t b = 0; b < B; ++b) {
-      for (std::size_t i = 0; i < ne; ++i) S(b, i) = ((b + i) % 2 == 0) ? 1.0 : -1.0;
+      for (std::size_t i = 0; i < ne; ++i)
+        S(b, i) = ((b + i) % 2 == 0) ? 1.0 : -1.0;
     }
 
     cuda::DeviceBuffer<double> d_X(B * D), d_S(B * ne), d_er(B), d_ei(B), d_so(B * 4), d_bp(B * 3), d_s2(B);
@@ -462,14 +443,16 @@ void test_gpu_relativistic_engine_and_spring_parity(cuda::CudaContext& ctx) {
     gpu_eng.eval_zora_so_energy_batch(ctx, gpu_wf, B, d_X.data(), d_S.data(), d_er.data(), d_ei.data());
     gpu_eng.eval_spin_orbit_observable_batch(ctx, gpu_wf, B, d_X.data(), d_S.data(), {0, 0, 0}, false, d_so.data());
     gpu_eng.eval_bp_so_2e_observable_batch(ctx, gpu_wf, B, d_X.data(), d_S.data(), 0.3, marg, d_bp.data());
-    if (marg) gpu_eng.eval_marginalized_s2_batch(ctx, gpu_wf, B, d_X.data(), d_s2.data());
+    if (marg)
+      gpu_eng.eval_marginalized_s2_batch(ctx, gpu_wf, B, d_X.data(), d_s2.data());
 
     std::vector<double> h_er(B), h_ei(B), h_so(B * 4), h_bp(B * 3), h_s2(B);
     d_er.download(h_er.data(), B, ctx.stream());
     d_ei.download(h_ei.data(), B, ctx.stream());
     d_so.download(h_so.data(), B * 4, ctx.stream());
     d_bp.download(h_bp.data(), B * 3, ctx.stream());
-    if (marg) d_s2.download(h_s2.data(), B, ctx.stream());
+    if (marg)
+      d_s2.download(h_s2.data(), B, ctx.stream());
     ctx.synchronize();
 
     for (std::size_t b = 0; b < B; ++b) {
@@ -543,19 +526,22 @@ void test_gpu_relativistic_engine_and_spring_parity(cuda::CudaContext& ctx) {
     Tensor<double> X({B, D}), S({B, ne});
     rng.fill_normal(X.data(), X.size(), 0.0, 0.8);
     for (std::size_t b = 0; b < B; ++b) {
-      for (std::size_t i = 0; i < ne; ++i) S(b, i) = ((b + i) % 2 == 0) ? 1.0 : -1.0;
+      for (std::size_t i = 0; i < ne; ++i)
+        S(b, i) = ((b + i) % 2 == 0) ? 1.0 : -1.0;
     }
 
     // Generate shared Haar SO(3) rotations `[B, ne, 1, 9]`:
     std::vector<double> rots(B * ne * 9);
-    for (std::size_t k = 0; k < B * ne; ++k) rng.random_so3(rots.data() + 9 * k);
+    for (std::size_t k = 0; k < B * ne; ++k)
+      rng.random_so3(rots.data() + 9 * k);
 
     cuda::DeviceBuffer<double> d_X(B * D), d_S(B * ne), d_rot(rots.size()), d_er(B), d_ei(B), d_so(B * 4);
     d_X.upload(X.data(), B * D, ctx.stream());
     d_S.upload(S.data(), B * ne, ctx.stream());
     d_rot.upload(rots.data(), rots.size(), ctx.stream());
 
-    gpu_eng.eval_so_ecp_energy_batch(ctx, gpu_wf, B, d_X.data(), d_S.data(), 0, 0, d_er.data(), d_ei.data(), d_rot.data());
+    gpu_eng.eval_so_ecp_energy_batch(ctx, gpu_wf, B, d_X.data(), d_S.data(), 0, 0, d_er.data(), d_ei.data(),
+                                     d_rot.data());
     gpu_eng.eval_spin_orbit_observable_batch(ctx, gpu_wf, B, d_X.data(), d_S.data(), {0, 0, 0}, true, d_so.data());
 
     std::vector<double> h_er(B), h_ei(B), h_so(B * 4);
@@ -578,7 +564,8 @@ void test_gpu_relativistic_engine_and_spring_parity(cuda::CudaContext& ctx) {
     }
   }
 
-  // 3C. Complex GPU `cuda::opt::GpuSpringOptimizer<double>::step_complex` vs CPU `opt::SpringOptimizer::step` (< 1e-11)!
+  // 3C. Complex GPU `cuda::opt::GpuSpringOptimizer<double>::step_complex` vs CPU `opt::SpringOptimizer::step` (<
+  // 1e-11)!
   {
     const std::size_t B = 8;
     const std::size_t P = 64;
@@ -611,18 +598,13 @@ void test_gpu_relativistic_engine_and_spring_parity(cuda::CudaContext& ctx) {
     gpu_sp.init(ctx, P, d_p.data());
 
     std::vector<double> p_cpu = params0;
-    opt::MatrixScoreProvider score_prov(
-        ConstMatrixView(O_re.data(), B, P),
-        ConstMatrixView(O_im.data(), B, P));
+    opt::MatrixScoreProvider score_prov(ConstMatrixView(O_re.data(), B, P), ConstMatrixView(O_im.data(), B, P));
 
     // Run 3 consecutive steps to verify Fisher EMA + momentum + 2x2 SMW gauge lock + clipping!
     for (int step = 0; step < 3; ++step) {
       cpu_sp.step(p_cpu.data(), score_prov, e_re.data(), e_im.data());
-      gpu_sp.step_complex(
-          ctx, d_p.data(),
-          cuda::ConstDeviceMatrixView<double>(d_Or.data(), B, P, P),
-          cuda::ConstDeviceMatrixView<double>(d_Oi.data(), B, P, P),
-          d_er.data(), d_ei.data());
+      gpu_sp.step_complex(ctx, d_p.data(), cuda::ConstDeviceMatrixView<double>(d_Or.data(), B, P, P),
+                          cuda::ConstDeviceMatrixView<double>(d_Oi.data(), B, P, P), d_er.data(), d_ei.data());
     }
     std::vector<double> p_gpu(P);
     d_p.download(p_gpu.data(), P, ctx.stream());
@@ -676,8 +658,8 @@ void test_gpu_e2e_convergence_and_checkpoint() {
       d_tail.push_back(hist[i].zora_d_ibp);
     }
     const auto sc_sum = ham::scaled_zora_energy_linearized(e_tail.data(), d_tail.data(), e_tail.size());
-    std::printf("  [GPU He ZORA 180 steps] <E_ZORA> = %.6f Ha, <E_Scaled> = %.6f +- %.6f Ha\n",
-                sc_sum.mean_energy, sc_sum.scaled_energy, sc_sum.scaled_standard_error);
+    std::printf("  [GPU He ZORA 180 steps] <E_ZORA> = %.6f Ha, <E_Scaled> = %.6f +- %.6f Ha\n", sc_sum.mean_energy,
+                sc_sum.scaled_energy, sc_sum.scaled_standard_error);
     // Non-relativistic He is -2.903724 Ha; relativistic He Dirac-Coulomb is ~ -2.903857 Ha!
     CHECK_TRUE(sc_sum.scaled_energy < -2.900 && sc_sum.scaled_energy > -2.908);
   }
@@ -748,10 +730,137 @@ void test_gpu_e2e_convergence_and_checkpoint() {
   }
 }
 
+void test_zora_so_large_ne_130_parity(cuda::CudaContext& ctx) {
+  std::printf("--- ZORA-SO ne=130 (D=390 > kMaxZoraD) Global Scratch Spill Parity ---\n");
+  SystemSpec sys;
+  for (int idx = 0; idx < 13; ++idx) {
+    const int ix = idx % 3;
+    const int iy = (idx / 3) % 3;
+    const int iz = idx / 9;
+    sys.atoms.push_back(Atom("Ne", 10, {4.5 * ix, 4.5 * iy, 4.5 * iz}));
+  }
+  sys.nspins = {65, 65};  // ne = 130 > kMaxZoraNe(128), D = 390 > kMaxZoraD(384)
+  const std::size_t ne = sys.num_electrons();
+  const std::size_t D = 3 * ne;
+
+  ham::HamiltonianOptions ham_opts;
+  ham_opts.relativistic = ham::RelativisticHamiltonianKind::kZoraSo;
+  ham_opts.zora_options.potential = ham::ZoraPotentialKind::kAtomicMapa;
+  ham_opts.zora_options.spin_orbit = true;
+  ham_opts.zora_options.so_screening = ham::SoScreeningKind::kBoettger;
+  ham_opts.zora_options.marginalize_spins = false;
+  ham::LocalEnergyEvaluator cpu_le(sys, ham_opts);
+  cuda::GpuRelativisticEngine<double> gpu_rel(ctx, cpu_le);
+
+  PCG64 rng(20261223ULL);
+  std::vector<double> h_R(D);
+  for (std::size_t i = 0; i < ne; ++i) {
+    const auto& a = sys.atoms[i / 10];
+    h_R[3 * i + 0] = a.coords[0] + 0.45 * rng.normal() + 0.15;
+    h_R[3 * i + 1] = a.coords[1] + 0.45 * rng.normal() - 0.12;
+    h_R[3 * i + 2] = a.coords[2] + 0.45 * rng.normal() + 0.18;
+  }
+
+  Arena arena(16 * 1024 * 1024);
+  ConstMatrixView R_view(h_R.data(), ne, 3);
+  double vee = 0.0, vei = 0.0, vii = 0.0;
+  cpu_le.eval_local_potentials(R_view, arena, vee, vei, vii);
+  const double v_coul = vee + vei + vii;
+
+  cuda::DeviceBuffer<double> d_R(D), d_spins(ne), d_E_re(1), d_E_im(1);
+  d_R.upload(h_R.data(), D, ctx.stream());
+
+  // Case A: Discrete spin (`+-1`) + SimpleEE Jastrow + Nuclear Singularity + Thomson cusp
+  {
+    net::SpinorConfig cfg;
+    cfg.backbone = "psiformer";
+    cfg.determinants = 1;
+    cfg.num_layers = 1;
+    cfg.num_heads = 2;
+    cfg.heads_dim = 8;
+    cfg.mlp_hidden_dims = {32};
+    cfg.spin_representation = "discrete";
+    cfg.spin_in_backbone = 0;
+    cfg.jastrow = net::JastrowKind::kSimpleEE;
+    cfg.nuclear_singularity = true;
+    cfg.thomson_cusp = true;
+    cfg.so_adapted_orbitals = true;
+    cfg.zora_features = false;
+
+    net::SpinorWavefunction cpu_wf(sys, cfg, 901ULL);
+    std::vector<double> h_spins(ne);
+    for (std::size_t i = 0; i < ne; ++i) {
+      h_spins[i] = ((i % 3) == 0) ? -1.0 : 1.0;
+    }
+    cpu_wf.set_current_spins(h_spins.data(), ne);
+
+    arena.reset();
+    const auto cpu_e = ham::eval_zora_so_walker_energy(cpu_wf, cpu_le.zora(), R_view, h_spins.data(), v_coul, arena);
+
+    cuda::GpuSpinorWavefunction<double> gpu_wf(ctx, cpu_wf);
+    d_spins.upload(h_spins.data(), ne, ctx.stream());
+    gpu_rel.eval_zora_so_energy_batch(ctx, gpu_wf, 1, d_R.data(), d_spins.data(), d_E_re.data(), d_E_im.data());
+
+    double gpu_re = 0.0, gpu_im = 0.0;
+    d_E_re.download(&gpu_re, 1, ctx.stream());
+    d_E_im.download(&gpu_im, 1, ctx.stream());
+    ctx.synchronize();
+
+    std::printf("  [ne=130 discrete]   CPU=(%.8f, %.8f) GPU=(%.8f, %.8f)\n", cpu_e.real(), cpu_e.imag(), gpu_re,
+                gpu_im);
+    CHECK_TRUE(std::isfinite(gpu_re) && std::isfinite(gpu_im));
+    CHECK_CLOSE(gpu_re, cpu_e.real(), 1e-8, "ne=130 discrete ZORA-SO E_re parity");
+    CHECK_CLOSE(gpu_im, cpu_e.imag(), 1e-8, "ne=130 discrete ZORA-SO E_im parity");
+  }
+
+  // Case B: Continuous spin (`[0, 2*pi)`) + SpatialEE Jastrow + Nuclear Singularity + Thomson cusp
+  {
+    net::SpinorConfig cfg;
+    cfg.backbone = "psiformer";
+    cfg.determinants = 1;
+    cfg.num_layers = 1;
+    cfg.num_heads = 2;
+    cfg.heads_dim = 8;
+    cfg.mlp_hidden_dims = {32};
+    cfg.spin_representation = "continuous";
+    cfg.spin_in_backbone = 0;
+    cfg.jastrow = net::JastrowKind::kSpatialEE;
+    cfg.nuclear_singularity = true;
+    cfg.thomson_cusp = true;
+    cfg.so_adapted_orbitals = true;
+    cfg.zora_features = false;
+
+    net::SpinorWavefunction cpu_wf(sys, cfg, 902ULL);
+    std::vector<double> h_spins(ne);
+    for (std::size_t i = 0; i < ne; ++i) {
+      h_spins[i] = 0.25 + 0.04 * static_cast<double>(i);
+    }
+    cpu_wf.set_current_spins(h_spins.data(), ne);
+
+    arena.reset();
+    const auto cpu_e = ham::eval_zora_so_walker_energy(cpu_wf, cpu_le.zora(), R_view, h_spins.data(), v_coul, arena);
+
+    cuda::GpuSpinorWavefunction<double> gpu_wf(ctx, cpu_wf);
+    d_spins.upload(h_spins.data(), ne, ctx.stream());
+    gpu_rel.eval_zora_so_energy_batch(ctx, gpu_wf, 1, d_R.data(), d_spins.data(), d_E_re.data(), d_E_im.data());
+
+    double gpu_re = 0.0, gpu_im = 0.0;
+    d_E_re.download(&gpu_re, 1, ctx.stream());
+    d_E_im.download(&gpu_im, 1, ctx.stream());
+    ctx.synchronize();
+
+    std::printf("  [ne=130 continuous] CPU=(%.8f, %.8f) GPU=(%.8f, %.8f)\n", cpu_e.real(), cpu_e.imag(), gpu_re,
+                gpu_im);
+    CHECK_TRUE(std::isfinite(gpu_re) && std::isfinite(gpu_im));
+    CHECK_CLOSE(gpu_re, cpu_e.real(), 1e-8, "ne=130 continuous ZORA-SO E_re parity");
+    CHECK_CLOSE(gpu_im, cpu_e.imag(), 1e-8, "ne=130 continuous ZORA-SO E_im parity");
+  }
+}
+
 }  // namespace
 
 int main() {
-  if (cuda::device_count() == 0) {
+  if (cuda::device_count() <= 0) {
     std::printf("No CUDA devices visible; skipping test_cuda_relativistic.\n");
     return 0;
   }
@@ -764,6 +873,7 @@ int main() {
   test_gpu_spinor_wavefunction_parity(ctx);
   test_gpu_relativistic_engine_and_spring_parity(ctx);
   test_gpu_e2e_convergence_and_checkpoint();
+  test_zora_so_large_ne_130_parity(ctx);
 
   if (g_failures == 0) {
     std::printf("==========================================================================\n");

@@ -27,23 +27,14 @@ import os
 from typing import Any, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
-import pyscf.gto
-import pyscf.scf
+
+from nodusformer._bindings import import_ferminet_cpp
+from nodusformer._pyscf_bridge import pyscf_mol_to_ao_basis as _bridge_mol_to_ao_basis
+from nodusformer._pyscf_bridge import pyscf_mol_to_system_spec as _bridge_mol_to_system_spec
 
 HARTREE_TO_EV = 27.211386245988  # CODATA 2018
 _REFERENCE_1S_BASIS = "sto-3g"
 _logger = logging.getLogger(__name__)
-
-
-def _import_ferminet_cpp() -> Any:
-  try:
-    import ferminet_cpp  # type: ignore[import-not-found]
-  except ImportError as exc:
-    raise ImportError(
-        "Could not import NodusFormer C++/CUDA extension 'ferminet_cpp'. "
-        "Ensure <build_dir>/python is on PYTHONPATH."
-    ) from exc
-  return ferminet_cpp
 
 
 def basis_per_element(symbols: Sequence[str], basis: Any) -> Any:
@@ -54,6 +45,8 @@ def basis_per_element(symbols: Sequence[str], basis: Any) -> Any:
   """
   if not isinstance(basis, str):
     return basis
+  import pyscf.gto
+
   per_element: dict[str, str] = {}
   for symbol in set(symbols):
     try:
@@ -93,6 +86,8 @@ def build_pyscf_mol(
     pyscf_mol: Optional[pyscf.gto.Mole] = None,
 ) -> pyscf.gto.Mole:
   """Builds an all-electron PySCF ``Mole`` (default Bohr) for the QMC system."""
+  import pyscf.gto
+
   if pyscf_mol is not None:
     mol = pyscf_mol.copy()
     mol.basis = basis_per_element(
@@ -125,6 +120,8 @@ def reference_1s_overlap(mol: pyscf.gto.Mole, atom_index: int) -> np.ndarray:
   ``1s_ref(A)`` is the normalized STO-3G 1s function of atom ``A``, used solely
   to identify 1s character on ``A`` (never as ``chi`` itself).
   """
+  import pyscf.gto
+
   symbol = mol.atom_pure_symbol(atom_index)
   z = int(mol.atom_charge(atom_index))
   ref = pyscf.gto.Mole(
@@ -213,6 +210,8 @@ def _reference_mol(
 
 
 def _run_uhf(mol: pyscf.gto.Mole, conv_tol: float, max_cycle: int) -> Any:
+  import pyscf.scf
+
   mf = pyscf.scf.UHF(mol)
   mf.conv_tol = conv_tol
   mf.max_cycle = max_cycle
@@ -273,6 +272,8 @@ def delta_scf(
     raise ValueError(
         f"Delta-SCF expects the (N-1)-electron core-hole cation, got charge={mol.charge}."
     )
+  import pyscf.scf
+
   ref = _reference_mol(mol, hole_spin, add_electron=True)
   mf_ref = _run_uhf(ref, conv_tol, max_cycle)
   s = int(hole_spin)
@@ -453,63 +454,13 @@ def load_orbital_coeff(
 
 
 def pyscf_mol_to_nodus_ao_basis(mol: pyscf.gto.Mole) -> Any:
-  """Converts any PySCF ``Mole`` into ``ferminet_cpp.AOBasis`` in exact PySCF AO order.
-
-  Uses ``mol._env`` primitive-normalized contraction weights (``coeff_mode="bas_env"``),
-  matching ``mol.eval_gto("GTOval_sph", ...)`` to ``< 1e-12`` across arbitrary
-  general/segmented contractions (including ``cc-pCVTZ``, ``cc-pVTZ``, ``STO-3G``).
-  """
-  if not getattr(mol, "_built", False):
-    mol.build()
-  fcpp = _import_ferminet_cpp()
-  is_cart = bool(getattr(mol, "cart", False))
-  basis = fcpp.AOBasis(cartesian=is_cart)
-  for ib in range(mol.nbas):
-    ia = int(mol.bas_atom(ib))
-    center = np.asarray(mol.atom_coord(ia), dtype=np.float64)
-    l = int(mol.bas_angular(ib))
-    n_prim = int(mol.bas_nprim(ib))
-    n_ctr = int(mol.bas_nctr(ib))
-    exponents = np.ascontiguousarray(mol.bas_exp(ib), dtype=np.float64)
-    ptr_coeff = int(mol._bas[ib, pyscf.gto.PTR_COEFF])
-    bas_env_coeffs = np.ascontiguousarray(
-        mol._env[ptr_coeff : ptr_coeff + n_prim * n_ctr].reshape(n_ctr, n_prim).T,
-        dtype=np.float64,
-    )
-    basis.add_shell(
-        [float(center[0]), float(center[1]), float(center[2])],
-        l,
-        exponents,
-        bas_env_coeffs,
-        cartesian=is_cart,
-        coeff_mode="bas_env",
-        atom_idx=ia,
-    )
-  nao_expected = int(mol.nao_cart() if is_cart else mol.nao_nr())
-  if int(basis.nao()) != nao_expected:
-    raise RuntimeError(
-        f"Constructed AOBasis has nao={basis.nao()}, expected {nao_expected}."
-    )
-  return basis
+  """Converts any PySCF ``Mole`` into ``ferminet_cpp.AOBasis`` in exact PySCF AO order."""
+  return _bridge_mol_to_ao_basis(mol)
 
 
 def pyscf_mol_to_system_spec(mol: pyscf.gto.Mole) -> Any:
   """Converts a PySCF ``Mole`` (in Bohr) to ``ferminet_cpp.SystemSpec``."""
-  if not getattr(mol, "_built", False):
-    mol.build()
-  fcpp = _import_ferminet_cpp()
-  atoms = []
-  for ia in range(mol.natm):
-    sym = str(mol.atom_pure_symbol(ia))
-    xyz = np.asarray(mol.atom_coord(ia), dtype=np.float64)
-    z_nuc = int(pyscf.gto.charge(sym))
-    z_eff = float(mol.atom_charge(ia))
-    n_core = max(0, int(round(z_nuc - z_eff)))
-    atoms.append(
-        fcpp.Atom(sym, z_nuc, [float(xyz[0]), float(xyz[1]), float(xyz[2])], z_eff, n_core)
-    )
-  n_alpha, n_beta = mol.nelec
-  return fcpp.SystemSpec(atoms, [int(n_alpha), int(n_beta)])
+  return _bridge_mol_to_system_spec(mol, use_effective_charges=True)
 
 
 @dataclasses.dataclass
@@ -571,7 +522,7 @@ def build_core_hole_bundle(
     fit_proposal: If True, pre-fits the isotropic Gaussian mixture proposal on
       ``CoreOrbitalSpec`` (otherwise C++/CUDA fits lazily when needed).
   """
-  fcpp = _import_ferminet_cpp()
+  fcpp = import_ferminet_cpp()
   mol = build_pyscf_mol(atoms, nspins, basis=basis, unit=unit)
   system = pyscf_mol_to_system_spec(mol)
   ao_basis = pyscf_mol_to_nodus_ao_basis(mol)

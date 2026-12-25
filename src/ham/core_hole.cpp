@@ -67,7 +67,8 @@ std::vector<double> geomspace(double start, double stop, int count) {
 }
 
 double trapezoid(const std::vector<double>& y, const std::vector<double>& x) noexcept {
-  if (x.size() < 2) return 0.0;
+  if (x.size() < 2)
+    return 0.0;
   double acc = 0.0;
   for (std::size_t i = 0; i + 1 < x.size(); ++i) {
     acc += 0.5 * (y[i] + y[i + 1]) * (x[i + 1] - x[i]);
@@ -79,7 +80,8 @@ double trapezoid(const std::vector<double>& y, const std::vector<double>& x) noe
 std::vector<double> gradient_1d(const std::vector<double>& x) {
   const std::size_t n = x.size();
   std::vector<double> g(n, 0.0);
-  if (n < 2) return g;
+  if (n < 2)
+    return g;
   g[0] = x[1] - x[0];
   g[n - 1] = x[n - 1] - x[n - 2];
   for (std::size_t i = 1; i + 1 < n; ++i) {
@@ -105,7 +107,8 @@ std::vector<double> solve_nnls(const std::vector<double>& A,
     for (std::size_t m = 0; m < M; ++m) {
       double aw = 0.0;
       const double* row = A.data() + m * K;
-      for (std::size_t k = 0; k < K; ++k) aw += row[k] * w[k];
+      for (std::size_t k = 0; k < K; ++k)
+        aw += row[k] * w[k];
       r[m] = b[m] - aw;
     }
     // Gradient g = A^T r
@@ -113,7 +116,8 @@ std::vector<double> solve_nnls(const std::vector<double>& A,
     std::size_t best_j = K;
     for (std::size_t k = 0; k < K; ++k) {
       double gk = 0.0;
-      for (std::size_t m = 0; m < M; ++m) gk += A[m * K + k] * r[m];
+      for (std::size_t m = 0; m < M; ++m)
+        gk += A[m * K + k] * r[m];
       grad[k] = gk;
       if (!passive[k] && gk > max_g) {
         max_g = gk;
@@ -128,22 +132,26 @@ std::vector<double> solve_nnls(const std::vector<double>& A,
     for (int inner = 0; inner < max_outer; ++inner) {
       std::vector<std::size_t> p_idx;
       for (std::size_t k = 0; k < K; ++k) {
-        if (passive[k]) p_idx.push_back(k);
+        if (passive[k])
+          p_idx.push_back(k);
       }
       const std::size_t np = p_idx.size();
-      if (np == 0) break;
+      if (np == 0)
+        break;
 
       core::Tensor<double> G({np, np}, true);
       std::vector<double> rhs(np, 0.0);
       for (std::size_t a = 0; a < np; ++a) {
         const std::size_t ka = p_idx[a];
         double ra = 0.0;
-        for (std::size_t m = 0; m < M; ++m) ra += A[m * K + ka] * b[m];
+        for (std::size_t m = 0; m < M; ++m)
+          ra += A[m * K + ka] * b[m];
         rhs[a] = ra;
         for (std::size_t c = a; c < np; ++c) {
           const std::size_t kc = p_idx[c];
           double s = 0.0;
-          for (std::size_t m = 0; m < M; ++m) s += A[m * K + ka] * A[m * K + kc];
+          for (std::size_t m = 0; m < M; ++m)
+            s += A[m * K + ka] * A[m * K + kc];
           G(a, c) = s;
           G(c, a) = s;
         }
@@ -163,7 +171,8 @@ std::vector<double> solve_nnls(const std::vector<double>& A,
       double min_sp = std::numeric_limits<double>::infinity();
       for (std::size_t a = 0; a < np; ++a) {
         s_full[p_idx[a]] = sp[a];
-        if (sp[a] < min_sp) min_sp = sp[a];
+        if (sp[a] < min_sp)
+          min_sp = sp[a];
       }
 
       if (min_sp > 0.0) {
@@ -259,8 +268,7 @@ std::vector<CartTriplet> cart_triplets(int l) {
 
 inline std::complex<double> psi_ratio_to_complex(const PsiVal& ratio, double log_ratio_clip) noexcept {
   if (!ratio.is_complex) {
-    if (!std::isfinite(ratio.sign_or_phase) || ratio.sign_or_phase == 0.0 ||
-        !std::isfinite(ratio.log_abs)) {
+    if (!std::isfinite(ratio.sign_or_phase) || ratio.sign_or_phase == 0.0 || !std::isfinite(ratio.log_abs)) {
       return {0.0, 0.0};
     }
     double dlog = ratio.log_abs;
@@ -288,18 +296,24 @@ inline std::complex<double> psi_ratio_to_complex(const PsiVal& ratio, double log
 
 CoreHoleEstimatorKind parse_core_hole_estimator(const std::string& name) {
   const std::string n = lower_copy(name);
-  if (n == "quadrature") return CoreHoleEstimatorKind::kQuadrature;
-  if (n == "importance") return CoreHoleEstimatorKind::kImportance;
-  if (n == "stratified") return CoreHoleEstimatorKind::kStratified;
-  throw std::invalid_argument(
-      "Unknown core_hole.estimator '" + name + "' (expected quadrature, importance, or stratified)");
+  if (n == "quadrature")
+    return CoreHoleEstimatorKind::kQuadrature;
+  if (n == "importance")
+    return CoreHoleEstimatorKind::kImportance;
+  if (n == "stratified")
+    return CoreHoleEstimatorKind::kStratified;
+  throw std::invalid_argument("Unknown core_hole.estimator '" + name +
+                              "' (expected quadrature, importance, or stratified)");
 }
 
 const char* core_hole_estimator_name(CoreHoleEstimatorKind kind) noexcept {
   switch (kind) {
-    case CoreHoleEstimatorKind::kQuadrature: return "quadrature";
-    case CoreHoleEstimatorKind::kImportance: return "importance";
-    case CoreHoleEstimatorKind::kStratified: return "stratified";
+    case CoreHoleEstimatorKind::kQuadrature:
+      return "quadrature";
+    case CoreHoleEstimatorKind::kImportance:
+      return "importance";
+    case CoreHoleEstimatorKind::kStratified:
+      return "stratified";
   }
   return "quadrature";
 }
@@ -334,7 +348,8 @@ double GaussianMixtureProposalSpec::log_density(const double u[3]) const noexcep
   for (std::size_t k = 0; k < K; ++k) {
     const double s2 = sigmas[k] * sigmas[k];
     const double lc = std::log(weights[k]) - 1.5 * std::log(kTwoPi * s2) - r2 / (2.0 * s2);
-    if (lc > max_lc) max_lc = lc;
+    if (lc > max_lc)
+      max_lc = lc;
   }
   double sum_exp = 0.0;
   for (std::size_t k = 0; k < K; ++k) {
@@ -357,7 +372,8 @@ double GaussianMixtureProposalSpec::density_r(double r) const noexcept {
 }
 
 double GaussianMixtureProposalSpec::radial_cdf(double r) const noexcept {
-  if (r <= 0.0) return 0.0;
+  if (r <= 0.0)
+    return 0.0;
   double acc = 0.0;
   for (std::size_t k = 0; k < weights.size(); ++k) {
     const double x = r / sigmas[k];
@@ -370,7 +386,8 @@ double GaussianMixtureProposalSpec::radial_cdf(double r) const noexcept {
 double GaussianMixtureProposalSpec::radial_inverse_cdf(double u, int iterations) const noexcept {
   double max_sig = 0.0;
   for (double s : sigmas) {
-    if (s > max_sig) max_sig = s;
+    if (s > max_sig)
+      max_sig = s;
   }
   double lo = 0.0;
   double hi = 12.0 * max_sig;
@@ -434,9 +451,10 @@ void CoreOrbitalSpec::validate(bool check_norm) const {
   }
 }
 
-double CoreOrbitalSpec::eval_point(const double r[3]) const noexcept {
+double CoreOrbitalSpec::eval_point(const double r[3]) const {
   const std::size_t nao = basis.num_ao();
-  if (nao == 0 || coeff.size() != nao) return 0.0;
+  if (nao == 0 || coeff.size() != nao)
+    return 0.0;
   double stack_buf[512];
   std::vector<double> heap_buf;
   double* ao = stack_buf;
@@ -452,30 +470,39 @@ double CoreOrbitalSpec::eval_point(const double r[3]) const noexcept {
   return acc;
 }
 
-void CoreOrbitalSpec::eval_batch(core::ConstMatrixView pts_n_x_3, double* chi_out) const noexcept {
+void CoreOrbitalSpec::eval_batch(core::ConstMatrixView pts_n_x_3, double* chi_out) const {
   const std::size_t n = pts_n_x_3.rows();
   const std::size_t nao = basis.num_ao();
-  if (n == 0 || chi_out == nullptr) return;
-  std::vector<double> ao(nao, 0.0);
+  if (n == 0 || chi_out == nullptr)
+    return;
+  double stack_buf[512]{};
+  std::vector<double> heap_buf;
+  double* ao = stack_buf;
+  if (nao > 512) {
+    heap_buf.assign(nao, 0.0);
+    ao = heap_buf.data();
+  }
   for (std::size_t i = 0; i < n; ++i) {
-    basis.eval_ao(pts_n_x_3.row_ptr(i), ao.data());
+    basis.eval_ao(pts_n_x_3.row_ptr(i), ao);
     double acc = 0.0;
-    for (std::size_t mu = 0; mu < nao; ++mu) acc += ao[mu] * coeff[mu];
+    for (std::size_t mu = 0; mu < nao; ++mu)
+      acc += ao[mu] * coeff[mu];
     chi_out[i] = acc;
   }
 }
 
 double CoreOrbitalSpec::min_exponent(double rel_threshold) const noexcept {
   double cmax = 0.0;
-  for (double c : coeff) cmax = std::max(cmax, std::abs(c));
+  for (double c : coeff)
+    cmax = std::max(cmax, std::abs(c));
   const double thresh = rel_threshold * cmax;
 
   double alpha_min = std::numeric_limits<double>::infinity();
   std::size_t ao_off = 0;
   const bool is_cart = basis.is_cartesian();
   for (const auto& sh : basis.shells()) {
-    const std::size_t n_ang = is_cart ? static_cast<std::size_t>((sh.l + 1) * (sh.l + 2) / 2)
-                                      : static_cast<std::size_t>(2 * sh.l + 1);
+    const std::size_t n_ang =
+        is_cart ? static_cast<std::size_t>((sh.l + 1) * (sh.l + 2) / 2) : static_cast<std::size_t>(2 * sh.l + 1);
     const std::size_t n_ao_sh = sh.n_ctr * n_ang;
     double c_shell = 0.0;
     for (std::size_t j = 0; j < n_ao_sh && ao_off + j < coeff.size(); ++j) {
@@ -483,7 +510,8 @@ double CoreOrbitalSpec::min_exponent(double rel_threshold) const noexcept {
     }
     if (c_shell > thresh) {
       for (double a : sh.exponents) {
-        if (a > 0.0 && a < alpha_min) alpha_min = a;
+        if (a > 0.0 && a < alpha_min)
+          alpha_min = a;
       }
     }
     ao_off += n_ao_sh;
@@ -491,7 +519,8 @@ double CoreOrbitalSpec::min_exponent(double rel_threshold) const noexcept {
   if (!std::isfinite(alpha_min) || alpha_min <= 0.0) {
     for (const auto& sh : basis.shells()) {
       for (double a : sh.exponents) {
-        if (a > 0.0 && a < alpha_min) alpha_min = a;
+        if (a > 0.0 && a < alpha_min)
+          alpha_min = a;
       }
     }
   }
@@ -519,7 +548,8 @@ std::vector<double> CoreOrbitalSpec::radial_profile(double power,
       };
       basis.eval_ao(pt, ao.data());
       double chi = 0.0;
-      for (std::size_t mu = 0; mu < nao; ++mu) chi += ao[mu] * coeff[mu];
+      for (std::size_t mu = 0; mu < nao; ++mu)
+        chi += ao[mu] * coeff[mu];
       const double achi = std::abs(chi);
       if (power == 2.0) {
         sum_val += achi * achi;
@@ -552,9 +582,7 @@ std::pair<double, double> CoreOrbitalSpec::compute_radial_moments() const {
   return {trapezoid(wr, radii) / norm, trapezoid(wr2, radii) / norm};
 }
 
-GaussianMixtureProposalSpec CoreOrbitalSpec::fit_proposal(double power,
-                                                          int num_components,
-                                                          double broad_weight) const {
+GaussianMixtureProposalSpec CoreOrbitalSpec::fit_proposal(double power, int num_components, double broad_weight) const {
   if (num_components < 1) {
     throw std::invalid_argument("CoreOrbitalSpec::fit_proposal: num_components must be >= 1");
   }
@@ -603,12 +631,14 @@ GaussianMixtureProposalSpec CoreOrbitalSpec::fit_proposal(double power,
 
   std::vector<double> w = solve_nnls(A, b, M, K);
   double sum_w = 0.0;
-  for (double wk : w) sum_w += wk;
+  for (double wk : w)
+    sum_w += wk;
   if (!(sum_w > 0.0)) {
     w.assign(K, 1.0);
     sum_w = static_cast<double>(K);
   }
-  for (double& wk : w) wk /= sum_w;
+  for (double& wk : w)
+    wk /= sum_w;
 
   GaussianMixtureProposalSpec out;
   out.center = center;
@@ -682,7 +712,8 @@ void CoreHoleOptions::validate() const {
 core::Tensor<double> compute_ao_overlap(const AOBasis& basis) {
   const std::size_t nao = basis.num_ao();
   core::Tensor<double> S({nao, nao}, true);
-  if (nao == 0) return S;
+  if (nao == 0)
+    return S;
 
   const auto& shells = basis.shells();
   const std::size_t n_sh = shells.size();
@@ -701,7 +732,8 @@ core::Tensor<double> compute_ao_overlap(const AOBasis& basis) {
   }
 
   std::array<std::vector<CartTriplet>, 7> trips;
-  for (int l = 0; l <= 6; ++l) trips[static_cast<std::size_t>(l)] = cart_triplets(l);
+  for (int l = 0; l <= 6; ++l)
+    trips[static_cast<std::size_t>(l)] = cart_triplets(l);
 
   for (std::size_t sa = 0; sa < n_sh; ++sa) {
     const auto& A = shells[sa];
@@ -738,18 +770,19 @@ core::Tensor<double> compute_ao_overlap(const AOBasis& basis) {
           std::vector<double> prim_blk(nca * ncb, 0.0);
           for (std::size_t ia = 0; ia < nca; ++ia) {
             for (std::size_t ib = 0; ib < ncb; ++ib) {
-              prim_blk[ia * ncb + ib] = pref * Ex.at(ta[ia].lx, tb[ib].lx, 0) *
-                                        Ey.at(ta[ia].ly, tb[ib].ly, 0) *
+              prim_blk[ia * ncb + ib] = pref * Ex.at(ta[ia].lx, tb[ib].lx, 0) * Ey.at(ta[ia].ly, tb[ib].ly, 0) *
                                         Ez.at(ta[ia].lz, tb[ib].lz, 0);
             }
           }
 
           for (std::size_t ca = 0; ca < A.n_ctr; ++ca) {
             const double w_a = A.norm_coeffs[pa * A.n_ctr + ca];
-            if (w_a == 0.0) continue;
+            if (w_a == 0.0)
+              continue;
             for (std::size_t cb = 0; cb < B.n_ctr; ++cb) {
               const double w_ab = w_a * B.norm_coeffs[pb * B.n_ctr + cb];
-              if (w_ab == 0.0) continue;
+              if (w_ab == 0.0)
+                continue;
               double* dst = scart.data() + (ca * B.n_ctr + cb) * (nca * ncb);
               for (std::size_t q = 0; q < nca * ncb; ++q) {
                 dst[q] += w_ab * prim_blk[q];
@@ -860,12 +893,7 @@ void gauss_laguerre_roots(int n, double alpha, std::vector<double>& x_out, std::
 void spherical_design_points(int num_angular, std::vector<double>& pts_xyz_out) {
   if (num_angular == 6) {
     pts_xyz_out = {
-        +1.0,  0.0,  0.0,
-        -1.0,  0.0,  0.0,
-         0.0, +1.0,  0.0,
-         0.0, -1.0,  0.0,
-         0.0,  0.0, +1.0,
-         0.0,  0.0, -1.0,
+        +1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, +1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, +1.0, 0.0, 0.0, -1.0,
     };
     return;
   }
@@ -890,15 +918,11 @@ void spherical_design_points(int num_angular, std::vector<double>& pts_xyz_out) 
     }
     return;
   }
-  throw std::invalid_argument(
-      "spherical_design_points: num_angular must be 6 or 12, got " + std::to_string(num_angular));
+  throw std::invalid_argument("spherical_design_points: num_angular must be 6 or 12, got " +
+                              std::to_string(num_angular));
 }
 
-void ht_electron_probs(const double* chi_sel,
-                       int k,
-                       double ht_eps,
-                       double* probs_out,
-                       double& z_sum_out) noexcept {
+void ht_electron_probs(const double* chi_sel, int k, double ht_eps, double* probs_out, double& z_sum_out) noexcept {
   double z = 0.0;
   for (int j = 0; j < k; ++j) {
     z += std::abs(chi_sel[j]);
@@ -918,15 +942,13 @@ void ht_electron_probs(const double* chi_sel,
   }
 }
 
-double ht_electron_weight(const double* chi_sel,
-                          const double* probs,
-                          double z_sum,
-                          int j_idx,
-                          double ht_eps) noexcept {
+double ht_electron_weight(const double* chi_sel, const double* probs, double z_sum, int j_idx, double ht_eps) noexcept {
   const double chi_j = chi_sel[j_idx];
   if (ht_eps == 0.0) {
-    if (chi_j > 0.0) return z_sum;
-    if (chi_j < 0.0) return -z_sum;
+    if (chi_j > 0.0)
+      return z_sum;
+    if (chi_j < 0.0)
+      return -z_sum;
     return 0.0;
   }
   const double p_j = probs[j_idx];
@@ -940,13 +962,17 @@ CoreHoleBatchSummary summarize_core_hole_diagnostics(const double* e_h,
                                                      double lam) noexcept {
   CoreHoleBatchSummary out;
   out.lam = lam;
-  if (n == 0) return out;
+  if (n == 0)
+    return out;
 
   double sum_e = 0.0, sum_n = 0.0, max_ex = 0.0;
   for (std::size_t i = 0; i < n; ++i) {
-    if (e_h != nullptr) sum_e += e_h[i];
-    if (n_chi != nullptr) sum_n += n_chi[i];
-    if (max_excl != nullptr && max_excl[i] > max_ex) max_ex = max_excl[i];
+    if (e_h != nullptr)
+      sum_e += e_h[i];
+    if (n_chi != nullptr)
+      sum_n += n_chi[i];
+    if (max_excl != nullptr && max_excl[i] > max_ex)
+      max_ex = max_excl[i];
   }
   const double inv_n = 1.0 / static_cast<double>(n);
   const double mean_e = sum_e * inv_n;
@@ -971,9 +997,7 @@ CoreHoleBatchSummary summarize_core_hole_diagnostics(const double* e_h,
   return out;
 }
 
-CoreOrbitalSpec build_sto3g_core_orbital(const SystemSpec& sys,
-                                         std::size_t atom_index,
-                                         int hole_spin) {
+CoreOrbitalSpec build_sto3g_core_orbital(const SystemSpec& sys, std::size_t atom_index, int hole_spin) {
   if (atom_index >= sys.atoms.size()) {
     throw std::out_of_range("build_sto3g_core_orbital: atom_index out of range");
   }
@@ -983,7 +1007,8 @@ CoreOrbitalSpec build_sto3g_core_orbital(const SystemSpec& sys,
 
   // Build N-electron reference if sys is positively charged (sum(Z) > N_e):
   double sum_z = 0.0;
-  for (const auto& a : sys.atoms) sum_z += a.charge;
+  for (const auto& a : sys.atoms)
+    sum_z += a.charge;
   SystemSpec ref_sys = sys;
   const int net_charge = static_cast<int>(std::llround(sum_z)) - static_cast<int>(sys.num_electrons());
   if (net_charge > 0) {
@@ -999,17 +1024,17 @@ CoreOrbitalSpec build_sto3g_core_orbital(const SystemSpec& sys,
   const std::size_t nao = basis.num_ao();
 
   // Select spin channel MO coefficients & energies:
-  const core::Tensor<double>& mo_c =
-      (hole_spin == 0 || hf.spec.restricted || hf.spec.mo_coeff_beta.empty())
-          ? hf.spec.mo_coeff_alpha
-          : hf.spec.mo_coeff_beta;
+  const core::Tensor<double>& mo_c = (hole_spin == 0 || hf.spec.restricted || hf.spec.mo_coeff_beta.empty())
+                                         ? hf.spec.mo_coeff_alpha
+                                         : hf.spec.mo_coeff_beta;
   const std::vector<double>& mo_e =
       (hole_spin == 0 || hf.mo_energy_beta.empty()) ? hf.mo_energy_alpha : hf.mo_energy_beta;
 
   const std::size_t n_occ = static_cast<std::size_t>(ref_sys.nspins[static_cast<std::size_t>(hole_spin)]);
   std::size_t n_core = 0;
   for (const auto& a : ref_sys.atoms) {
-    if (a.atomic_number > 2) ++n_core;
+    if (a.atomic_number > 2)
+      ++n_core;
   }
   if (n_core < 1 || n_core > n_occ) {
     throw std::invalid_argument("build_sto3g_core_orbital: cannot identify 1s core subspace");
@@ -1019,9 +1044,7 @@ CoreOrbitalSpec build_sto3g_core_orbital(const SystemSpec& sys,
   std::vector<std::size_t> occ_idx(n_occ);
   std::iota(occ_idx.begin(), occ_idx.end(), 0);
   if (mo_e.size() >= n_occ) {
-    std::stable_sort(occ_idx.begin(), occ_idx.end(), [&](std::size_t a, std::size_t b) {
-      return mo_e[a] < mo_e[b];
-    });
+    std::stable_sort(occ_idx.begin(), occ_idx.end(), [&](std::size_t a, std::size_t b) { return mo_e[a] < mo_e[b]; });
   }
 
   // Find the 1s AO index of `atom_index` in STO-3G (first l==0 shell on `atom_index`):
@@ -1056,7 +1079,8 @@ CoreOrbitalSpec build_sto3g_core_orbital(const SystemSpec& sys,
   if (v_norm < 0.5) {
     throw std::runtime_error("build_sto3g_core_orbital: core subspace lacks 1s character on target atom");
   }
-  for (double& vk : v) vk /= v_norm;
+  for (double& vk : v)
+    vk /= v_norm;
 
   std::vector<double> chi_coeff(nao, 0.0);
   for (std::size_t mu = 0; mu < nao; ++mu) {
@@ -1069,7 +1093,8 @@ CoreOrbitalSpec build_sto3g_core_orbital(const SystemSpec& sys,
   // Ensure exact unit norm c^T S c = 1:
   const double c_norm = std::sqrt(compute_orbital_norm(basis, chi_coeff));
   if (c_norm > 0.0) {
-    for (double& c : chi_coeff) c /= c_norm;
+    for (double& c : chi_coeff)
+      c /= c_norm;
   }
 
   CoreOrbitalSpec spec;
@@ -1095,18 +1120,15 @@ double eval_determinant_exact_n_local(const ScfSpec& scf,
   const std::size_t n_b = static_cast<std::size_t>(scf.system.nspins[1]);
   const std::size_t n_s = (hole_spin == 0) ? n_a : n_b;
   const std::size_t e_off = (hole_spin == 0) ? 0 : n_a;
-  if (n_s == 0) return 0.0;
+  if (n_s == 0)
+    return 0.0;
 
   const std::size_t nao = scf.basis.num_ao();
   const core::Tensor<double>& mo_c =
-      (hole_spin == 0 || scf.restricted || scf.mo_coeff_beta.empty())
-          ? scf.mo_coeff_alpha
-          : scf.mo_coeff_beta;
+      (hole_spin == 0 || scf.restricted || scf.mo_coeff_beta.empty()) ? scf.mo_coeff_alpha : scf.mo_coeff_beta;
   const std::vector<int>& occ = (hole_spin == 0) ? scf.occ_alpha : scf.occ_beta;
 
-  auto occ_col = [&](std::size_t j) -> std::size_t {
-    return occ.empty() ? j : static_cast<std::size_t>(occ[j]);
-  };
+  auto occ_col = [&](std::size_t j) -> std::size_t { return occ.empty() ? j : static_cast<std::size_t>(occ[j]); };
 
   // Compute s_i = <chi | phi_i> for i = 0..n_s-1:
   std::vector<double> s_vec(n_s, 0.0);
@@ -1120,13 +1142,15 @@ double eval_determinant_exact_n_local(const ScfSpec& scf,
     std::vector<double> S_chi(nao, 0.0);
     for (std::size_t mu = 0; mu < nao; ++mu) {
       double acc = 0.0;
-      for (std::size_t nu = 0; nu < nao; ++nu) acc += S(mu, nu) * chi.coeff[nu];
+      for (std::size_t nu = 0; nu < nao; ++nu)
+        acc += S(mu, nu) * chi.coeff[nu];
       S_chi[mu] = acc;
     }
     for (std::size_t i = 0; i < n_s; ++i) {
       const std::size_t col = occ_col(i);
       double acc = 0.0;
-      for (std::size_t mu = 0; mu < nao; ++mu) acc += mo_c(mu, col) * S_chi[mu];
+      for (std::size_t mu = 0; mu < nao; ++mu)
+        acc += mo_c(mu, col) * S_chi[mu];
       s_vec[i] = acc;
     }
   }
@@ -1143,7 +1167,8 @@ double eval_determinant_exact_n_local(const ScfSpec& scf,
     for (std::size_t i = 0; i < n_s; ++i) {
       const std::size_t col = occ_col(i);
       double acc = 0.0;
-      for (std::size_t mu = 0; mu < nao; ++mu) acc += ao[mu] * mo_c(mu, col);
+      for (std::size_t mu = 0; mu < nao; ++mu)
+        acc += ao[mu] * mo_c(mu, col);
       A(j, i) = acc;
     }
     chi_r[j] = chi.eval_point(rj);
@@ -1170,9 +1195,7 @@ double eval_determinant_exact_n_local(const ScfSpec& scf,
 // CoreHoleProjector (CPU C++17)
 // =============================================================================
 
-CoreHoleProjector::CoreHoleProjector(const SystemSpec& sys,
-                                     CoreOrbitalSpec orbital,
-                                     CoreHoleOptions opts)
+CoreHoleProjector::CoreHoleProjector(const SystemSpec& sys, CoreOrbitalSpec orbital, CoreHoleOptions opts)
     : sys_(sys), orbital_(std::move(orbital)), opts_(opts) {
   opts_.validate();
   orbital_.validate(false);
@@ -1226,19 +1249,17 @@ CoreHoleProjector::CoreHoleProjector(const SystemSpec& sys,
     }
     n_pts_ = opts_.num_radial * opts_.num_angular;
   } else if (opts_.estimator == CoreHoleEstimatorKind::kStratified) {
-    proposal_ = orbital_.proposal.empty()
-                    ? orbital_.fit_proposal(opts_.proposal_power, opts_.proposal_components,
-                                            opts_.proposal_broad_weight)
-                    : orbital_.proposal;
+    proposal_ = orbital_.proposal.empty() ? orbital_.fit_proposal(opts_.proposal_power, opts_.proposal_components,
+                                                                  opts_.proposal_broad_weight)
+                                          : orbital_.proposal;
     proposal_.center = orbital_.center;
     proposal_.validate();
     spherical_design_points(opts_.num_angular, ang_pts_);
     n_pts_ = opts_.num_radial * opts_.num_angular;
   } else {
-    proposal_ = orbital_.proposal.empty()
-                    ? orbital_.fit_proposal(opts_.proposal_power, opts_.proposal_components,
-                                            opts_.proposal_broad_weight)
-                    : orbital_.proposal;
+    proposal_ = orbital_.proposal.empty() ? orbital_.fit_proposal(opts_.proposal_power, opts_.proposal_components,
+                                                                  opts_.proposal_broad_weight)
+                                          : orbital_.proposal;
     proposal_.center = orbital_.center;
     proposal_.validate();
     n_pts_ = opts_.num_samples;
@@ -1275,14 +1296,14 @@ CoreHoleWalkerResult CoreHoleProjector::eval_walker(const Wavefunction& wf,
   double max_excl = 0.0;
   for (int m = k_; m < n_spin_; ++m) {
     const double ac = std::abs(chi_r[static_cast<std::size_t>(order[static_cast<std::size_t>(m)])]);
-    if (ac > max_excl) max_excl = ac;
+    if (ac > max_excl)
+      max_excl = ac;
   }
 
   // 2. Denominator Psi(R) (reuse if supplied):
   const PsiVal den = (denom_psi != nullptr) ? *denom_psi : wf.eval_log_psi(R, arena);
-  const bool bad_den = !std::isfinite(den.sign_or_phase) ||
-                       (!den.is_complex && den.sign_or_phase == 0.0) ||
-                       !std::isfinite(den.log_abs);
+  const bool bad_den =
+      !std::isfinite(den.sign_or_phase) || (!den.is_complex && den.sign_or_phase == 0.0) || !std::isfinite(den.log_abs);
   if (bad_den) {
     return CoreHoleWalkerResult{{0.0, 0.0}, max_excl};
   }
@@ -1294,8 +1315,7 @@ CoreHoleWalkerResult CoreHoleProjector::eval_walker(const Wavefunction& wf,
     std::vector<double> chi_sel(static_cast<std::size_t>(k_));
     std::vector<double> probs(static_cast<std::size_t>(k_));
     for (int j = 0; j < k_; ++j) {
-      chi_sel[static_cast<std::size_t>(j)] =
-          chi_r[static_cast<std::size_t>(order[static_cast<std::size_t>(j)])];
+      chi_sel[static_cast<std::size_t>(j)] = chi_r[static_cast<std::size_t>(order[static_cast<std::size_t>(j)])];
     }
     double z_sum = 0.0;
     ht_electron_probs(chi_sel.data(), k_, opts_.ht_eps, probs.data(), z_sum);
@@ -1336,7 +1356,8 @@ CoreHoleWalkerResult CoreHoleProjector::eval_walker(const Wavefunction& wf,
 
   for (int e_slot = 0; e_slot < n_eval_e_; ++e_slot) {
     const double e_w = eval_weights[static_cast<std::size_t>(e_slot)];
-    if (e_w == 0.0) continue;
+    if (e_w == 0.0)
+      continue;
 
     // 4a. Generate displaced points `(pts_buf[p], w_buf[p])`:
     if (opts_.estimator == CoreHoleEstimatorKind::kQuadrature) {
@@ -1367,8 +1388,7 @@ CoreHoleWalkerResult CoreHoleProjector::eval_walker(const Wavefunction& wf,
     } else if (opts_.estimator == CoreHoleEstimatorKind::kStratified) {
       const double inv_npts = 1.0 / static_cast<double>(n_pts_);
       for (int ir = 0; ir < opts_.num_radial; ++ir) {
-        const double u_rad =
-            (static_cast<double>(ir) + rng.uniform_01()) / static_cast<double>(opts_.num_radial);
+        const double u_rad = (static_cast<double>(ir) + rng.uniform_01()) / static_cast<double>(opts_.num_radial);
         const double r_rad = proposal_.radial_inverse_cdf(u_rad);
         double rot[9];
         if (fixed_so3_rotations != nullptr) {
@@ -1480,13 +1500,14 @@ void CoreHoleProjector::eval_batch(const Wavefunction& wf,
       [&](std::size_t w, core::Arena& arena, core::PCG64& rng) {
         const core::ConstMatrixView R(positions_b_x_d.row_ptr(w), ne, 3);
         const PsiVal* den = (denom_psi != nullptr) ? (denom_psi + w) : nullptr;
-        const double* rot = (fixed_so3_rotations != nullptr)
-                                ? (fixed_so3_rotations + w * rots_per_w)
-                                : nullptr;
+        const double* rot = (fixed_so3_rotations != nullptr) ? (fixed_so3_rotations + w * rots_per_w) : nullptr;
         const CoreHoleWalkerResult res = eval_walker(wf, R, rng, arena, den, rot);
-        if (n_re_out != nullptr) n_re_out[w] = res.n_local.real();
-        if (n_im_out != nullptr) n_im_out[w] = res.n_local.imag();
-        if (max_excl_out != nullptr) max_excl_out[w] = res.max_chi_excl;
+        if (n_re_out != nullptr)
+          n_re_out[w] = res.n_local.real();
+        if (n_im_out != nullptr)
+          n_im_out[w] = res.n_local.imag();
+        if (max_excl_out != nullptr)
+          max_excl_out[w] = res.max_chi_excl;
       },
       pool, num_threads);
 }

@@ -25,19 +25,20 @@ using namespace ferminet::cuda;
 
 int g_failures = 0;
 
-#define CHECK_COND(cond, msg)                                                           \
-  do {                                                                                  \
-    if (!(cond)) {                                                                      \
+#define CHECK_COND(cond, msg)                                                          \
+  do {                                                                                 \
+    if (!(cond)) {                                                                     \
       std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " — " << (msg) << "\n"; \
-      ++g_failures;                                                                     \
-    }                                                                                   \
+      ++g_failures;                                                                    \
+    }                                                                                  \
   } while (0)
 
 double max_rel_or_abs_diff(const double* got, const double* ref, std::size_t n) {
   double scale = 1.0;
   double max_abs = 0.0;
   for (std::size_t i = 0; i < n; ++i) {
-    if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) return 1.0e300;
+    if (!std::isfinite(got[i]) || !std::isfinite(ref[i]))
+      return 1.0e300;
     scale = std::max(scale, std::abs(ref[i]));
     max_abs = std::max(max_abs, std::abs(got[i] - ref[i]));
   }
@@ -52,11 +53,12 @@ double max_log_psi_diff(const double* got_s,
   double scale = 1.0;
   double max_abs = 0.0;
   for (std::size_t i = 0; i < n; ++i) {
-    const bool both_zero_node =
-        (got_s[i] == 0.0 && ref_s[i] == 0.0 && std::isinf(got_l[i]) && got_l[i] < 0.0 &&
-         std::isinf(ref_l[i]) && ref_l[i] < 0.0);
-    if (both_zero_node) continue;
-    if (!std::isfinite(got_l[i]) || !std::isfinite(ref_l[i])) return 1.0e300;
+    const bool both_zero_node = (got_s[i] == 0.0 && ref_s[i] == 0.0 && std::isinf(got_l[i]) && got_l[i] < 0.0 &&
+                                 std::isinf(ref_l[i]) && ref_l[i] < 0.0);
+    if (both_zero_node)
+      continue;
+    if (!std::isfinite(got_l[i]) || !std::isfinite(ref_l[i]))
+      return 1.0e300;
     scale = std::max(scale, std::abs(ref_l[i]));
     max_abs = std::max(max_abs, std::abs(got_l[i] - ref_l[i]));
   }
@@ -64,13 +66,15 @@ double max_log_psi_diff(const double* got_s,
 }
 
 void quantize_to_fp32(std::vector<double>& v) {
-  for (double& x : v) x = static_cast<double>(static_cast<float>(x));
+  for (double& x : v)
+    x = static_cast<double>(static_cast<float>(x));
 }
 
 template <typename T>
 std::vector<T> cast_vec(const std::vector<double>& src) {
   std::vector<T> out(src.size());
-  for (std::size_t i = 0; i < src.size(); ++i) out[i] = static_cast<T>(src[i]);
+  for (std::size_t i = 0; i < src.size(); ++i)
+    out[i] = static_cast<T>(src[i]);
   return out;
 }
 
@@ -82,7 +86,8 @@ std::vector<double> download_as_double(CudaContext& ctx, const DeviceBuffer<T>& 
     ctx.synchronize();
   }
   std::vector<double> out(h.size());
-  for (std::size_t i = 0; i < h.size(); ++i) out[i] = static_cast<double>(h[i]);
+  for (std::size_t i = 0; i < h.size(); ++i)
+    out[i] = static_cast<double>(h[i]);
   return out;
 }
 
@@ -103,16 +108,14 @@ class CpuRefKfacAccumulator final : public KfacBlockAccumulator {
     for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
       const auto& m = blocks[bi];
       blocks_[bi].meta = m;
-      if (m.kfac_type == ParamBlockType::DenseKronecker ||
-          m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+      if (m.kfac_type == ParamBlockType::DenseKronecker || m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
         const std::size_t d_a = m.in_dim + (m.has_bias ? 1 : 0);
         const std::size_t d_g = m.out_dim;
         blocks_[bi].kron.resize(1);
         blocks_[bi].kron[0].A.resize({d_a, d_a}, true);
         blocks_[bi].kron[0].G.resize({d_g, d_g}, true);
       } else if (m.kfac_type == ParamBlockType::QmcBlockedDense) {
-        const std::size_t n_sub =
-            (m.shape.size() >= 3) ? m.shape[2] : std::max<std::size_t>(m.repeat_count, 1);
+        const std::size_t n_sub = (m.shape.size() >= 3) ? m.shape[2] : std::max<std::size_t>(m.repeat_count, 1);
         blocks_[bi].kron.resize(n_sub);
         for (std::size_t s = 0; s < n_sub; ++s) {
           blocks_[bi].kron[s].A.resize({3, 3}, true);
@@ -131,8 +134,8 @@ class CpuRefKfacAccumulator final : public KfacBlockAccumulator {
                         core::ConstMatrixView dY_re,
                         core::ConstMatrixView dY_im) override {
     auto& sk = blocks_[bi].kron[0];
-    core::vjp::accumulate_kronecker_stats(X, has_bias && blocks_[bi].meta.has_bias, dY_re, dY_im,
-                                          sk.A.matrix_view(), sk.G.matrix_view(), 1.0, 2.0);
+    core::vjp::accumulate_kronecker_stats(X, has_bias && blocks_[bi].meta.has_bias, dY_re, dY_im, sk.A.matrix_view(),
+                                          sk.G.matrix_view(), 1.0, 2.0);
   }
 
   void accumulate_qmc_blocked_dense(std::size_t bi,
@@ -141,14 +144,11 @@ class CpuRefKfacAccumulator final : public KfacBlockAccumulator {
                                     core::ConstMatrixView dY_re,
                                     core::ConstMatrixView dY_im) override {
     auto& sk = blocks_[bi].kron[atom_idx];
-    core::vjp::accumulate_kronecker_stats(ae_atom, false, dY_re, dY_im, sk.A.matrix_view(),
-                                          sk.G.matrix_view(), 1.0, 2.0);
+    core::vjp::accumulate_kronecker_stats(ae_atom, false, dY_re, dY_im, sk.A.matrix_view(), sk.G.matrix_view(), 1.0,
+                                          2.0);
   }
 
-  void accumulate_diagonal(std::size_t bi,
-                           const double* dparam_re,
-                           const double*,
-                           std::size_t n) override {
+  void accumulate_diagonal(std::size_t bi, const double* dparam_re, const double*, std::size_t n) override {
     auto& b = blocks_[bi];
     for (std::size_t i = 0; i < n; ++i) {
       const double g = dparam_re[i];
@@ -164,8 +164,10 @@ class CpuRefKfacAccumulator final : public KfacBlockAccumulator {
         core::linalg::scal(sk.A.size(), inv_b, sk.A.data());
         core::linalg::scal(sk.G.size(), inv_b, sk.G.data());
       }
-      for (double& v : b.diag_sq) v *= inv_b;
-      for (double& v : b.diag_sum) v *= inv_b;
+      for (double& v : b.diag_sq)
+        v *= inv_b;
+      for (double& v : b.diag_sum)
+        v *= inv_b;
     }
   }
 
@@ -175,10 +177,7 @@ class CpuRefKfacAccumulator final : public KfacBlockAccumulator {
   std::vector<BlockAcc> blocks_;
 };
 
-std::vector<double> make_walkers(const SystemSpec& sys,
-                                 std::size_t B,
-                                 std::uint64_t seed,
-                                 double spread = 1.1) {
+std::vector<double> make_walkers(const SystemSpec& sys, std::size_t B, std::uint64_t seed, double spread = 1.1) {
   const std::size_t ne = sys.num_electrons();
   const std::size_t na = sys.num_atoms();
   const std::size_t D = 3 * ne;
@@ -300,8 +299,7 @@ double compare_kfac_stats(CudaContext& ctx,
   for (std::size_t bi = 0; bi < cpu_kfac.blocks().size(); ++bi) {
     const auto& cb = cpu_kfac.blocks()[bi];
     const auto& gb = gpu_kfac[bi];
-    CHECK_COND(gb.kron.size() == cb.kron.size(),
-               label + " kron sub-block count for " + cb.meta.name);
+    CHECK_COND(gb.kron.size() == cb.kron.size(), label + " kron sub-block count for " + cb.meta.name);
     for (std::size_t sub = 0; sub < cb.kron.size(); ++sub) {
       const auto gA = download_as_double(ctx, gb.kron[sub].d_A);
       const auto gG = download_as_double(ctx, gb.kron[sub].d_G);
@@ -341,8 +339,7 @@ void verify_full_parity(CudaContext& ctx,
   }
   if (perturb_env_sigma) {
     for (const auto& blk : cpu_wf.param_blocks()) {
-      if (blk.name.find("envelope") != std::string::npos &&
-          blk.name.find("sigma") != std::string::npos) {
+      if (blk.name.find("envelope") != std::string::npos && blk.name.find("sigma") != std::string::npos) {
         for (std::size_t i = 0; i < blk.size; ++i) {
           params[blk.offset + i] = 0.55 + 0.06 * static_cast<double>((i * 13 + 5) % 17);
         }
@@ -407,8 +404,7 @@ void verify_full_parity(CudaContext& ctx,
         cpu_log[b] = jr.psi.log_abs;
         cpu_lap[b] = jr.lap_log_abs;
 
-        const JetEvalResult jrm =
-            cpu_wf.eval_jet(Rb, cpu_mgrad.data() + b * D, nullptr, arena, h_M.data() + b * N * 9);
+        const JetEvalResult jrm = cpu_wf.eval_jet(Rb, cpu_mgrad.data() + b * D, nullptr, arena, h_M.data() + b * N * 9);
         cpu_mlap[b] = jrm.lap_log_abs;
 
         double* row_b = cpu_O.data() + b * P;
@@ -428,10 +424,8 @@ void verify_full_parity(CudaContext& ctx,
         cpu_mlap[b] = st_jet[s].lap_log_abs;
         std::memcpy(cpu_mgrad.data() + b * D, st_mgrad.data() + s * D, D * sizeof(double));
 
-        cpu_wf.eval_states_param_grad(Rb, st_psi.data(),
-                                      core::MatrixView<double>(st_dp.data(), S, P),
-                                      core::MatrixView<double>{}, arena,
-                                      (s == 0) ? &cpu_kfac : nullptr);
+        cpu_wf.eval_states_param_grad(Rb, st_psi.data(), core::MatrixView<double>(st_dp.data(), S, P),
+                                      core::MatrixView<double>{}, arena, (s == 0) ? &cpu_kfac : nullptr);
         double* row_b = cpu_O.data() + b * P;
         std::memcpy(row_b, st_dp.data() + s * P, P * sizeof(double));
         core::linalg::axpy(P, h_w[b], row_b, cpu_grad_w.data());
@@ -446,8 +440,7 @@ void verify_full_parity(CudaContext& ctx,
     gpu_wf.eval_log_psi_batch(ctx, B, d_R.data(), d_sign_lp.data(), d_log_lp.data());
     const auto gpu_sign_lp = download_as_double(ctx, d_sign_lp);
     const auto gpu_log_lp = download_as_double(ctx, d_log_lp);
-    const double e_lp =
-        max_log_psi_diff(gpu_sign_lp.data(), gpu_log_lp.data(), cpu_sign.data(), cpu_log.data(), B);
+    const double e_lp = max_log_psi_diff(gpu_sign_lp.data(), gpu_log_lp.data(), cpu_sign.data(), cpu_log.data(), B);
     for (std::size_t b = 0; b < B; ++b) {
       CHECK_COND(gpu_sign_lp[b] == cpu_sign[b], slabel + " log_psi sign mismatch");
     }
@@ -463,12 +456,10 @@ void verify_full_parity(CudaContext& ctx,
     d_gvg.zero(ctx.stream());
     gpu_wf.eval_val_grad_batch(ctx, B, d_R.data(), nullptr, nullptr, d_gvg.data());
     const auto gpu_gvg_null = download_as_double(ctx, d_gvg);
-    gpu_wf.eval_val_grad_batch(ctx, B, d_R.data(), d_svg.data(), d_lvg.data(), d_gvg_m.data(),
-                               d_M.data());
+    gpu_wf.eval_val_grad_batch(ctx, B, d_R.data(), d_svg.data(), d_lvg.data(), d_gvg_m.data(), d_M.data());
     const auto gpu_gvg_m = download_as_double(ctx, d_gvg_m);
 
-    const double e_vg_l =
-        max_log_psi_diff(gpu_svg.data(), gpu_lvg.data(), cpu_sign.data(), cpu_log.data(), B);
+    const double e_vg_l = max_log_psi_diff(gpu_svg.data(), gpu_lvg.data(), cpu_sign.data(), cpu_log.data(), B);
     const double e_vg_g = max_rel_or_abs_diff(gpu_gvg.data(), cpu_grad.data(), B * D);
     const double e_vg_null = max_rel_or_abs_diff(gpu_gvg_null.data(), cpu_grad.data(), B * D);
     const double e_vg_m = max_rel_or_abs_diff(gpu_gvg_m.data(), cpu_mgrad.data(), B * D);
@@ -485,8 +476,7 @@ void verify_full_parity(CudaContext& ctx,
     const auto gpu_gj = download_as_double(ctx, d_gj);
     const auto gpu_lapj = download_as_double(ctx, d_lapj);
 
-    gpu_wf.eval_jet_batch(ctx, B, d_R.data(), d_sj.data(), d_lj.data(), d_gj.data(), d_lapj.data(),
-                          d_M.data());
+    gpu_wf.eval_jet_batch(ctx, B, d_R.data(), d_sj.data(), d_lj.data(), d_gj.data(), d_lapj.data(), d_M.data());
     const auto gpu_gm = download_as_double(ctx, d_gj);
     const auto gpu_lapm = download_as_double(ctx, d_lapj);
 
@@ -494,8 +484,7 @@ void verify_full_parity(CudaContext& ctx,
     gpu_wf.eval_jet_batch(ctx, B, d_R.data(), d_sj.data(), d_lj.data(), d_gj.data(), nullptr);
     const auto gpu_gj_nolap = download_as_double(ctx, d_gj);
 
-    const double e_jl =
-        max_log_psi_diff(gpu_sj.data(), gpu_lj.data(), cpu_sign.data(), cpu_log.data(), B);
+    const double e_jl = max_log_psi_diff(gpu_sj.data(), gpu_lj.data(), cpu_sign.data(), cpu_log.data(), B);
     const double e_jg = max_rel_or_abs_diff(gpu_gj.data(), cpu_grad.data(), B * D);
     const double e_jlap = max_rel_or_abs_diff(gpu_lapj.data(), cpu_lap.data(), B);
     const double e_mg = max_rel_or_abs_diff(gpu_gm.data(), cpu_mgrad.data(), B * D);
@@ -516,21 +505,20 @@ void verify_full_parity(CudaContext& ctx,
 
     double max_e_grad = 0.0, max_e_O = 0.0, max_e_kfac = 0.0;
     const std::vector<unsigned> modes =
-        test_all_7_vjp_combos ? std::vector<unsigned>{1, 2, 3, 4, 5, 6, 7}
-                              : std::vector<unsigned>{3, 5, 7};
+        test_all_7_vjp_combos ? std::vector<unsigned>{1, 2, 3, 4, 5, 6, 7} : std::vector<unsigned>{3, 5, 7};
     for (unsigned m : modes) {
       const bool want_g = (m & 1u) != 0;
       const bool want_o = (m & 2u) != 0;
       const bool want_k = (m & 4u) != 0 && (S == 1);  // CPU multi-state KFAC only accumulated for s==0
-      if ((m & 4u) != 0 && S > 1) continue;
+      if ((m & 4u) != 0 && S > 1)
+        continue;
 
-      if (want_o) d_O_buf.upload(h_O_init.data(), h_O_init.size(), ctx.stream());
-      DeviceMatrixView<T> o_view =
-          want_o ? DeviceMatrixView<T>(d_O_buf.data(), B, P, ld_O) : DeviceMatrixView<T>{};
+      if (want_o)
+        d_O_buf.upload(h_O_init.data(), h_O_init.size(), ctx.stream());
+      DeviceMatrixView<T> o_view = want_o ? DeviceMatrixView<T>(d_O_buf.data(), B, P, ld_O) : DeviceMatrixView<T>{};
       DeviceKfacStats<T> d_kfac;
 
-      gpu_wf.eval_param_grad_batch_view(ctx, B, d_R.data(), d_w.data(),
-                                        want_g ? d_pgrad.data() : nullptr, o_view,
+      gpu_wf.eval_param_grad_batch_view(ctx, B, d_R.data(), d_w.data(), want_g ? d_pgrad.data() : nullptr, o_view,
                                         want_k ? &d_kfac : nullptr, d_sv.data(), d_lv.data());
       if (want_g) {
         const auto gg = download_as_double(ctx, d_pgrad);
@@ -543,28 +531,26 @@ void verify_full_parity(CudaContext& ctx,
         for (std::size_t b = 0; b < B; ++b) {
           std::memcpy(go_packed.data() + b * P, go_raw.data() + b * ld_O, P * sizeof(double));
           for (std::size_t p = P; p < ld_O; ++p) {
-            if (go_raw[b * ld_O + p] != static_cast<double>(kSentinel)) pad_ok = false;
+            if (go_raw[b * ld_O + p] != static_cast<double>(kSentinel))
+              pad_ok = false;
           }
         }
         CHECK_COND(pad_ok, slabel + " strided spring_O padding corrupted (mode " + std::to_string(m) + ")");
         max_e_O = std::max(max_e_O, max_rel_or_abs_diff(go_packed.data(), cpu_O.data(), B * P));
       }
       if (want_k) {
-        max_e_kfac = std::max(max_e_kfac, compare_kfac_stats(ctx, cpu_kfac, d_kfac,
-                                                             slabel + " mode=" + std::to_string(m)));
+        max_e_kfac =
+            std::max(max_e_kfac, compare_kfac_stats(ctx, cpu_kfac, d_kfac, slabel + " mode=" + std::to_string(m)));
       }
     }
 
     // Also verify unweighted `d_walker_weights == nullptr` grad
-    gpu_wf.eval_param_grad_batch_view(ctx, B, d_R.data(), nullptr, d_pgrad.data(),
-                                      DeviceMatrixView<T>{}, nullptr);
+    gpu_wf.eval_param_grad_batch_view(ctx, B, d_R.data(), nullptr, d_pgrad.data(), DeviceMatrixView<T>{}, nullptr);
     const auto gg_u = download_as_double(ctx, d_pgrad);
     max_e_grad = std::max(max_e_grad, max_rel_or_abs_diff(gg_u.data(), cpu_grad_u.data(), P));
 
-    std::printf(
-        "[GPU %-24s] P=%6zu | lp=%.2e vg=%.2e vgm=%.2e jg=%.2e jl=%.2e ml=%.2e | O=%.2e g=%.2e kfac=%.2e\n",
-        slabel.c_str(), P, e_lp, e_vg_g, e_vg_m, e_jg, e_jlap, e_mlap, max_e_O, max_e_grad,
-        max_e_kfac);
+    std::printf("[GPU %-24s] P=%6zu | lp=%.2e vg=%.2e vgm=%.2e jg=%.2e jl=%.2e ml=%.2e | O=%.2e g=%.2e kfac=%.2e\n",
+                slabel.c_str(), P, e_lp, e_vg_g, e_vg_m, e_jg, e_jlap, e_mlap, max_e_O, max_e_grad, max_e_kfac);
     CHECK_COND(max_e_grad < tol, slabel + " param_grad mismatch");
     CHECK_COND(max_e_O < tol, slabel + " spring_O mismatch");
     CHECK_COND(max_e_kfac < tol, slabel + " KFAC mismatch");
@@ -576,8 +562,10 @@ void verify_full_parity(CudaContext& ctx,
     const std::size_t nb = sys.n_beta();
     std::vector<double> h_ta(B * S * na * na, 0.0), h_tb(B * S * nb * nb, 0.0);
     core::PCG64 trng(999);
-    if (!h_ta.empty()) trng.fill_normal(h_ta.data(), h_ta.size(), 0.0, 0.5);
-    if (!h_tb.empty()) trng.fill_normal(h_tb.data(), h_tb.size(), 0.0, 0.5);
+    if (!h_ta.empty())
+      trng.fill_normal(h_ta.data(), h_ta.size(), 0.0, 0.5);
+    if (!h_tb.empty())
+      trng.fill_normal(h_tb.data(), h_tb.size(), 0.0, 0.5);
     if constexpr (std::is_same_v<T, float>) {
       quantize_to_fp32(h_ta);
       quantize_to_fp32(h_tb);
@@ -585,11 +573,12 @@ void verify_full_parity(CudaContext& ctx,
     const auto h_ta_T = cast_vec<T>(h_ta);
     const auto h_tb_T = cast_vec<T>(h_tb);
     DeviceBuffer<T> d_ta(h_ta_T.size()), d_tb(h_tb_T.size()), d_pre_grad(P);
-    if (!h_ta_T.empty()) d_ta.upload(h_ta_T.data(), h_ta_T.size(), ctx.stream());
-    if (!h_tb_T.empty()) d_tb.upload(h_tb_T.data(), h_tb_T.size(), ctx.stream());
-    const double gpu_mse = gpu_wf.eval_orbitals_mse_grad_batch(
-        ctx, B, d_R.data(), na > 0 ? d_ta.data() : nullptr, nb > 0 ? d_tb.data() : nullptr,
-        d_pre_grad.data());
+    if (!h_ta_T.empty())
+      d_ta.upload(h_ta_T.data(), h_ta_T.size(), ctx.stream());
+    if (!h_tb_T.empty())
+      d_tb.upload(h_tb_T.data(), h_tb_T.size(), ctx.stream());
+    const double gpu_mse = gpu_wf.eval_orbitals_mse_grad_batch(ctx, B, d_R.data(), na > 0 ? d_ta.data() : nullptr,
+                                                               nb > 0 ? d_tb.data() : nullptr, d_pre_grad.data());
     const auto gpu_pre_grad = download_as_double(ctx, d_pre_grad);
 
     std::vector<double> cpu_pre_grad(P, 0.0);
@@ -603,8 +592,7 @@ void verify_full_parity(CudaContext& ctx,
       std::vector<double> dp(P, 0.0);
       cpu_wf.eval_orbitals_vjp(
           Rb, orbs_out,
-          [&](const std::vector<core::Tensor<double>>& orbs,
-              std::vector<core::Tensor<double>>& d_orbs) {
+          [&](const std::vector<core::Tensor<double>>& orbs, std::vector<core::Tensor<double>>& d_orbs) {
             d_orbs.resize(1);
             d_orbs[0].resize({k_tot, N, N}, true);
             const double* o_ptr = orbs[0].data();
@@ -660,8 +648,7 @@ void test_zero_neighbor_regime(CudaContext& ctx) {
     const double ct = std::cos(th), st = std::sin(th);
     for (std::size_t i = 0; i < N; ++i) {
       // Distinct radii >= 1.8 Bohr along tetrahedral axes -> E_u = 0, E_en = 0 AND full-rank A!
-      const double rad = (1.8 + 0.55 * static_cast<double>(i) + 0.11 * static_cast<double>(b)) /
-                         std::sqrt(3.0);
+      const double rad = (1.8 + 0.55 * static_cast<double>(i) + 0.11 * static_cast<double>(b)) / std::sqrt(3.0);
       const double x0 = tet[i][0] * rad;
       const double y0 = tet[i][1] * rad;
       const double z0 = tet[i][2] * rad;
@@ -729,8 +716,7 @@ void test_forced_overflow_fallback(CudaContext& ctx) {
   const std::uint64_t lp_fb = gpu_wf.overflow_fallback_count();
   const auto glp = download_as_double(ctx, d_l);
   const double e_lp = max_rel_or_abs_diff(glp.data(), cpu_l.data(), B);
-  CHECK_COND(gpu_wf.last_chunk_sizes()[0] == B,
-             "overflow fallback eval_log_psi_batch calibrates to full chunk B");
+  CHECK_COND(gpu_wf.last_chunk_sizes()[0] == B, "overflow fallback eval_log_psi_batch calibrates to full chunk B");
   CHECK_COND(lp_fb >= 4, "expected overflow fallback on eval_log_psi_batch");
   CHECK_COND(e_lp < 1e-10, "overflow fallback eval_log_psi parity");
 
@@ -742,8 +728,7 @@ void test_forced_overflow_fallback(CudaContext& ctx) {
   for (int rep = 0; rep < 4; ++rep) {
     gpu_wf.eval_val_grad_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data());
   }
-  CHECK_COND(gpu_wf.last_chunk_sizes()[1] == B,
-             "overflow fallback eval_val_grad_batch calibrates to full chunk B");
+  CHECK_COND(gpu_wf.last_chunk_sizes()[1] == B, "overflow fallback eval_val_grad_batch calibrates to full chunk B");
   gpu_wf.eval_val_grad_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_gm.data(), d_M.data());
   const std::uint64_t vg_fb = gpu_wf.overflow_fallback_count();
   const auto gg = download_as_double(ctx, d_g);
@@ -751,8 +736,7 @@ void test_forced_overflow_fallback(CudaContext& ctx) {
   const double e_vg = max_rel_or_abs_diff(gg.data(), cpu_g.data(), B * D);
   const double e_vgm = max_rel_or_abs_diff(ggm.data(), cpu_gm.data(), B * D);
   std::printf("[OVERFLOW FALLBACK] lp_fb=%llu (e=%.2e) | vg_fb=%llu (e=%.2e, m=%.2e)\n",
-              static_cast<unsigned long long>(lp_fb), e_lp,
-              static_cast<unsigned long long>(vg_fb), e_vg, e_vgm);
+              static_cast<unsigned long long>(lp_fb), e_lp, static_cast<unsigned long long>(vg_fb), e_vg, e_vgm);
   CHECK_COND(vg_fb >= 5, "expected overflow fallback on eval_val_grad_batch");
   CHECK_COND(e_vg < 1e-10, "overflow fallback eval_val_grad parity");
   CHECK_COND(e_vgm < 1e-10, "overflow fallback eval_val_grad metric parity");
@@ -783,21 +767,16 @@ void test_graph_replay_upload_and_spins(CudaContext& ctx) {
     logs[i].resize(B, false, ctx.stream());
     grads[i].resize(B * D, false, ctx.stream());
     gpu_wf.eval_log_psi_batch(ctx, B, d_R.data(), signs[i].data(), logs[i].data());
-    gpu_wf.eval_val_grad_batch(ctx, B, d_R.data(), signs[i].data(), logs[i].data(),
-                               grads[i].data());
+    gpu_wf.eval_val_grad_batch(ctx, B, d_R.data(), signs[i].data(), logs[i].data(), grads[i].data());
   }
-  CHECK_COND(gpu_wf.last_chunk_sizes()[0] == B,
-             "eval_log_psi_batch calibrates walker_bytes_ to full chunk B");
-  CHECK_COND(gpu_wf.last_chunk_sizes()[1] == B,
-             "eval_val_grad_batch calibrates walker_bytes_ to full chunk B");
+  CHECK_COND(gpu_wf.last_chunk_sizes()[0] == B, "eval_log_psi_batch calibrates walker_bytes_ to full chunk B");
+  CHECK_COND(gpu_wf.last_chunk_sizes()[1] == B, "eval_val_grad_batch calibrates walker_bytes_ to full chunk B");
   const auto log_0 = download_as_double(ctx, logs[0]);
   const auto log_21 = download_as_double(ctx, logs[21]);
   const auto grad_0 = download_as_double(ctx, grads[0]);
   const auto grad_21 = download_as_double(ctx, grads[21]);
-  CHECK_COND(max_rel_or_abs_diff(log_21.data(), log_0.data(), B) < 1e-13,
-             "graph staging vs direct log_psi");
-  CHECK_COND(max_rel_or_abs_diff(grad_21.data(), grad_0.data(), B * D) < 1e-13,
-             "graph staging vs direct val_grad");
+  CHECK_COND(max_rel_or_abs_diff(log_21.data(), log_0.data(), B) < 1e-13, "graph staging vs direct log_psi");
+  CHECK_COND(max_rel_or_abs_diff(grad_21.data(), grad_0.data(), B * D) < 1e-13, "graph staging vs direct val_grad");
 
   // Mutate `params` (including `reg_scale`, `embed`, `pair_w`) and replay captured graph slot `i=2`!
   params[cpu_wf.layout().reg.reg_scale.off] = -0.75;
@@ -819,14 +798,14 @@ void test_graph_replay_upload_and_spins(CudaContext& ctx) {
   }
   CHECK_COND(max_rel_or_abs_diff(log_upd.data(), log_0.data(), B) > 1e-4,
              "upload_params must change graph replay output");
-  CHECK_COND(max_rel_or_abs_diff(log_upd.data(), cpu_l_upd.data(), B) < 1e-10,
-             "upload_params graph replay log parity");
+  CHECK_COND(max_rel_or_abs_diff(log_upd.data(), cpu_l_upd.data(), B) < 1e-10, "upload_params graph replay log parity");
   CHECK_COND(max_rel_or_abs_diff(grad_upd.data(), cpu_g_upd.data(), B * D) < 1e-10,
              "upload_params graph replay val_grad parity");
 
   // Mutate spins via `set_spins` (must invalidate captured graphs!)
   std::vector<double> flipped = cpu_wf.spins();
-  for (double& sp : flipped) sp = -sp;
+  for (double& sp : flipped)
+    sp = -sp;
   cpu_wf.set_spins(flipped);
   gpu_wf.set_spins(ctx, flipped);
 
@@ -841,8 +820,7 @@ void test_graph_replay_upload_and_spins(CudaContext& ctx) {
     const JetEvalResult jr = cpu_wf.eval_jet(Rb, cpu_g_sp.data() + b * D, nullptr, arena);
     cpu_l_sp[b] = jr.psi.log_abs;
   }
-  CHECK_COND(max_rel_or_abs_diff(log_sp.data(), cpu_l_sp.data(), B) < 1e-10,
-             "set_spins invalidation log parity");
+  CHECK_COND(max_rel_or_abs_diff(log_sp.data(), cpu_l_sp.data(), B) < 1e-10, "set_spins invalidation log parity");
   CHECK_COND(max_rel_or_abs_diff(grad_sp.data(), cpu_g_sp.data(), B * D) < 1e-10,
              "set_spins invalidation val_grad parity");
   std::printf("[GRAPH REPLAY + UPLOAD + SPINS] OK\n");
@@ -857,8 +835,7 @@ void test_chunk_invariance(CudaContext& ctx) {
   // Break uniform-init `sigma=1.0, pi=1.0` degeneracy so two same-spin electrons that both land
   // outside `en_cutoff` and `ee_cutoff` still receive distinct orbital envelopes (non-singular Slater).
   for (const auto& blk : cpu_wf.param_blocks()) {
-    if (blk.name.find("envelope") != std::string::npos &&
-        blk.name.find("sigma") != std::string::npos) {
+    if (blk.name.find("envelope") != std::string::npos && blk.name.find("sigma") != std::string::npos) {
       for (std::size_t i = 0; i < blk.size; ++i) {
         params[blk.offset + i] = 0.55 + 0.06 * static_cast<double>((i * 13 + 5) % 17);
       }
@@ -876,7 +853,8 @@ void test_chunk_invariance(CudaContext& ctx) {
   const std::size_t P = cpu_wf.num_params();
   const std::vector<double> h_R = make_walkers(sys, B, 777);
   std::vector<double> h_w(B);
-  for (std::size_t b = 0; b < B; ++b) h_w[b] = 0.5 + 0.1 * static_cast<double>(b);
+  for (std::size_t b = 0; b < B; ++b)
+    h_w[b] = 0.5 + 0.1 * static_cast<double>(b);
 
   DeviceBuffer<double> d_R(B * D), d_w(B);
   d_R.upload(h_R.data(), B * D, ctx.stream());
@@ -892,16 +870,15 @@ void test_chunk_invariance(CudaContext& ctx) {
   wf_c1.eval_log_psi_batch(ctx, B, d_R.data(), s2.data(), l2.data());
   CHECK_COND(wf_full.last_chunk_sizes()[0] == B, "full log_psi calibrates to chunk B");
   CHECK_COND(wf_c1.last_chunk_sizes()[0] == 1, "chunk=1 log_psi budget respected");
-  const double e_lp = max_rel_or_abs_diff(download_as_double(ctx, l1).data(),
-                                          download_as_double(ctx, l2).data(), B);
+  const double e_lp = max_rel_or_abs_diff(download_as_double(ctx, l1).data(), download_as_double(ctx, l2).data(), B);
 
   wf_full.eval_val_grad_batch(ctx, B, d_R.data(), s1.data(), l1.data(), g1.data());
   wf_full.eval_val_grad_batch(ctx, B, d_R.data(), s1.data(), l1.data(), g1.data());
   wf_c1.eval_val_grad_batch(ctx, B, d_R.data(), s2.data(), l2.data(), g2.data());
   CHECK_COND(wf_full.last_chunk_sizes()[1] == B, "full val_grad calibrates to chunk B");
   CHECK_COND(wf_c1.last_chunk_sizes()[1] == 1, "chunk=1 val_grad budget respected");
-  const double e_vg = max_rel_or_abs_diff(download_as_double(ctx, g1).data(),
-                                          download_as_double(ctx, g2).data(), B * D);
+  const double e_vg =
+      max_rel_or_abs_diff(download_as_double(ctx, g1).data(), download_as_double(ctx, g2).data(), B * D);
 
   wf_full.eval_jet_batch(ctx, B, d_R.data(), s1.data(), l1.data(), g1.data(), lap1.data());
   wf_c1.eval_jet_batch(ctx, B, d_R.data(), s2.data(), l2.data(), g2.data(), lap2.data());
@@ -916,14 +893,11 @@ void test_chunk_invariance(CudaContext& ctx) {
 
   const auto hO1 = download_as_double(ctx, O1);
   const auto hO2 = download_as_double(ctx, O2);
-  const double e_l = max_rel_or_abs_diff(download_as_double(ctx, l1).data(),
-                                         download_as_double(ctx, l2).data(), B);
-  const double e_g = max_rel_or_abs_diff(download_as_double(ctx, g1).data(),
-                                         download_as_double(ctx, g2).data(), B * D);
-  const double e_lap = max_rel_or_abs_diff(download_as_double(ctx, lap1).data(),
-                                           download_as_double(ctx, lap2).data(), B);
-  const double e_pg = max_rel_or_abs_diff(download_as_double(ctx, pg1).data(),
-                                          download_as_double(ctx, pg2).data(), P);
+  const double e_l = max_rel_or_abs_diff(download_as_double(ctx, l1).data(), download_as_double(ctx, l2).data(), B);
+  const double e_g = max_rel_or_abs_diff(download_as_double(ctx, g1).data(), download_as_double(ctx, g2).data(), B * D);
+  const double e_lap =
+      max_rel_or_abs_diff(download_as_double(ctx, lap1).data(), download_as_double(ctx, lap2).data(), B);
+  const double e_pg = max_rel_or_abs_diff(download_as_double(ctx, pg1).data(), download_as_double(ctx, pg2).data(), P);
   const double e_O = max_rel_or_abs_diff(hO1.data(), hO2.data(), B * P);
   core::Arena cpu_arena(64 * 1024 * 1024);
   CpuRefKfacAccumulator cpu_kfac(cpu_wf.param_blocks());
@@ -977,12 +951,11 @@ void test_chunk_invariance(CudaContext& ctx) {
   std::printf(
       "[CHUNK INVARIANCE c=1 vs full] lp=%.2e vg=%.2e l=%.2e g=%.2e lap=%.2e pg=%.2e O=%.2e "
       "O_cpu=%.2e kfac=%.2e k1_cpu=%.2e k2_cpu=%.2e (worst=%s %.2e/%.2e)\n",
-      e_lp, e_vg, e_l, e_g, e_lap, e_pg, e_O, e_O_cpu, e_k, e_k1_cpu, e_k2_cpu, worst_blk.c_str(),
-      worst_k1_cpu, worst_k2_cpu);
+      e_lp, e_vg, e_l, e_g, e_lap, e_pg, e_O, e_O_cpu, e_k, e_k1_cpu, e_k2_cpu, worst_blk.c_str(), worst_k1_cpu,
+      worst_k2_cpu);
   CHECK_COND(e_lp < 1e-12 && e_vg < 1e-12, "log_psi/val_grad chunk invariance");
   CHECK_COND(e_l < 1e-12 && e_g < 1e-12 && e_lap < 1e-12, "Jet chunk invariance");
-  CHECK_COND(e_pg < 1e-12 && e_O < 1e-12 && e_O_cpu < 1e-10 && e_k < 1e-12 && e_k1_cpu < 1e-10 &&
-                 e_k2_cpu < 1e-10,
+  CHECK_COND(e_pg < 1e-12 && e_O < 1e-12 && e_O_cpu < 1e-10 && e_k < 1e-12 && e_k1_cpu < 1e-10 && e_k2_cpu < 1e-10,
              "VJP/KFAC chunk invariance");
 }
 
@@ -1016,7 +989,8 @@ void test_singular_and_near_singular_slater(CudaContext& ctx) {
 
     const std::size_t D = sys.coord_dim();
     std::vector<double> coords(D);
-    for (std::size_t i = 0; i < D; ++i) coords[i] = 0.07 * static_cast<double>(i + 1);
+    for (std::size_t i = 0; i < D; ++i)
+      coords[i] = 0.07 * static_cast<double>(i + 1);
     DeviceBuffer<double> d_R(D), d_s(1), d_l(1), d_g(D), d_lap(1);
     d_R.upload(coords.data(), D, ctx.stream());
 
@@ -1026,13 +1000,11 @@ void test_singular_and_near_singular_slater(CudaContext& ctx) {
 
     gpu_wf.eval_val_grad_batch(ctx, 1, d_R.data(), d_s.data(), d_l.data(), d_g.data());
     CHECK_COND(download_as_double(ctx, d_s)[0] == 0.0, tag + " singular val_grad sign");
-    CHECK_COND(download_as_double(ctx, d_g) == std::vector<double>(D, 0.0),
-               tag + " singular val_grad grad");
+    CHECK_COND(download_as_double(ctx, d_g) == std::vector<double>(D, 0.0), tag + " singular val_grad grad");
 
     gpu_wf.eval_jet_batch(ctx, 1, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
     CHECK_COND(download_as_double(ctx, d_s)[0] == 0.0, tag + " singular jet sign");
-    CHECK_COND(download_as_double(ctx, d_g) == std::vector<double>(D, 0.0),
-               tag + " singular jet grad");
+    CHECK_COND(download_as_double(ctx, d_g) == std::vector<double>(D, 0.0), tag + " singular jet grad");
     CHECK_COND(download_as_double(ctx, d_lap)[0] == 0.0, tag + " singular jet lap");
   };
 
@@ -1060,14 +1032,12 @@ void test_singular_and_near_singular_slater(CudaContext& ctx) {
 
     DeviceBuffer<double> d_R64(2 * D), d_s64(2), d_l64(2), d_g64(2 * D), d_lap64(2);
     d_R64.upload(h_R.data(), 2 * D, ctx.stream());
-    gpu64.eval_jet_batch(ctx, 2, d_R64.data(), d_s64.data(), d_l64.data(), d_g64.data(),
-                         d_lap64.data());
+    gpu64.eval_jet_batch(ctx, 2, d_R64.data(), d_s64.data(), d_l64.data(), d_g64.data(), d_lap64.data());
 
     const auto h_R32 = cast_vec<float>(h_R);
     DeviceBuffer<float> d_R32(2 * D), d_s32(2), d_l32(2), d_g32(2 * D), d_lap32(2);
     d_R32.upload(h_R32.data(), 2 * D, ctx.stream());
-    gpu32.eval_jet_batch(ctx, 2, d_R32.data(), d_s32.data(), d_l32.data(), d_g32.data(),
-                         d_lap32.data());
+    gpu32.eval_jet_batch(ctx, 2, d_R32.data(), d_s32.data(), d_l32.data(), d_g32.data(), d_lap32.data());
 
     const auto g64_l = download_as_double(ctx, d_l64);
     const auto g64_g = download_as_double(ctx, d_g64);
@@ -1078,17 +1048,14 @@ void test_singular_and_near_singular_slater(CudaContext& ctx) {
     core::Arena arena(64 * 1024 * 1024);
     std::vector<double> cpu_l(2), cpu_g(2 * D), cpu_lap(2);
     for (std::size_t b = 0; b < 2; ++b) {
-      const JetEvalResult jr =
-          cpu_wf.eval_jet(core::ConstMatrixView(h_R.data() + b * D, sys.num_electrons(), 3),
-                          cpu_g.data() + b * D, nullptr, arena);
+      const JetEvalResult jr = cpu_wf.eval_jet(core::ConstMatrixView(h_R.data() + b * D, sys.num_electrons(), 3),
+                                               cpu_g.data() + b * D, nullptr, arena);
       cpu_l[b] = jr.psi.log_abs;
       cpu_lap[b] = jr.lap_log_abs;
     }
     CHECK_COND(max_rel_or_abs_diff(g64_l.data(), cpu_l.data(), 2) < 1e-9, "near-singular F64 log");
-    CHECK_COND(max_rel_or_abs_diff(g64_g.data(), cpu_g.data(), 2 * D) < 1e-8,
-               "near-singular F64 grad");
-    CHECK_COND(max_rel_or_abs_diff(g64_lap.data(), cpu_lap.data(), 2) < 1e-8,
-               "near-singular F64 lap");
+    CHECK_COND(max_rel_or_abs_diff(g64_g.data(), cpu_g.data(), 2 * D) < 1e-8, "near-singular F64 grad");
+    CHECK_COND(max_rel_or_abs_diff(g64_lap.data(), cpu_lap.data(), 2) < 1e-8, "near-singular F64 lap");
     CHECK_COND(std::isfinite(g32_l[0]) && std::isfinite(g32_lap[0]), "near-singular F32 finite");
   }
   std::printf("[SINGULAR & NEAR-SINGULAR SLATER] OK\n");
@@ -1130,8 +1097,7 @@ void test_iso_env_4atom_vjp_parity(CudaContext& ctx) {
     FirNodusFormerWavefunction cpu_wf(sys, cfg, env_cut > 0.0 ? 311 : 307);
     std::vector<double> params(cpu_wf.params_data(), cpu_wf.params_data() + cpu_wf.num_params());
     for (const auto& blk : cpu_wf.param_blocks()) {
-      if (blk.name.find("envelope") != std::string::npos &&
-          blk.name.find("sigma") != std::string::npos) {
+      if (blk.name.find("envelope") != std::string::npos && blk.name.find("sigma") != std::string::npos) {
         for (std::size_t i = 0; i < blk.size; ++i) {
           params[blk.offset + i] = 0.55 + 0.05 * static_cast<double>((i * 11 + 3) % 19);
         }
@@ -1145,16 +1111,18 @@ void test_iso_env_4atom_vjp_parity(CudaContext& ctx) {
     const std::size_t P = cpu_wf.num_params();
     const std::vector<double> h_R = make_walkers(sys, B, 909);
     std::vector<double> h_w(B);
-    for (std::size_t b = 0; b < B; ++b) h_w[b] = 0.4 + 0.13 * static_cast<double>(b);
+    for (std::size_t b = 0; b < B; ++b)
+      h_w[b] = 0.4 + 0.13 * static_cast<double>(b);
 
     core::Arena cpu_arena(128 * 1024 * 1024);
     CpuRefKfacAccumulator cpu_kfac(cpu_wf.param_blocks());
     std::vector<double> cpu_grad(P, 0.0), tmp_g(P, 0.0);
     for (std::size_t b = 0; b < B; ++b) {
       std::fill(tmp_g.begin(), tmp_g.end(), 0.0);
-      cpu_wf.eval_param_grad(core::ConstMatrixView(h_R.data() + b * D, sys.num_electrons(), 3),
-                             tmp_g.data(), nullptr, cpu_arena, &cpu_kfac);
-      for (std::size_t p = 0; p < P; ++p) cpu_grad[p] += h_w[b] * tmp_g[p];
+      cpu_wf.eval_param_grad(core::ConstMatrixView(h_R.data() + b * D, sys.num_electrons(), 3), tmp_g.data(), nullptr,
+                             cpu_arena, &cpu_kfac);
+      for (std::size_t p = 0; p < P; ++p)
+        cpu_grad[p] += h_w[b] * tmp_g[p];
     }
     cpu_kfac.scale_by_inv_b(B);
 
@@ -1281,8 +1249,8 @@ void test_prod_hd64_and_folded_kreg(CudaContext& ctx) {
   const double e_jg = max_rel_or_abs_diff(gjg.data(), cpu_g.data(), B * D);
   const double e_jl = max_rel_or_abs_diff(gjlap.data(), cpu_lap.data(), B);
   const double e_pg = max_rel_or_abs_diff(gpg.data(), cpu_pg.data(), P);
-  std::printf("[FOLDED K_REG UPLOAD] delta=%.2e lp=%.2e vg=%.2e jg=%.2e jl=%.2e pg=%.2e\n",
-              diff_before, e_lp, e_vg, e_jg, e_jl, e_pg);
+  std::printf("[FOLDED K_REG UPLOAD] delta=%.2e lp=%.2e vg=%.2e jg=%.2e jl=%.2e pg=%.2e\n", diff_before, e_lp, e_vg,
+              e_jg, e_jl, e_pg);
   CHECK_COND(diff_before > 1e-4, "folded k_reg upload_params must change output");
   CHECK_COND(e_lp < 1e-10, "folded k_reg upload_params log_psi parity");
   CHECK_COND(e_vg < 1e-10, "folded k_reg upload_params val_grad parity");
@@ -1335,23 +1303,21 @@ void test_large_ne_slater_smem_parity(CudaContext& ctx) {
       cpu_zero.set_params(zp.data());
       const std::size_t D = sys.coord_dim();
       std::vector<double> coords(D);
-      for (std::size_t i = 0; i < D; ++i) coords[i] = 0.09 * static_cast<double>(i + 1);
+      for (std::size_t i = 0; i < D; ++i)
+        coords[i] = 0.09 * static_cast<double>(i + 1);
 
       GpuFirNodusFormer<double> gpu64(ctx, cpu_zero);
       DeviceBuffer<double> dR64(D), ds64(1), dl64(1), dg64(D), dlap64(1);
       dR64.upload(coords.data(), D, ctx.stream());
       gpu64.eval_log_psi_batch(ctx, 1, dR64.data(), ds64.data(), dl64.data());
-      CHECK_COND(download_as_double(ctx, ds64)[0] == 0.0 &&
-                     download_as_double(ctx, dl64)[0] == -INFINITY,
+      CHECK_COND(download_as_double(ctx, ds64)[0] == 0.0 && download_as_double(ctx, dl64)[0] == -INFINITY,
                  tag64 + " singular log_psi");
       gpu64.eval_val_grad_batch(ctx, 1, dR64.data(), ds64.data(), dl64.data(), dg64.data());
-      CHECK_COND(download_as_double(ctx, ds64)[0] == 0.0 &&
-                     download_as_double(ctx, dg64) == std::vector<double>(D, 0.0),
-                 tag64 + " singular val_grad");
-      gpu64.eval_jet_batch(ctx, 1, dR64.data(), ds64.data(), dl64.data(), dg64.data(),
-                           dlap64.data());
-      CHECK_COND(download_as_double(ctx, ds64)[0] == 0.0 &&
-                     download_as_double(ctx, dlap64)[0] == 0.0,
+      CHECK_COND(
+          download_as_double(ctx, ds64)[0] == 0.0 && download_as_double(ctx, dg64) == std::vector<double>(D, 0.0),
+          tag64 + " singular val_grad");
+      gpu64.eval_jet_batch(ctx, 1, dR64.data(), ds64.data(), dl64.data(), dg64.data(), dlap64.data());
+      CHECK_COND(download_as_double(ctx, ds64)[0] == 0.0 && download_as_double(ctx, dlap64)[0] == 0.0,
                  tag64 + " singular jet");
 
       GpuFirNodusFormer<float> gpu32(ctx, cpu_zero);
@@ -1359,17 +1325,14 @@ void test_large_ne_slater_smem_parity(CudaContext& ctx) {
       DeviceBuffer<float> dR32(D), ds32(1), dl32(1), dg32(D), dlap32(1);
       dR32.upload(coords32.data(), D, ctx.stream());
       gpu32.eval_log_psi_batch(ctx, 1, dR32.data(), ds32.data(), dl32.data());
-      CHECK_COND(download_as_double(ctx, ds32)[0] == 0.0 &&
-                     download_as_double(ctx, dl32)[0] == -INFINITY,
+      CHECK_COND(download_as_double(ctx, ds32)[0] == 0.0 && download_as_double(ctx, dl32)[0] == -INFINITY,
                  tag32 + " singular log_psi");
       gpu32.eval_val_grad_batch(ctx, 1, dR32.data(), ds32.data(), dl32.data(), dg32.data());
-      CHECK_COND(download_as_double(ctx, ds32)[0] == 0.0 &&
-                     download_as_double(ctx, dg32) == std::vector<double>(D, 0.0),
-                 tag32 + " singular val_grad");
-      gpu32.eval_jet_batch(ctx, 1, dR32.data(), ds32.data(), dl32.data(), dg32.data(),
-                           dlap32.data());
-      CHECK_COND(download_as_double(ctx, ds32)[0] == 0.0 &&
-                     download_as_double(ctx, dlap32)[0] == 0.0,
+      CHECK_COND(
+          download_as_double(ctx, ds32)[0] == 0.0 && download_as_double(ctx, dg32) == std::vector<double>(D, 0.0),
+          tag32 + " singular val_grad");
+      gpu32.eval_jet_batch(ctx, 1, dR32.data(), ds32.data(), dl32.data(), dg32.data(), dlap32.data());
+      CHECK_COND(download_as_double(ctx, ds32)[0] == 0.0 && download_as_double(ctx, dlap32)[0] == 0.0,
                  tag32 + " singular jet");
     }
   }
@@ -1398,7 +1361,8 @@ void test_jet_tape_reuse_and_invalidation(CudaContext& ctx) {
   const std::vector<double> h_R1 = make_walkers(sys, B, 1001);
   const std::vector<double> h_R2 = make_walkers(sys, B, 2002);
   std::vector<double> h_w(B);
-  for (std::size_t b = 0; b < B; ++b) h_w[b] = 0.7 - 0.15 * static_cast<double>(b);
+  for (std::size_t b = 0; b < B; ++b)
+    h_w[b] = 0.7 - 0.15 * static_cast<double>(b);
 
   DeviceBuffer<double> d_R(B * D), d_w(B), d_s(B), d_l(B), d_g(B * D), d_lap(B);
   DeviceBuffer<double> d_pg(P), d_O(B * P), d_Osub(B_sub * P);
@@ -1406,8 +1370,8 @@ void test_jet_tape_reuse_and_invalidation(CudaContext& ctx) {
   d_w.upload(h_w.data(), B, ctx.stream());
 
   core::Arena arena(64 * 1024 * 1024);
-  auto compute_cpu_vjp = [&](const std::vector<double>& hR, std::vector<double>& cpu_pg,
-                             std::vector<double>& cpu_O, CpuRefKfacAccumulator& cpu_kfac) {
+  auto compute_cpu_vjp = [&](const std::vector<double>& hR, std::vector<double>& cpu_pg, std::vector<double>& cpu_O,
+                             CpuRefKfacAccumulator& cpu_kfac) {
     cpu_pg.assign(P, 0.0);
     cpu_O.assign(B * P, 0.0);
     for (std::size_t b = 0; b < B; ++b) {
@@ -1432,12 +1396,10 @@ void test_jet_tape_reuse_and_invalidation(CudaContext& ctx) {
 
     const double e_pg = max_rel_or_abs_diff(download_as_double(ctx, d_pg).data(), cpu_pg.data(), P);
     const double e_O = max_rel_or_abs_diff(download_as_double(ctx, d_O).data(), cpu_O.data(), B * P);
-    const double e_Os =
-        max_rel_or_abs_diff(download_as_double(ctx, d_Osub).data(), cpu_O.data(), B_sub * P);
+    const double e_Os = max_rel_or_abs_diff(download_as_double(ctx, d_Osub).data(), cpu_O.data(), B_sub * P);
     const double e_kf = compare_kfac_stats(ctx, cpu_kfac, d_kfac, "jet_tape_hit");
     std::printf("[JET TAPE HIT] pg=%.2e O=%.2e Osub=%.2e kfac=%.2e\n", e_pg, e_O, e_Os, e_kf);
-    CHECK_COND(e_pg < 1e-10 && e_O < 1e-10 && e_Os < 1e-10 && e_kf < 1e-10,
-               "JetTape hit parity (full + sub-batch)");
+    CHECK_COND(e_pg < 1e-10 && e_O < 1e-10 && e_Os < 1e-10 && e_kf < 1e-10, "JetTape hit parity (full + sub-batch)");
   }
 
   // Case 2: Overwrite d_R IN-PLACE at the exact same device pointer without calling eval_jet_batch
@@ -1453,8 +1415,7 @@ void test_jet_tape_reuse_and_invalidation(CudaContext& ctx) {
     const double e_O = max_rel_or_abs_diff(download_as_double(ctx, d_O).data(), cpu_O.data(), B * P);
     const double e_kf = compare_kfac_stats(ctx, cpu_kfac, d_kfac, "jet_tape_inplace_R");
     std::printf("[JET TAPE INPLACE R] pg=%.2e O=%.2e kfac=%.2e\n", e_pg, e_O, e_kf);
-    CHECK_COND(e_pg < 1e-10 && e_O < 1e-10 && e_kf < 1e-10,
-               "JetTape must invalidate on in-place d_R content change");
+    CHECK_COND(e_pg < 1e-10 && e_O < 1e-10 && e_kf < 1e-10, "JetTape must invalidate on in-place d_R content change");
   }
 
   // Case 3: Prime tape via eval_jet_batch, then mutate params via upload_params
@@ -1479,7 +1440,8 @@ void test_jet_tape_reuse_and_invalidation(CudaContext& ctx) {
   {
     gpu_wf.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
     std::vector<double> flipped = cpu_wf.spins();
-    for (double& sp : flipped) sp = -sp;
+    for (double& sp : flipped)
+      sp = -sp;
     cpu_wf.set_spins(flipped);
     gpu_wf.set_spins(ctx, flipped);
 
@@ -1518,14 +1480,12 @@ void test_jet_tape_reuse_and_invalidation(CudaContext& ctx) {
     std::vector<double> cpu_pg1(Pms, 0.0), st_dp(2 * Pms);
     std::vector<PsiVal> st_psi(2);
     for (std::size_t b = 0; b < Bms; ++b) {
-      cpu_ms.eval_states_param_grad(
-          core::ConstMatrixView(hRms.data() + b * Dms, sys_ms.num_electrons(), 3), st_psi.data(),
-          core::MatrixView<double>(st_dp.data(), 2, Pms), core::MatrixView<double>{}, arena,
-          nullptr);
+      cpu_ms.eval_states_param_grad(core::ConstMatrixView(hRms.data() + b * Dms, sys_ms.num_electrons(), 3),
+                                    st_psi.data(), core::MatrixView<double>(st_dp.data(), 2, Pms),
+                                    core::MatrixView<double>{}, arena, nullptr);
       core::linalg::axpy(Pms, 1.0, st_dp.data() + Pms, cpu_pg1.data());
     }
-    const double e_ms =
-        max_rel_or_abs_diff(download_as_double(ctx, dpg).data(), cpu_pg1.data(), Pms);
+    const double e_ms = max_rel_or_abs_diff(download_as_double(ctx, dpg).data(), cpu_pg1.data(), Pms);
     std::printf("[JET TAPE STATE SWITCH] pg=%.2e\n", e_ms);
     CHECK_COND(e_ms < 1e-10, "JetTape must invalidate on active state switch");
   }
@@ -1547,7 +1507,8 @@ void test_jet_tape_reuse_and_invalidation(CudaContext& ctx) {
     const std::size_t Dmc = 3 * Nmc;
     const std::vector<double> hRmc = make_walkers(sys_mc, Bmc, 2026);
     std::vector<double> hwmc(Bmc);
-    for (std::size_t b = 0; b < Bmc; ++b) hwmc[b] = 0.35 + 0.12 * static_cast<double>(b);
+    for (std::size_t b = 0; b < Bmc; ++b)
+      hwmc[b] = 0.35 + 0.12 * static_cast<double>(b);
 
     auto run_mc = [&](auto tag, double tol, const char* lbl) {
       using T = decltype(tag);
@@ -1579,14 +1540,12 @@ void test_jet_tape_reuse_and_invalidation(CudaContext& ctx) {
       CpuRefKfacAccumulator ckf(cpu_mc.param_blocks());
       for (std::size_t b = 0; b < Bmc; ++b) {
         double* row = cO.data() + b * Pmc;
-        cpu_mc.eval_param_grad(core::ConstMatrixView(R_use.data() + b * Dmc, Nmc, 3), row, nullptr,
-                               arena, &ckf);
+        cpu_mc.eval_param_grad(core::ConstMatrixView(R_use.data() + b * Dmc, Nmc, 3), row, nullptr, arena, &ckf);
         core::linalg::axpy(Pmc, w_use[b], row, cpg.data());
       }
       ckf.scale_by_inv_b(Bmc);
       const double epg = max_rel_or_abs_diff(download_as_double(ctx, dpg).data(), cpg.data(), Pmc);
-      const double eOs =
-          max_rel_or_abs_diff(download_as_double(ctx, dOs).data(), cO.data(), Bmc_sub * Pmc);
+      const double eOs = max_rel_or_abs_diff(download_as_double(ctx, dOs).data(), cO.data(), Bmc_sub * Pmc);
       const double ekf = compare_kfac_stats(ctx, ckf, dk, std::string("mc_tape_") + lbl);
 
       // Mutate attention q_w / k_w + upload_params and verify val_grad & jet_tape refresh!
@@ -1596,19 +1555,17 @@ void test_jet_tape_reuse_and_invalidation(CudaContext& ctx) {
         p_use[cpu_mc.layout().dense_attn[0].q_w.off_w] -= 0.17;
         p_use[cpu_mc.layout().dense_attn[0].k_w.off_w] += 0.21;
       }
-      if constexpr (std::is_same_v<T, float>) quantize_to_fp32(p_use);
+      if constexpr (std::is_same_v<T, float>)
+        quantize_to_fp32(p_use);
       cpu_mc.set_params(p_use.data());
       gwf.upload_params(ctx, p_use.data());
       gwf.eval_val_grad_batch(ctx, Bmc, dR.data(), ds.data(), dl.data(), dg.data());
       std::vector<double> cg2(Bmc * Dmc, 0.0);
       for (std::size_t b = 0; b < Bmc; ++b) {
-        cpu_mc.eval_jet(core::ConstMatrixView(R_use.data() + b * Dmc, Nmc, 3), cg2.data() + b * Dmc,
-                        nullptr, arena);
+        cpu_mc.eval_jet(core::ConstMatrixView(R_use.data() + b * Dmc, Nmc, 3), cg2.data() + b * Dmc, nullptr, arena);
       }
-      const double evg2 =
-          max_rel_or_abs_diff(download_as_double(ctx, dg).data(), cg2.data(), Bmc * Dmc);
-      std::printf("[JET TAPE MULTI-CHUNK %s] pg=%.2e Osub=%.2e kfac=%.2e qk_upd_vg=%.2e\n", lbl,
-                  epg, eOs, ekf, evg2);
+      const double evg2 = max_rel_or_abs_diff(download_as_double(ctx, dg).data(), cg2.data(), Bmc * Dmc);
+      std::printf("[JET TAPE MULTI-CHUNK %s] pg=%.2e Osub=%.2e kfac=%.2e qk_upd_vg=%.2e\n", lbl, epg, eOs, ekf, evg2);
       CHECK_COND(epg < tol && eOs < tol && ekf < tol && evg2 < tol,
                  std::string("multi-chunk JetTape & qk upload parity ") + lbl);
     };
@@ -1631,8 +1588,7 @@ void test_batch_partial_chunk_overflow_fallback(CudaContext& ctx) {
   std::vector<double> params(cpu_wf.params_data(), cpu_wf.params_data() + cpu_wf.num_params());
   params[cpu_wf.layout().reg.reg_scale.off] = 0.28;
   for (const auto& blk : cpu_wf.param_blocks()) {
-    if (blk.name.find("envelope") != std::string::npos &&
-        blk.name.find("sigma") != std::string::npos) {
+    if (blk.name.find("envelope") != std::string::npos && blk.name.find("sigma") != std::string::npos) {
       for (std::size_t i = 0; i < blk.size; ++i) {
         params[blk.offset + i] = 0.5 + 0.05 * static_cast<double>((i * 7 + 3) % 13);
       }
@@ -1693,8 +1649,7 @@ void test_batch_partial_chunk_overflow_fallback(CudaContext& ctx) {
   const double e_vg = max_rel_or_abs_diff(gg.data(), cpu_g.data(), B * D);
 
   std::printf("[BATCH PARTIAL OVERFLOW] lp_fb=%llu (e=%.2e) | vg_fb=%llu (e=%.2e)\n",
-              static_cast<unsigned long long>(lp_fb), e_lp,
-              static_cast<unsigned long long>(vg_fb), e_vg);
+              static_cast<unsigned long long>(lp_fb), e_lp, static_cast<unsigned long long>(vg_fb), e_vg);
   CHECK_COND(lp_fb >= 3, "partial chunk overflow fallback count on log_psi");
   CHECK_COND(vg_fb >= 3, "partial chunk overflow fallback count on val_grad");
   CHECK_COND(e_lp < 1e-10, "partial chunk overflow fallback log_psi parity");
@@ -1781,8 +1736,8 @@ void test_review_inplace_params_and_external_capture(CudaContext& ctx) {
     params[rl.off_k_reg + i] += 0.21 * std::cos(0.37 * static_cast<double>(i + 1));
   }
   cpu_wf.set_params(params.data());
-  FERMINET_CUDA_CHECK(cudaMemcpyAsync(gpu_wf.d_params(), params.data(), P * sizeof(double),
-                                      cudaMemcpyHostToDevice, ctx.stream()));
+  FERMINET_CUDA_CHECK(
+      cudaMemcpyAsync(gpu_wf.d_params(), params.data(), P * sizeof(double), cudaMemcpyHostToDevice, ctx.stream()));
   ctx.synchronize();
 
   gpu_wf.eval_log_psi_batch(ctx, B, d_R.data(), d_s.data(), d_l.data());
@@ -1825,7 +1780,8 @@ void test_review_inplace_params_and_external_capture(CudaContext& ctx) {
   }
   // Dense walkers clustered within ee_cutoff -> every electron sees all N-1 neighbors
   std::vector<double> h_dense = make_walkers(sys, B_sub, 709);
-  for (double& x : h_dense) x *= 0.25;
+  for (double& x : h_dense)
+    x *= 0.25;
 
   DeviceBuffer<double> d_Rbig(B_big * D), d_sbig(B_big), d_lbig(B_big), d_gbig(B_big * D);
   DeviceBuffer<double> d_Rsub(B_sub * D), d_ssub(B_sub), d_lsub(B_sub), d_gsub(B_sub * D);
@@ -1870,9 +1826,51 @@ void test_review_inplace_params_and_external_capture(CudaContext& ctx) {
   CHECK_COND(e_cap_g < 1e-10, "external capture tail val_grad parity");
 }
 
+void test_stream_capture_abort_unpoisoned(CudaContext& ctx) {
+  std::printf("\n=== 18. FiR-NodusFormer Stream Capture Abort Unpoisoned Check ===\n");
+  const auto sys = make_ch4_system();
+  const auto cfg = make_small_fir_cfg();
+  FirNodusFormerWavefunction cpu_wf(sys, cfg, 991ULL);
+  GpuFirNodusFormer<double> gpu_wf(ctx, cpu_wf);
+  const std::size_t B = 4;
+  const std::size_t D = sys.coord_dim();
+  const auto h_R = make_walkers(sys, B, 992ULL);
+  DeviceBuffer<double> d_R(B * D), d_s(B), d_l(B);
+  d_R.upload(h_R.data(), h_R.size(), ctx.stream());
+
+  bool threw = false;
+  try {
+    CudaGraphCapture cap(ctx.stream(), cudaStreamCaptureModeThreadLocal);
+    gpu_wf.eval_log_psi_batch(ctx, B, d_R.data(), d_s.data(), d_l.data());
+    throw std::runtime_error("simulated capture failure");
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  CHECK_COND(threw, "simulated capture failure should propagate");
+
+  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusInvalidated;
+  FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
+  CHECK_COND(cap_st == cudaStreamCaptureStatusNone, "stream must be unpoisoned after CudaGraphCapture abort");
+
+  // Stream must remain fully usable for normal execution afterwards:
+  gpu_wf.eval_log_psi_batch(ctx, B, d_R.data(), d_s.data(), d_l.data());
+  const auto got_l = download_as_double(ctx, d_l);
+  core::Arena arena(16 * 1024 * 1024);
+  std::vector<double> ref_l(B);
+  for (std::size_t b = 0; b < B; ++b) {
+    ref_l[b] = cpu_wf.eval_log_psi(core::ConstMatrixView(h_R.data() + b * D, sys.num_electrons(), 3), arena).log_abs;
+  }
+  const double err = max_rel_or_abs_diff(got_l.data(), ref_l.data(), B);
+  CHECK_COND(err < 1e-10, "post-abort stream evaluation parity");
+}
+
 }  // namespace
 
 int main() {
+  if (ferminet::cuda::device_count() <= 0) {
+    std::puts("SKIP: no CUDA GPU");
+    return 0;
+  }
   CudaContext ctx;
 
   // 1. Primary CH4 full FiR-NodusFormer (all features ON, non-zero reg_scale): FP64, FP32, TF32!
@@ -1883,8 +1881,7 @@ int main() {
     verify_full_parity<float>(ctx, sys, cfg, 8, 5e-4, "ch4_full_F32", 0.37, true);
     {
       ScopedMatmulPrecision tf32_guard(ctx, MatmulPrecision::kTensorTf32);
-      verify_full_parity<float>(ctx, sys, cfg, 8, 8e-2, "ch4_full_TF32", 0.37, false, {}, false,
-                                5e-3);
+      verify_full_parity<float>(ctx, sys, cfg, 8, 8e-2, "ch4_full_TF32", 0.37, false, {}, false, 5e-3);
     }
   }
 
@@ -1971,6 +1968,9 @@ int main() {
 
   // 17. Review regressions: in-place d_params() invalidation + external capture tail cap safety
   test_review_inplace_params_and_external_capture(ctx);
+
+  // 18. Stream capture RAII abort safety
+  test_stream_capture_abort_unpoisoned(ctx);
 
   if (g_failures > 0) {
     std::cerr << "\n[SUMMARY] " << g_failures << " failure(s) in test_cuda_fir_nodusformer!\n";

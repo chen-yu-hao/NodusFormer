@@ -4,6 +4,20 @@
 #include <cstddef>
 #include <cstdint>
 
+/// Centralized `__extension__` compatibility helper for CUDA (`__CUDACC__`) vs GCC/Clang hosts.
+#if defined(__CUDACC__)
+#ifndef FERMINET_EXTENSION
+#define FERMINET_EXTENSION
+#endif
+#if !defined(__extension__)
+#define __extension__
+#endif
+#else
+#ifndef FERMINET_EXTENSION
+#define FERMINET_EXTENSION __extension__
+#endif
+#endif
+
 namespace ferminet::core {
 
 /// Fast, statistically strong 64-bit SplitMix64 seed mixer (Steele et al. 2014).
@@ -39,17 +53,11 @@ class SplitMix64 {
 /// Period 2^128 with 2^127 independent streams; bit-identical regardless of OpenMP thread count.
 class PCG64 {
  public:
-#if defined(__CUDACC__)
-  using u128 = unsigned __int128;
-#else
-  __extension__ using u128 = unsigned __int128;
-#endif
+  FERMINET_EXTENSION using u128 = unsigned __int128;
 
-  static constexpr u128 kMultiplier =
-      (static_cast<u128>(2549297995355413924ULL) << 64) | 4865540595714422341ULL;
+  static constexpr u128 kMultiplier = (static_cast<u128>(2549297995355413924ULL) << 64) | 4865540595714422341ULL;
 
-  explicit PCG64(std::uint64_t seed = 0x853C49E6748FEA9BULL,
-                 std::uint64_t stream = 0xDA3E39CB94B95BDBULL) noexcept {
+  explicit PCG64(std::uint64_t seed = 0x853C49E6748FEA9BULL, std::uint64_t stream = 0xDA3E39CB94B95BDBULL) noexcept {
     seed_rng(seed, stream);
   }
 
@@ -64,8 +72,7 @@ class PCG64 {
     const std::uint64_t inc_lo = sm1.next();
     const std::uint64_t inc_hi = sm1.next();
     PCG64 rng;
-    rng.seed_128((static_cast<u128>(s_hi) << 64) | s_lo,
-                 (static_cast<u128>(inc_hi) << 64) | inc_lo);
+    rng.seed_128((static_cast<u128>(s_hi) << 64) | s_lo, (static_cast<u128>(inc_hi) << 64) | inc_lo);
     return rng;
   }
 
@@ -101,30 +108,24 @@ class PCG64 {
   /// Uniform 64-bit unsigned integer in `[0, 2^64 - 1]`.
   std::uint64_t next_u64() noexcept {
     step_state();
-    const std::uint64_t xorshifted =
-        static_cast<std::uint64_t>(state_ >> 64U) ^ static_cast<std::uint64_t>(state_);
+    const std::uint64_t xorshifted = static_cast<std::uint64_t>(state_ >> 64U) ^ static_cast<std::uint64_t>(state_);
     const unsigned int rot = static_cast<unsigned int>(state_ >> 122U);
     return (xorshifted >> rot) | (xorshifted << ((-rot) & 63U));
   }
 
   /// Uniform IEEE-754 double in `[0, 1)` with full 53-bit mantissa precision.
-  double uniform_01() noexcept {
-    return static_cast<double>(next_u64() >> 11U) * 0x1.0p-53;
-  }
+  double uniform_01() noexcept { return static_cast<double>(next_u64() >> 11U) * 0x1.0p-53; }
 
   /// Strictly positive uniform double in `(0, 1]` (safe for `std::log`).
-  double uniform_open_closed() noexcept {
-    return (static_cast<double>(next_u64() >> 11U) + 1.0) * 0x1.0p-53;
-  }
+  double uniform_open_closed() noexcept { return (static_cast<double>(next_u64() >> 11U) + 1.0) * 0x1.0p-53; }
 
   /// Uniform double in `[low, high)`.
-  double uniform(double low, double high) noexcept {
-    return low + (high - low) * uniform_01();
-  }
+  double uniform(double low, double high) noexcept { return low + (high - low) * uniform_01(); }
 
   /// Uniform integer in `[0, bound)` without modulo bias (Lemire's method).
   std::uint64_t bounded_u64(std::uint64_t bound) noexcept {
-    if (bound <= 1) return 0;
+    if (bound <= 1)
+      return 0;
     const std::uint64_t threshold = (-bound) % bound;
     while (true) {
       const std::uint64_t r = next_u64();
@@ -201,9 +202,7 @@ class PCG64 {
   }
 
  private:
-  void step_state() noexcept {
-    state_ = state_ * kMultiplier + inc_;
-  }
+  void step_state() noexcept { state_ = state_ * kMultiplier + inc_; }
 
   u128 state_ = 0;
   u128 inc_ = 1;

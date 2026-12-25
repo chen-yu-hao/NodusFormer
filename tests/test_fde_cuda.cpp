@@ -1,7 +1,8 @@
 // Comprehensive CPU C++17 & CUDA GPU test suite for Frozen Density Embedding (FDE):
 //   Test 1: Asymmetric 3D linear field on (17, 21, 25) grid -> exact analytical parity (< 1e-13 FP64 / < 1e-6 FP32)
-//   Test 2: Boundary [1, N_d - 2] switching, far-field asymptote, r == R_B coincidence safety, empty-B (N_B = 0), validation
-//   Test 3: Multi-electron LocalEnergyEvaluator vs GpuLocalEnergy<{double,float}> parity (B = 512), multi-state FDE,
+//   Test 2: Boundary [1, N_d - 2] switching, far-field asymptote, r == R_B coincidence safety, empty-B (N_B = 0),
+//   validation Test 3: Multi-electron LocalEnergyEvaluator vs GpuLocalEnergy<{double,float}> parity (B = 512),
+//   multi-state FDE,
 //           and end-to-end GpuTrainer & CPU Trainer with super_mol AOBasis (nao_super > nao_A) + pretrain + KFAC VMC!
 
 #include <algorithm>
@@ -44,19 +45,13 @@ void check_true(bool cond, const char* expr, const char* file, int line) {
   }
 }
 
-void check_close(double actual,
-                 double expected,
-                 double tol,
-                 const char* label,
-                 const char* file,
-                 int line) {
+void check_close(double actual, double expected, double tol, const char* label, const char* file, int line) {
   const double abs_err = std::abs(actual - expected);
   const double scale = std::max(1.0, std::abs(expected));
   const double err = std::min(abs_err, abs_err / scale);
   if (!(err <= tol) || !std::isfinite(actual)) {
-    std::fprintf(stderr,
-                 "[FAIL] %s:%d (%s): actual=%.15g expected=%.15g abs_err=%.3e rel/abs=%.3e tol=%.3e\n",
-                 file, line, label, actual, expected, abs_err, err, tol);
+    std::fprintf(stderr, "[FAIL] %s:%d (%s): actual=%.15g expected=%.15g abs_err=%.3e rel/abs=%.3e tol=%.3e\n", file,
+                 line, label, actual, expected, abs_err, err, tol);
     ++g_failures;
   }
 }
@@ -67,19 +62,19 @@ void check_close(double actual,
 template <typename T>
 std::vector<T> cast_vec(const std::vector<double>& src) {
   std::vector<T> dst(src.size());
-  for (std::size_t i = 0; i < src.size(); ++i) dst[i] = static_cast<T>(src[i]);
+  for (std::size_t i = 0; i < src.size(); ++i)
+    dst[i] = static_cast<T>(src[i]);
   return dst;
 }
 
 template <typename T>
-std::vector<double> download_vec_f64(cuda::CudaContext& ctx,
-                                     const cuda::DeviceBuffer<T>& buf,
-                                     std::size_t n) {
+std::vector<double> download_vec_f64(cuda::CudaContext& ctx, const cuda::DeviceBuffer<T>& buf, std::size_t n) {
   std::vector<T> tmp(n);
   buf.download(tmp.data(), n, ctx.stream());
   ctx.synchronize();
   std::vector<double> out(n);
-  for (std::size_t i = 0; i < n; ++i) out[i] = static_cast<double>(tmp[i]);
+  for (std::size_t i = 0; i < n; ++i)
+    out[i] = static_cast<double>(tmp[i]);
   return out;
 }
 
@@ -101,9 +96,7 @@ void test_asymmetric_linear_field(cuda::CudaContext& ctx) {
   const int nz = spec.grid_shape[2];
   spec.v_emb_3d.resize(static_cast<std::size_t>(nx * ny * nz));
 
-  auto f_linear = [](double x, double y, double z) noexcept {
-    return 1.7 * x - 2.3 * y + 0.9 * z + 4.1;
-  };
+  auto f_linear = [](double x, double y, double z) noexcept { return 1.7 * x - 2.3 * y + 0.9 * z + 4.1; };
 
   for (int i = 0; i < nx; ++i) {
     const double x = spec.box_origin[0] + static_cast<double>(i) * spec.spacings[0];
@@ -111,8 +104,7 @@ void test_asymmetric_linear_field(cuda::CudaContext& ctx) {
       const double y = spec.box_origin[1] + static_cast<double>(j) * spec.spacings[1];
       for (int k = 0; k < nz; ++k) {
         const double z = spec.box_origin[2] + static_cast<double>(k) * spec.spacings[2];
-        const std::size_t idx =
-            static_cast<std::size_t>(i * ny * nz + j * nz + k);
+        const std::size_t idx = static_cast<std::size_t>(i * ny * nz + j * nz + k);
         spec.v_emb_3d[idx] = f_linear(x, y, z);
       }
     }
@@ -271,8 +263,8 @@ void test_boundary_far_field_and_edge_cases(cuda::CudaContext& ctx) {
       {-6.0, 2.5, -1.5},                                    // exact coincidence r == R_B[1] -> finite!
       {25.0, -30.0, 18.0},                                  // deep far-field
   };
-  const std::vector<bool> expect_inside = {
-      true, true, true, false, false, false, false, false, false, false, false, false};
+  const std::vector<bool> expect_inside = {true,  true,  true,  false, false, false,
+                                           false, false, false, false, false, false};
 
   const std::size_t B = test_pts.size();
   std::vector<double> flat_pts(B * 3);
@@ -445,10 +437,8 @@ void test_local_energy_parity_and_trainer_e2e(cuda::CudaContext& ctx) {
     gpu_ham64.eval_local_potentials_batch(ctx, B, d_R.data(), d_vloc.data());
     gpu_ham64.eval_batch(
         ctx, B, d_R.data(),
-        [&](cuda::CudaContext& c, std::size_t nb, const double* r, double* s, double* la, double* g,
-            double* lap, const double* chol) {
-          gpu_wf64.eval_jet_batch(c, nb, r, s, la, g, lap, chol);
-        },
+        [&](cuda::CudaContext& c, std::size_t nb, const double* r, double* s, double* la, double* g, double* lap,
+            const double* chol) { gpu_wf64.eval_jet_batch(c, nb, r, s, la, g, lap, chol); },
         [&](cuda::CudaContext& c, std::size_t nb, const double* r, double* s, double* la) {
           gpu_wf64.eval_log_psi_batch(c, nb, r, s, la);
         },
@@ -460,14 +450,13 @@ void test_local_energy_parity_and_trainer_e2e(cuda::CudaContext& ctx) {
     double max_el_err = 0.0, max_vloc_err = 0.0;
     for (std::size_t b = 0; b < B; ++b) {
       double vee = 0.0, vei = 0.0, vii = 0.0;
-      cpu_fde_ham.eval_local_potentials(
-          core::ConstMatrixView(walkers.matrix_view().row_ptr(b), ne, 3), arena, vee, vei, vii);
+      cpu_fde_ham.eval_local_potentials(core::ConstMatrixView(walkers.matrix_view().row_ptr(b), ne, 3), arena, vee, vei,
+                                        vii);
       max_vloc_err = std::max(max_vloc_err, std::abs(h_vloc64[b] - (vee + vei + vii)));
       const double ae = std::abs(h_el64[b] - el_cpu_fde[b]);
       max_el_err = std::max(max_el_err, std::min(ae, ae / std::max(1.0, std::abs(el_cpu_fde[b]))));
     }
-    std::printf("  LiH B=512 GPU FP64 vs CPU: max|dV_loc|=%.3e, max_rel/abs|dE_L|=%.3e\n",
-                max_vloc_err, max_el_err);
+    std::printf("  LiH B=512 GPU FP64 vs CPU: max|dV_loc|=%.3e, max_rel/abs|dE_L|=%.3e\n", max_vloc_err, max_el_err);
     CHECK_TRUE(max_vloc_err < 1e-13);
     CHECK_TRUE(max_el_err < 1e-9);
   }
@@ -479,7 +468,8 @@ void test_local_energy_parity_and_trainer_e2e(cuda::CudaContext& ctx) {
     const std::vector<double> w_vec(walkers.data(), walkers.data() + B * D);
     const auto w_f32 = cast_vec<float>(w_vec);
     core::Tensor<double> walkers_q({B, D}, false);
-    for (std::size_t i = 0; i < B * D; ++i) walkers_q.data()[i] = static_cast<double>(w_f32[i]);
+    for (std::size_t i = 0; i < B * D; ++i)
+      walkers_q.data()[i] = static_cast<double>(w_f32[i]);
     std::vector<double> el_cpu_q(B);
     cpu_fde_ham.eval_batch(cpu_wf, walkers_q.matrix_view(), 42, 0, el_cpu_q.data());
 
@@ -489,10 +479,8 @@ void test_local_energy_parity_and_trainer_e2e(cuda::CudaContext& ctx) {
     gpu_ham32.eval_local_potentials_batch(ctx, B, d_R.data(), d_vloc.data());
     gpu_ham32.eval_batch(
         ctx, B, d_R.data(),
-        [&](cuda::CudaContext& c, std::size_t nb, const float* r, float* s, float* la, float* g,
-            float* lap, const float* chol) {
-          gpu_wf32.eval_jet_batch(c, nb, r, s, la, g, lap, chol);
-        },
+        [&](cuda::CudaContext& c, std::size_t nb, const float* r, float* s, float* la, float* g, float* lap,
+            const float* chol) { gpu_wf32.eval_jet_batch(c, nb, r, s, la, g, lap, chol); },
         [&](cuda::CudaContext& c, std::size_t nb, const float* r, float* s, float* la) {
           gpu_wf32.eval_log_psi_batch(c, nb, r, s, la);
         },
@@ -504,14 +492,13 @@ void test_local_energy_parity_and_trainer_e2e(cuda::CudaContext& ctx) {
     double max_vloc_rel = 0.0, max_el_rel = 0.0;
     for (std::size_t b = 0; b < B; ++b) {
       double vee = 0.0, vei = 0.0, vii = 0.0;
-      cpu_fde_ham.eval_local_potentials(
-          core::ConstMatrixView(walkers_q.matrix_view().row_ptr(b), ne, 3), arena, vee, vei, vii);
+      cpu_fde_ham.eval_local_potentials(core::ConstMatrixView(walkers_q.matrix_view().row_ptr(b), ne, 3), arena, vee,
+                                        vei, vii);
       const double vref = vee + vei + vii;
       max_vloc_rel = std::max(max_vloc_rel, std::abs(h_vloc32[b] - vref) / std::max(1.0, std::abs(vref)));
       max_el_rel = std::max(max_el_rel, std::abs(h_el32[b] - el_cpu_q[b]) / std::max(1.0, std::abs(el_cpu_q[b])));
     }
-    std::printf("  LiH B=512 GPU FP32 vs CPU: max_rel|dV_loc|=%.3e, max_rel|dE_L|=%.3e\n",
-                max_vloc_rel, max_el_rel);
+    std::printf("  LiH B=512 GPU FP32 vs CPU: max_rel|dV_loc|=%.3e, max_rel|dE_L|=%.3e\n", max_vloc_rel, max_el_rel);
     CHECK_TRUE(max_vloc_rel < 1e-6);
     CHECK_TRUE(max_el_rel < 5e-4);
   }
@@ -529,9 +516,8 @@ void test_local_energy_parity_and_trainer_e2e(cuda::CudaContext& ctx) {
     cpu_bare.eval_walker_multistate(ms_wf, R_2s, ms_rng1, arena, res_bare);
     cpu_fde_ham.eval_walker_multistate(ms_wf, R_2s, ms_rng2, arena, res_fde);
 
-    const double expected_shift =
-        fde_only.eval_total(core::ConstMatrixView(walkers.data(), ne, 3)) +
-        fde_only.eval_total(core::ConstMatrixView(walkers.data() + D, ne, 3));
+    const double expected_shift = fde_only.eval_total(core::ConstMatrixView(walkers.data(), ne, 3)) +
+                                  fde_only.eval_total(core::ConstMatrixView(walkers.data() + D, ne, 3));
     CHECK_CLOSE(res_fde.trace_re - res_bare.trace_re, expected_shift, 1e-11,
                 "Multi-state 2x2 Tr(Psi^-1 H_FDE Psi) shift");
   }
@@ -579,7 +565,7 @@ void test_local_energy_parity_and_trainer_e2e(cuda::CudaContext& ctx) {
   h2_fde.box_origin = {-4.5, -4.5, -4.5};
   h2_fde.spacings = {0.39, 0.39, 0.39};
   h2_fde.r_atoms_B = {0.0, 0.0, 4.0};
-  h2_fde.q_eff_B = {0.0};  // neutral closed-shell He asymptotic charge
+  h2_fde.q_eff_B = {0.0};           // neutral closed-shell He asymptotic charge
   h2_fde.const_energy = -2.855160;  // frozen He monomer energy offset
   h2_fde.v_emb_3d.resize(24 * 24 * 32);
   for (int i = 0; i < 24; ++i) {
@@ -646,11 +632,13 @@ void test_local_energy_parity_and_trainer_e2e(cuda::CudaContext& ctx) {
     }
     // H2 (~ -1.17 Ha) + He const_energy (-2.855 Ha) + <v_emb> (~ +0.197 Ha) ~= -3.828 Ha
     std::printf("  GpuTrainer [%s] pretrain MSE %.3e -> %.3e | final E = %.6f Ha (var = %.3e)\n",
-                cuda::cuda_precision_name(prec), pre_hist.losses.front(), pre_hist.losses.back(),
-                steps.back().energy, steps.back().variance);
+                cuda::cuda_precision_name(prec), pre_hist.losses.front(), pre_hist.losses.back(), steps.back().energy,
+                steps.back().variance);
     CHECK_TRUE(steps.back().energy < -3.70 && steps.back().energy > -4.05);
-    if (prec == cuda::CudaPrecision::kFp32) e_fp32 = steps.back().energy;
-    else e_fp64 = steps.back().energy;
+    if (prec == cuda::CudaPrecision::kFp32)
+      e_fp32 = steps.back().energy;
+    else
+      e_fp64 = steps.back().energy;
   }
   CHECK_CLOSE(e_fp32, e_fp64, 5e-3, "GpuTrainer FP32 vs FP64 FDE VMC energy");
 
@@ -690,8 +678,8 @@ void test_smooth_bspline_cubic_poly_and_full_split(cuda::CudaContext& ctx) {
     const std::array<double, 3> sp{0.37, 0.35, 0.36};
 
     auto p3 = [](double x, double y, double z) noexcept {
-      return 0.18 * x * x * x - 0.14 * x * x * y + 0.22 * y * z * z -
-             0.16 * z * z * z + 0.35 * x * y * z - 0.9 * x + 1.4 * y - 0.6 * z + 2.7;
+      return 0.18 * x * x * x - 0.14 * x * x * y + 0.22 * y * z * z - 0.16 * z * z * z + 0.35 * x * y * z - 0.9 * x +
+             1.4 * y - 0.6 * z + 2.7;
     };
 
     std::vector<double> vals(static_cast<std::size_t>(sh[0] * sh[1] * sh[2]));
@@ -761,14 +749,13 @@ void test_smooth_bspline_cubic_poly_and_full_split(cuda::CudaContext& ctx) {
       max_f64_err = std::max(max_f64_err, std::abs(gpu64[b] - exact64[b]));
       double ex32 = 0.0;
       for (std::size_t ie = 0; ie < ne; ++ie) {
-        ex32 += p3(static_cast<double>(w32[b * D + 3 * ie + 0]),
-                   static_cast<double>(w32[b * D + 3 * ie + 1]),
+        ex32 += p3(static_cast<double>(w32[b * D + 3 * ie + 0]), static_cast<double>(w32[b * D + 3 * ie + 1]),
                    static_cast<double>(w32[b * D + 3 * ie + 2]));
       }
       max_f32_rel = std::max(max_f32_rel, std::abs(gpu32[b] - ex32) / std::max(1.0, std::abs(ex32)));
     }
-    std::printf("  Cubic Polynomial 64-Tap B-Spline: CPU=%.3e, CUDA_FP64=%.3e, CUDA_FP32_rel=%.3e\n",
-                max_cpu_err, max_f64_err, max_f32_rel);
+    std::printf("  Cubic Polynomial 64-Tap B-Spline: CPU=%.3e, CUDA_FP64=%.3e, CUDA_FP32_rel=%.3e\n", max_cpu_err,
+                max_f64_err, max_f32_rel);
     CHECK_TRUE(max_cpu_err < 1e-13);
     CHECK_TRUE(max_f64_err < 1e-13);
     CHECK_TRUE(max_f32_rel < 1e-6);
@@ -811,16 +798,12 @@ void test_smooth_bspline_cubic_poly_and_full_split(cuda::CudaContext& ctx) {
 
     // 3 near-box H2O atoms (O + 2 H) with conserved charges, dipoles, and 2-species u_sr splines:
     sm.near_r_B = {
-        3.2, 0.5, -0.4,
-        2.1, 0.8, -0.1,
-        3.8, 1.4, -0.7,
+        3.2, 0.5, -0.4, 2.1, 0.8, -0.1, 3.8, 1.4, -0.7,
     };
     sm.near_Z_B = {8.0, 1.0, 1.0};
     sm.near_q_cons = {-0.84, 0.42, 0.42};
     sm.near_mu_cons = {
-        -0.12, 0.08, -0.05,
-        0.04, -0.03, 0.02,
-        0.05, 0.02, -0.01,
+        -0.12, 0.08, -0.05, 0.04, -0.03, 0.02, 0.05, 0.02, -0.01,
     };
     sm.near_species_idx = {0, 1, 1};
     sm.u_sr_n_species = 2;
@@ -877,10 +860,18 @@ void test_smooth_bspline_cubic_poly_and_full_split(cuda::CudaContext& ctx) {
     core::PCG64 rng(7771);
     core::Tensor<double> walkers = opt::init_electrons(sys_ch2o_like, B, 1.5, rng);
     // Inject deep-core (near O at {3.2, 0.5, -0.4}), taper-zone, far-field, and exact coincidence!
-    walkers(0, 0) = 3.2; walkers(0, 1) = 0.5; walkers(0, 2) = -0.4;       // r == 0 on near-O!
-    walkers(1, 0) = 3.24; walkers(1, 1) = 0.52; walkers(1, 2) = -0.38;    // inside u_sr core!
-    walkers(2, 0) = -5.1; walkers(2, 1) = 0.2; walkers(2, 2) = 0.1;       // inside C^2 taper!
-    walkers(3, 0) = -11.5; walkers(3, 1) = 8.4; walkers(3, 2) = -9.2;     // outside box (macro_16^3)!
+    walkers(0, 0) = 3.2;
+    walkers(0, 1) = 0.5;
+    walkers(0, 2) = -0.4;  // r == 0 on near-O!
+    walkers(1, 0) = 3.24;
+    walkers(1, 1) = 0.52;
+    walkers(1, 2) = -0.38;  // inside u_sr core!
+    walkers(2, 0) = -5.1;
+    walkers(2, 1) = 0.2;
+    walkers(2, 2) = 0.1;  // inside C^2 taper!
+    walkers(3, 0) = -11.5;
+    walkers(3, 1) = 8.4;
+    walkers(3, 2) = -9.2;  // outside box (macro_16^3)!
 
     cuda::DeviceBuffer<double> d_R64(B * D), d_vfde64(B), d_vloc64(B);
     d_R64.upload(walkers.data(), B * D, ctx.stream());
@@ -897,16 +888,16 @@ void test_smooth_bspline_cubic_poly_and_full_split(cuda::CudaContext& ctx) {
       double vee = 0.0, vei = 0.0, vii = 0.0;
       cpu_ham.eval_local_potentials(rw, arena, vee, vei, vii);
       CHECK_TRUE(std::isfinite(ref_fde) && std::isfinite(h_vfde64[b]));
-      max_fde64_err = std::max(max_fde64_err,
-                               std::abs(h_vfde64[b] - ref_fde) / std::max(1.0, std::abs(ref_fde)));
+      max_fde64_err = std::max(max_fde64_err, std::abs(h_vfde64[b] - ref_fde) / std::max(1.0, std::abs(ref_fde)));
       max_vloc64_err = std::max(max_vloc64_err,
-                                std::abs(h_vloc64[b] - (vee + vei + vii)) /
-                                    std::max(1.0, std::abs(vee + vei + vii)));
+                                std::abs(h_vloc64[b] - (vee + vei + vii)) / std::max(1.0, std::abs(vee + vei + vii)));
     }
 
     // For FP32 check, keep walker 0 at r = 0.25 Bohr from O (instead of r == 0 where 1e12 clamp dominates)
     std::vector<double> w_vec(walkers.data(), walkers.data() + B * D);
-    w_vec[0] = 3.45; w_vec[1] = 0.5; w_vec[2] = -0.4;
+    w_vec[0] = 3.45;
+    w_vec[1] = 0.5;
+    w_vec[2] = -0.4;
     const auto w_f32 = cast_vec<float>(w_vec);
     cuda::DeviceBuffer<float> d_R32(B * D), d_vfde32(B);
     d_R32.upload(w_f32.data(), B * D, ctx.stream());
@@ -916,13 +907,14 @@ void test_smooth_bspline_cubic_poly_and_full_split(cuda::CudaContext& ctx) {
     double max_fde32_rel = 0.0;
     for (std::size_t b = 0; b < B; ++b) {
       double q_rw[24];
-      for (std::size_t k = 0; k < D; ++k) q_rw[k] = static_cast<double>(w_f32[b * D + k]);
+      for (std::size_t k = 0; k < D; ++k)
+        q_rw[k] = static_cast<double>(w_f32[b * D + k]);
       const double ref_q = cpu_ham.fde().eval_total(core::ConstMatrixView(q_rw, ne, 3));
-      max_fde32_rel = std::max(max_fde32_rel,
-                               std::abs(h_vfde32[b] - ref_q) / std::max(1.0, std::abs(ref_q)));
+      max_fde32_rel = std::max(max_fde32_rel, std::abs(h_vfde32[b] - ref_q) / std::max(1.0, std::abs(ref_q)));
     }
-    std::printf("  Full Smooth Split (`erf+Dip+u_sr+macro_16^3+taper`): FP64_err=%.3e, Vloc64_err=%.3e, FP32_rel=%.3e\n",
-                max_fde64_err, max_vloc64_err, max_fde32_rel);
+    std::printf(
+        "  Full Smooth Split (`erf+Dip+u_sr+macro_16^3+taper`): FP64_err=%.3e, Vloc64_err=%.3e, FP32_rel=%.3e\n",
+        max_fde64_err, max_vloc64_err, max_fde32_rel);
     CHECK_TRUE(max_fde64_err < 1e-13);
     CHECK_TRUE(max_vloc64_err < 1e-13);
     CHECK_TRUE(max_fde32_rel < 2e-6);
@@ -991,13 +983,16 @@ void test_spin_polarized_and_polarizable_cp(cuda::CudaContext& ctx) {
   core::PCG64 rng(9090);
   core::Tensor<double> walkers = opt::init_electrons(sys_open, B, 0.9, rng);
   // Put one electron right at polarizable site 0 to test smooth u -> 0 Tang-Toennies damping!
-  walkers(0, 0) = 4.2; walkers(0, 1) = -1.0; walkers(0, 2) = 0.5;
+  walkers(0, 0) = 4.2;
+  walkers(0, 1) = -1.0;
+  walkers(0, 2) = 0.5;
 
   // Verify spin-channel asymmetry: swapping electron 0 (alpha) and electron 3 (beta) changes v_emb!
   {
     std::vector<double> w_orig(walkers.data() + 5 * D, walkers.data() + 6 * D);
     std::vector<double> w_swap = w_orig;
-    for (int d = 0; d < 3; ++d) std::swap(w_swap[0 + d], w_swap[9 + d]);
+    for (int d = 0; d < 3; ++d)
+      std::swap(w_swap[0 + d], w_swap[9 + d]);
     const double v0 = cpu_ham.fde().eval_total(core::ConstMatrixView(w_orig.data(), ne, 3));
     const double vs = cpu_ham.fde().eval_total(core::ConstMatrixView(w_swap.data(), ne, 3));
     CHECK_TRUE(std::abs(v0 - vs) > 1e-2);
@@ -1019,18 +1014,17 @@ void test_spin_polarized_and_polarizable_cp(cuda::CudaContext& ctx) {
 
   double max_err64 = 0.0, max_err32 = 0.0;
   for (std::size_t b = 0; b < B; ++b) {
-    const double ref64 = cpu_ham.fde().eval_total(
-        core::ConstMatrixView(walkers.matrix_view().row_ptr(b), ne, 3));
+    const double ref64 = cpu_ham.fde().eval_total(core::ConstMatrixView(walkers.matrix_view().row_ptr(b), ne, 3));
     max_err64 = std::max(max_err64, std::abs(h_v64[b] - ref64));
     max_err64 = std::max(max_err64, std::abs(h_sa64[b] - ref64));
 
     double q_rw[12];
-    for (std::size_t k = 0; k < D; ++k) q_rw[k] = static_cast<double>(w_f32[b * D + k]);
+    for (std::size_t k = 0; k < D; ++k)
+      q_rw[k] = static_cast<double>(w_f32[b * D + k]);
     const double ref32 = cpu_ham.fde().eval_total(core::ConstMatrixView(q_rw, ne, 3));
     max_err32 = std::max(max_err32, std::abs(h_v32[b] - ref32) / std::max(1.0, std::abs(ref32)));
   }
-  std::printf("  Spin-Polarized + Mutual PE + CP Parity: FP64_err=%.3e, FP32_rel=%.3e\n",
-              max_err64, max_err32);
+  std::printf("  Spin-Polarized + Mutual PE + CP Parity: FP64_err=%.3e, FP32_rel=%.3e\n", max_err64, max_err32);
   CHECK_TRUE(max_err64 < 1e-13);
   CHECK_TRUE(max_err32 < 1e-6);
 }
@@ -1057,8 +1051,8 @@ void test_live_update_fde_hotswap(cuda::CudaContext& ctx) {
   };
 
   // For 2 electrons inside [-9.8, +9.8]^3, sum_i v_emb(r_i) + const_energy == 2 * v_grid_const + e_const!
-  const ham::FDEPotentialSpec spec1 = make_const_smooth_spec(0.15, -1.0);  // shift1 = -0.70 Ha
-  const ham::FDEPotentialSpec spec2 = make_const_smooth_spec(-0.25, -2.5); // shift2 = -3.00 Ha (delta = -2.30 Ha!)
+  const ham::FDEPotentialSpec spec1 = make_const_smooth_spec(0.15, -1.0);   // shift1 = -0.70 Ha
+  const ham::FDEPotentialSpec spec2 = make_const_smooth_spec(-0.25, -2.5);  // shift2 = -3.00 Ha (delta = -2.30 Ha!)
 
   opt::FermiNetConfig cfg = train::make_preset("h2");
   cfg.system.units = "bohr";
@@ -1097,8 +1091,7 @@ void test_live_update_fde_hotswap(cuda::CudaContext& ctx) {
 
   const auto t0 = std::chrono::steady_clock::now();
   runner.update_fde(spec2);
-  const double swap_ms =
-      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  const double swap_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
   const auto params_after = runner.download_params();
   CHECK_TRUE(runner.current_step() == 5);
@@ -1178,7 +1171,7 @@ C_cap S
 
   const std::size_t B = 128;
   const std::size_t ne = sys_capped.num_electrons();  // 10
-  const std::size_t D = sys_capped.coord_dim();        // 30
+  const std::size_t D = sys_capped.coord_dim();       // 30
   core::PCG64 rng(404);
   core::Tensor<double> walkers = opt::init_electrons(sys_capped, B, 0.65, rng);
   // Ensure several walkers have electrons right inside C_cap's nonlocal core sphere (z ~ 2.891)
@@ -1201,11 +1194,8 @@ C_cap S
     core::Arena arena(4 << 20);
     for (std::size_t b = 0; b < B; ++b) {
       core::PCG64 wrng(1);
-      const auto br = cpu_ham.eval_walker(
-          cpu_wf,
-          core::ConstMatrixView(walkers.matrix_view().row_ptr(b), ne, 3),
-          wrng, arena, nullptr, nullptr,
-          fixed_rots.data() + b * pairs_per_w * 9);
+      const auto br = cpu_ham.eval_walker(cpu_wf, core::ConstMatrixView(walkers.matrix_view().row_ptr(b), ne, 3), wrng,
+                                          arena, nullptr, nullptr, fixed_rots.data() + b * pairs_per_w * 9);
       el_cpu[b] = br.total_re;
     }
   }
@@ -1223,10 +1213,8 @@ C_cap S
     d_R.upload(walkers.data(), B * D, ctx.stream());
     gpu_ham64.eval_batch(
         ctx, B, d_R.data(),
-        [&](cuda::CudaContext& c, std::size_t nb, const double* r, double* s, double* la, double* g,
-            double* lap, const double* chol) {
-          gpu_wf64.eval_jet_batch(c, nb, r, s, la, g, lap, chol);
-        },
+        [&](cuda::CudaContext& c, std::size_t nb, const double* r, double* s, double* la, double* g, double* lap,
+            const double* chol) { gpu_wf64.eval_jet_batch(c, nb, r, s, la, g, lap, chol); },
         [&](cuda::CudaContext& c, std::size_t nb, const double* r, double* s, double* la) {
           gpu_wf64.eval_log_psi_batch(c, nb, r, s, la);
         },
@@ -1272,8 +1260,7 @@ C_cap S
     runner.burn_in(5);
     const auto steps = runner.run(3);
     CHECK_TRUE(steps.size() == 3 && steps.back().finite && std::isfinite(steps.back().energy));
-    std::printf("  GpuTrainer [fp32] with `C_cap` Link-Atom ECP + Smooth FDE step E = %.6f Ha\n",
-                steps.back().energy);
+    std::printf("  GpuTrainer [fp32] with `C_cap` Link-Atom ECP + Smooth FDE step E = %.6f Ha\n", steps.back().energy);
   }
 }
 
@@ -1281,8 +1268,8 @@ C_cap S
 
 int main() {
   if (cuda::device_count() <= 0) {
-    std::fprintf(stderr, "No CUDA GPU available for test_fde_cuda!\n");
-    return 1;
+    std::puts("SKIP: no CUDA GPU");
+    return 0;
   }
   cuda::CudaContext ctx(0, 128ULL * 1024ULL * 1024ULL, cuda::MatmulPrecision::kPedanticFp32);
   std::printf("Running test_fde_cuda on GPU 0: %s\n", ctx.props().name.c_str());

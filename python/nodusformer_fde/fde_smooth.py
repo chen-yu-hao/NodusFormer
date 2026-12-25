@@ -37,11 +37,6 @@ import math
 from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
-from pyscf import gto
-from pyscf.dft import numint
-import scipy.linalg
-from scipy.special import erf
-from scipy.special import erfc
 
 from nodusformer_fde import fde_pyscf
 
@@ -55,6 +50,8 @@ INV_SQRT_PI = 1.0 / math.sqrt(math.pi)
 
 def erf_over_r_exact(r: np.ndarray, omega: float) -> np.ndarray:
   """Evaluates ``erf(omega * r) / r`` smoothly to machine precision at ``r -> 0``."""
+  from scipy.special import erf
+
   r_arr = np.asarray(r, dtype=np.float64)
   u = (float(omega) * r_arr) ** 2
   small = u < 0.25
@@ -87,6 +84,8 @@ def erf_over_r_exact(r: np.ndarray, omega: float) -> np.ndarray:
 
 def damped_dipole_kernel(r: np.ndarray, omega: float) -> np.ndarray:
   """Evaluates ``[erf(w r) - (2/sqrt(pi)) w r exp(-w^2 r^2)] / r^3`` smoothly at ``r -> 0``."""
+  from scipy.special import erf
+
   r_arr = np.asarray(r, dtype=np.float64)
   x = float(omega) * r_arr
   u = x * x
@@ -161,6 +160,8 @@ def prefilter_cubic_bspline_1d(
   and interpolates ``values`` identically at all grid nodes ``0 .. N-1``.
   Also supports ``bc_mode="natural"`` (``c_{-1} - 2 c_0 + c_1 = 0``, i.e. ``c_0 = f_0``).
   """
+  import scipy.linalg
+
   arr = np.asarray(values, dtype=np.float64)
   moved = np.moveaxis(arr, axis, 0)
   n = moved.shape[0]
@@ -443,6 +444,8 @@ def eval_near_multipole_singular(
     core_splines: Optional[RadialCoreSplines] = None,
 ) -> np.ndarray:
   """Evaluates exact singular + asymptotic multipole + core spline on ``near_r_B``."""
+  from scipy.special import erfc
+
   pts_arr = np.asarray(pts, dtype=np.float64)
   if near_r_B.shape[0] == 0:
     return np.zeros(pts_arr.shape[0], dtype=np.float64)
@@ -637,6 +640,9 @@ def build_smooth_fde_from_pyscf(
     include_const_energy: bool | str = False,
 ) -> tuple[FDESmoothPotentialData, fde_pyscf.FDEGridMetadata, dict[str, float]]:
   """Builds singular/core-split ``C^2`` B-spline + ``16^3`` macro-grid FDE from PySCF."""
+  from pyscf import gto
+  from pyscf.dft import numint
+
   if not getattr(mol, "_built", False):
     mol.build()
 
@@ -886,6 +892,9 @@ def build_smooth_fde_from_monomer_fat(
     n_core_knots: int = 256,
 ) -> FDESmoothPotentialData:
   """Upgrades a ``run_monomer_fat_pyscf`` bundle into a ``C^2`` ``FDESmoothPotentialData``."""
+  from pyscf import gto
+  from pyscf.dft import numint
+
   fde_data: fde_pyscf.FDEPotentialData = fat_bundle["fde_data"]
   meta: fde_pyscf.FDEGridMetadata = fat_bundle["metadata"]
   mol_A: gto.Mole = meta.mol_A

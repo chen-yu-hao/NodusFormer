@@ -38,13 +38,20 @@ import os
 import sys
 
 import numpy as np
+import pytest
+
+pytest.importorskip("pyscf.gto")
+pytest.importorskip("scipy")
+fcpp = pytest.importorskip("ferminet_cpp")
+
 from pyscf import dft
 from pyscf import gto
 from pyscf.dft import numint
-import pytest
 
-import ferminet_cpp as fcpp
 import nodusformer_fde as nfde
+
+_HAS_CUDA = bool(fcpp.has_cuda_support() and fcpp.cuda_device_count() > 0)
+_skip_no_cuda = pytest.mark.skipif(not _HAS_CUDA, reason="CUDA GPU required")
 
 
 def _try_import_fde_jax():
@@ -52,8 +59,8 @@ def _try_import_fde_jax():
   ferminet_repo = os.environ.get("FERMINET_ROOT", "")
   if ferminet_repo and os.path.isdir(ferminet_repo) and ferminet_repo not in sys.path:
     sys.path.append(ferminet_repo)
-  import jax
-  import jax.numpy as jnp
+  jax = pytest.importorskip("jax")
+  jnp = pytest.importorskip("jax.numpy")
 
   jax.config.update("jax_enable_x64", True)
   try:
@@ -134,6 +141,7 @@ def test_pyscf_mol_to_nodus_ao_basis_mixed_basis_up_to_f_shells(use_cartesian: b
   assert max_err < 1e-12, f"AOBasis vs PySCF {gto_tag} max abs error = {max_err:.3e}"
 
 
+@_skip_no_cuda
 def test_fde_cpu_cuda_jax_numpy_parity_interior_boundary_farfield():
   """Verifies CPU & CUDA (FP64/FP32) eval_v_emb match JAX & NumPy references."""
   assert fcpp.has_cuda_support(), "ferminet_cpp must be compiled with CUDA support"
@@ -287,6 +295,7 @@ def test_fde_cpu_cuda_jax_numpy_parity_interior_boundary_farfield():
   )
 
 
+@_skip_no_cuda
 def test_scf_wavefunction_and_local_energy_shift_and_v_emb_integral():
   """Verifies ScfWavefunction on super_mol AOs + LocalEnergyEvaluator FDE shift + <V_emb> integral."""
   super_mol = gto.M(
@@ -379,6 +388,7 @@ def test_scf_wavefunction_and_local_energy_shift_and_v_emb_integral():
   )
 
 
+@_skip_no_cuda
 @pytest.mark.parametrize(
     "network_type,precision",
     [
@@ -471,6 +481,7 @@ def test_gpu_trainer_e2e_h2_he_ferminet_and_psiformer_fp32_fp64(
   assert abs(v_emb_vmc - int_rhoA_vemb) < 3.5e-2
 
 
+@_skip_no_cuda
 def test_gpu_trainer_e2e_h2o_he_10_electron_kfac_convergence():
   """End-to-end 10-electron H2O...He GpuTrainer FDE-VMC run on H200."""
   super_mol = gto.M(
@@ -553,6 +564,7 @@ def test_gpu_trainer_e2e_h2o_he_10_electron_kfac_convergence():
   assert abs(v_emb_vmc - int_rhoA_vemb) < 3.5e-2
 
 
+@_skip_no_cuda
 def test_tier1_smooth_bspline_core_macro_cpu_cuda_numpy_parity_and_gpu_trainer():
   """Verifies C^2 B-spline + erf+Dip+u_sr + 16^3 macro CPU/CUDA/NumPy parity & GpuTrainer."""
   # 1. Verify C++ prefilter_cubic_bspline_3d matches Python endpoint_cubic & reproduces cubics
@@ -708,6 +720,7 @@ def test_tier1_smooth_bspline_core_macro_cpu_cuda_numpy_parity_and_gpu_trainer()
   assert -1.6 < mean_e < -0.7, f"Unexpected smooth H2...(H2O)_2 energy: {mean_e}"
 
 
+@_skip_no_cuda
 def test_tier2_spin_polarized_uks_fde_cpu_cuda_numpy_parity_and_gpu_trainer():
   """Verifies Open-Shell Spin-Polarized UKS FDE CPU/CUDA/NumPy parity & radical GpuTrainer."""
   ctx64 = fcpp.CudaContext(device_id=0, precision="fp64")
@@ -832,6 +845,7 @@ def test_tier2_spin_polarized_uks_fde_cpu_cuda_numpy_parity_and_gpu_trainer():
   assert -7.75 < mean_li < -7.20, f"Unexpected open-shell Li...He FDE VMC energy: {mean_li}"
 
 
+@_skip_no_cuda
 def test_tier2_self_consistent_fat_vmc_two_macro_cycles_live_update_fde():
   """Verifies 2-macro-cycle GpuTrainer <-> FaT-PBE0 self-consistent runner via .update_fde."""
   mol_A = gto.M(atom="H 0 0 -0.70; H 0 0 0.70", basis="6-31g*", unit="Bohr", verbose=0)
@@ -893,6 +907,7 @@ def test_tier2_self_consistent_fat_vmc_two_macro_cycles_live_update_fde():
     )
 
 
+@_skip_no_cuda
 def test_tier2_mutual_thole_polarizable_and_casimir_polder_cpu_cuda_numpy_and_vmc():
   """Verifies Mutual Thole PE + Casimir-Polder Fluctuation CPU/CUDA/NumPy parity & VMC."""
   mol_A = gto.M(atom="Li 0 0 0; H 0 0 3.015", basis="6-31g*", unit="Bohr", verbose=0)
@@ -1013,6 +1028,7 @@ def test_tier2_mutual_thole_polarizable_and_casimir_polder_cpu_cuda_numpy_and_vm
   assert -8.40 < float(np.mean(e_all[-15:])) < -7.75
 
 
+@_skip_no_cuda
 def test_tier3_pseudobond_c_cap_link_atom_cpu_cuda_ecp_parity_and_gpu_trainer():
   """Verifies Tier-3 C_cap covalent pseudobond link-atom CPU/CUDA ECP parity & GpuTrainer."""
   # Ethane + external He solvent: sever Cb-Ca covalent bond (R_{Cb-Ca} = 1.53 A)

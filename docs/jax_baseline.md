@@ -1,6 +1,6 @@
 # JAX `ferminet` CPU Baseline Benchmarks & Float64 Golden Reference Suite
 
-This document records the clean, reproducible wall-clock performance baseline of `/data2/lyl/VMC/ferminet` (strictly unmodified) on our target CPU server, together with the specification of the deterministic IEEE-754 `float64` golden reference dataset in `/data2/lyl/VMC/ferminet_cpp/tests/golden/data/`.
+This document records the clean, reproducible wall-clock performance baseline of upstream `ferminet` (strictly unmodified) on our target CPU server, together with the specification of the deterministic IEEE-754 `float64` golden reference dataset in `tests/golden/data/`.
 
 ---
 
@@ -21,8 +21,8 @@ This document records the clean, reproducible wall-clock performance baseline of
 
 ### 1.2 Python & JAX Stack
 - **Conda Environment Note**:
-  - Base `/home/lyl/anaconda3/bin/python3` (Python 3.11, `jax 0.4.23`, CPU-only) does not have `optax`, `folx`, or `kfac_jax` installed.
-  - The repository's dedicated environment `/home/lyl/anaconda3/envs/ferminet-gpu/bin/python3` (invoked with `JAX_PLATFORMS=cpu`) provides the complete `ferminet` dependency stack on CPU:
+  - Base `python3` (Python 3.11, `jax 0.4.23`, CPU-only) does not have `optax`, `folx`, or `kfac_jax` installed.
+  - The dedicated environment `$CONDA_PREFIX/bin/python3` (`ferminet-gpu`, invoked with `JAX_PLATFORMS=cpu`) provides the complete `ferminet` dependency stack on CPU:
     - **Python**: `3.12.16`
     - **JAX / jaxlib**: `0.9.2` / `0.9.2` (`jax.default_backend() == 'cpu'`, device `TFRT_CPU_0`)
     - **folx**: `0.2.31` (forward-Laplacian engine)
@@ -39,15 +39,15 @@ This document records the clean, reproducible wall-clock performance baseline of
 > Consequence: Sections 2.1–2.5 are **pessimistic and noisy** for JAX. Example: C (6e) FermiNet, B=256, `local_energy_folx` takes 463.65 ms in Table 2.1, but 179.44 ms when pinned with `taskset -c 0-55` (Section 2.6). Speedups computed against Tables 2.1–2.5 (e.g. in board post #25) are inflated by up to ~2.6×. Only Section 2.6 used explicit CPU pinning. Use pinned `taskset -c 0-55` re-measurements for final C++ vs JAX comparisons.
 
 ### 1.3 Benchmark Methodology & Reproducibility
-All benchmarks are produced by `/data2/lyl/VMC/ferminet_cpp/tests/golden/benchmark_jax_baseline.py` and saved in `/data2/lyl/VMC/ferminet_cpp/tests/golden/data/jax_bench_f64.json` and `jax_bench_f32_compare.json`:
+All benchmarks are produced by `tests/golden/benchmark_jax_baseline.py` and saved in `tests/golden/data/jax_bench_f64.json` and `jax_bench_f32_compare.json`:
 ```bash
 # NOTE: the 2nd XLA_FLAGS token below is silently ignored by XLA (see warning above);
 # effective threading = JAX default (all 112 logical CPUs, unpinned).
 JAX_PLATFORMS=cpu XLA_FLAGS="--xla_cpu_multi_thread_eigen=true intra_op_parallelism_threads=56" \
-  /home/lyl/anaconda3/envs/ferminet-gpu/bin/python3 \
-  /data2/lyl/VMC/ferminet_cpp/tests/golden/benchmark_jax_baseline.py \
+  python3 \
+  tests/golden/benchmark_jax_baseline.py \
   --dtype float64 --mode full \
-  --out /data2/lyl/VMC/ferminet_cpp/tests/golden/data/jax_bench_f64.json
+  --out tests/golden/data/jax_bench_f64.json
 ```
 - **JIT Separation**: Every benchmarked stage is wrapped in `jax.jit` with explicit `.block_until_ready()` on all output PyTree leaves:
   1. Call 1 measures `first_call_ms` (`jit_compile_ms = max(0, first_call_ms - median_ms)`).
@@ -198,8 +198,8 @@ Comparing:
 
 Generated deterministically via:
 ```bash
-JAX_PLATFORMS=cpu /home/lyl/anaconda3/envs/ferminet-gpu/bin/python3 \
-  /data2/lyl/VMC/ferminet_cpp/tests/golden/generate_goldens.py
+JAX_PLATFORMS=cpu python3 \
+  tests/golden/generate_goldens.py
 ```
 with `jax_enable_x64 = True` (`float64` throughout). Self-check tolerances: 1e-10 (most checks hit 1e-13–1e-11), the SPRING KKT checks are relative, and the fp64-vs-fp32-Jacobian SpringOptimizer comparison is 1e-2. To ensure no indexing, transpose, or spin-channel bugs can hide behind symmetric `0`/`1` initializations, all golden network weights have deterministic `float64` perturbations breaking symmetries in `envelope` (`pi`, `sigma`), `jastrow` (`ee_par = 0.825 != ee_anti = 1.375`), biases, and `LayerNorm` (`scale`, `offset`), and cover both spin-balanced (`LiH`, $n_\alpha = 2, n_\beta = 2$) and spin-polarized (`BeH`, $n_\alpha = 3, n_\beta = 2$; `C` `ccECP`, $n_\alpha = 3, n_\beta = 1$) multi-atom 3D geometries.
 
@@ -219,7 +219,7 @@ with `jax_enable_x64 = True` (`float64` throughout). Self-check tolerances: 1e-1
 
 ### 4.2 Zero-Dependency C++ File Format (`.bin` + `.idx` + `.json`)
 
-Each golden suite `<case>` provides three synchronized files in `/data2/lyl/VMC/ferminet_cpp/tests/golden/data/`:
+Each golden suite `<case>` provides three synchronized files in `tests/golden/data/`:
 1. `<case>.bin`: Raw contiguous little-endian IEEE-754 `double` (`<f8`) array containing all tensors back-to-back.
 2. `<case>.idx`: Plain-ASCII index with one line per tensor:
    ```text

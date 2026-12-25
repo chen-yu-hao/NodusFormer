@@ -30,105 +30,106 @@ struct RawYukawaEntry {
 // Strictly positive 3-Yukawa neutral-atom HelFEM spherical LDA screening parameters for Z = 1..92
 // (`ferminet/zora_scaled.py::_ATOMIC_YUKAWA_TABLE`).
 constexpr RawYukawaEntry kAtomicYukawaTable[93] = {
-    {{1.0, 0.0, 0.0}, {1.0, 1.0, 1.0}},                                     // 0 (unused)
-    {{0.923031, 0.069000, 0.007969}, {0.343701, 2.003079, 2.003905}},       // 1 H
-    {{0.078383, 0.469505, 0.452112}, {0.566590, 0.566592, 2.258903}},       // 2 He
-    {{0.374983, 0.042946, 0.582071}, {0.195688, 2.168248, 2.168258}},       // 3 Li
-    {{0.442053, 0.345043, 0.212904}, {0.324879, 2.502640, 2.502649}},       // 4 Be
-    {{0.227362, 0.467792, 0.304846}, {0.275253, 1.023457, 3.994941}},       // 5 B
-    {{0.217905, 0.609817, 0.172278}, {0.339027, 1.384139, 6.278045}},       // 6 C
-    {{0.193833, 0.677015, 0.129152}, {0.391506, 1.611870, 7.717364}},       // 7 N
-    {{0.179535, 0.727832, 0.092633}, {0.448370, 1.872077, 9.373744}},       // 8 O
-    {{0.170285, 0.775889, 0.053826}, {0.507612, 2.163394, 13.719936}},      // 9 F
-    {{0.160706, 0.812947, 0.026347}, {0.563846, 2.440280, 27.951665}},      // 10 Ne
-    {{0.106477, 0.796438, 0.097085}, {0.191465, 2.204314, 9.699000}},       // 11 Na
-    {{0.155762, 0.713064, 0.131174}, {0.288656, 2.346049, 7.993277}},       // 12 Mg
-    {{0.100822, 0.247325, 0.651853}, {0.223568, 0.929550, 3.612438}},       // 13 Al
-    {{0.121569, 0.311861, 0.566570}, {0.288591, 1.134236, 4.173425}},       // 14 Si
-    {{0.129718, 0.389909, 0.480373}, {0.342912, 1.323511, 4.895331}},       // 15 P
-    {{0.126698, 0.462053, 0.411249}, {0.385382, 1.456400, 5.733888}},       // 16 S
-    {{0.117712, 0.517140, 0.365148}, {0.419820, 1.543774, 6.529046}},       // 17 Cl
-    {{0.109245, 0.559613, 0.331142}, {0.453622, 1.627799, 7.240683}},       // 18 Ar
-    {{0.066864, 0.581618, 0.351518}, {0.171145, 1.502223, 7.112950}},       // 19 K
-    {{0.101029, 0.585028, 0.313943}, {0.246128, 1.672385, 7.976159}},       // 20 Ca
-    {{0.100513, 0.593811, 0.305676}, {0.267228, 1.724253, 8.175729}},       // 21 Sc
-    {{0.097506, 0.609690, 0.292804}, {0.283225, 1.796359, 8.456329}},       // 22 Ti
-    {{0.090300, 0.632703, 0.276997}, {0.289667, 1.878967, 8.806600}},       // 23 V
-    {{0.082985, 0.656963, 0.260052}, {0.293705, 1.969969, 9.219595}},       // 24 Cr
-    {{0.076903, 0.679966, 0.243131}, {0.298331, 2.066398, 9.688290}},       // 25 Mn
-    {{0.071704, 0.701249, 0.227047}, {0.303312, 2.164869, 10.194991}},      // 26 Fe
-    {{0.067136, 0.720401, 0.212463}, {0.308422, 2.262878, 10.710705}},      // 27 Co
-    {{0.063069, 0.737154, 0.199777}, {0.313587, 2.358925, 11.202722}},      // 28 Ni
-    {{0.061338, 0.749016, 0.189646}, {0.322251, 2.454008, 11.625523}},      // 29 Cu
-    {{0.070693, 0.742086, 0.187221}, {0.357574, 2.547140, 11.712552}},      // 30 Zn
-    {{0.043401, 0.252146, 0.704453}, {0.229902, 1.339160, 4.186805}},       // 31 Ga
-    {{0.080062, 0.635755, 0.284183}, {0.350169, 2.415069, 8.327659}},       // 32 Ge
-    {{0.087616, 0.580238, 0.332146}, {0.394216, 2.342510, 7.569749}},       // 33 As
-    {{0.088834, 0.508024, 0.403142}, {0.427440, 2.174826, 6.762883}},       // 34 Se
-    {{0.086581, 0.470474, 0.442945}, {0.454928, 2.046558, 6.536368}},       // 35 Br
-    {{0.083404, 0.465929, 0.450667}, {0.480965, 1.991052, 6.666845}},       // 36 Kr
-    {{0.035501, 0.350939, 0.613560}, {0.166518, 1.370196, 5.373168}},       // 37 Rb
-    {{0.058111, 0.392495, 0.549394}, {0.240473, 1.594327, 6.018914}},       // 38 Sr
-    {{0.061570, 0.402680, 0.535750}, {0.265608, 1.614973, 6.279108}},       // 39 Y
-    {{0.062197, 0.420791, 0.517012}, {0.285777, 1.650240, 6.598333}},       // 40 Zr
-    {{0.057496, 0.440536, 0.501968}, {0.290683, 1.670133, 6.877711}},       // 41 Nb
-    {{0.048715, 0.463488, 0.487797}, {0.283333, 1.687849, 7.137071}},       // 42 Mo
-    {{0.042064, 0.485249, 0.472687}, {0.282067, 1.721869, 7.400967}},       // 43 Tc
-    {{0.038773, 0.510140, 0.451087}, {0.299368, 1.788220, 7.767444}},       // 44 Ru
-    {{0.038955, 0.535236, 0.425809}, {0.324788, 1.876624, 8.226207}},       // 45 Rh
-    {{0.038881, 0.557314, 0.403805}, {0.346385, 1.959529, 8.652747}},       // 46 Pd
-    {{0.037877, 0.560271, 0.401852}, {0.302020, 1.981014, 8.703744}},       // 47 Ag
-    {{0.045323, 0.569269, 0.385408}, {0.332213, 2.065090, 9.067425}},       // 48 Cd
-    {{0.044718, 0.540896, 0.414386}, {0.288228, 2.000065, 8.448992}},       // 49 In
-    {{0.056462, 0.552923, 0.390615}, {0.339123, 2.108831, 8.993731}},       // 50 Sn
-    {{0.065717, 0.552135, 0.382148}, {0.384700, 2.165892, 9.238165}},       // 51 Sb
-    {{0.072524, 0.546273, 0.381203}, {0.424565, 2.188889, 9.336296}},       // 52 Te
-    {{0.076872, 0.538425, 0.384703}, {0.459044, 2.186050, 9.352401}},       // 53 I
-    {{0.078896, 0.530703, 0.390401}, {0.488629, 2.165410, 9.332222}},       // 54 Xe
-    {{0.026123, 0.349586, 0.624291}, {0.161462, 1.347458, 5.830988}},       // 55 Cs
-    {{0.048482, 0.418755, 0.532763}, {0.245385, 1.658460, 6.929156}},       // 56 Ba
-    {{0.050657, 0.445033, 0.504310}, {0.260046, 1.756368, 7.364939}},       // 57 La
-    {{0.049678, 0.465652, 0.484670}, {0.262342, 1.836461, 7.672782}},       // 58 Ce
-    {{0.048660, 0.481510, 0.469830}, {0.265136, 1.901500, 7.928131}},       // 59 Pr
-    {{0.046435, 0.491417, 0.462148}, {0.263630, 1.946760, 8.059831}},       // 60 Nd
-    {{0.044555, 0.500455, 0.454990}, {0.262739, 1.992561, 8.187217}},       // 61 Pm
-    {{0.042919, 0.508398, 0.448683}, {0.262244, 2.037654, 8.303312}},       // 62 Sm
-    {{0.041483, 0.515171, 0.443346}, {0.262064, 2.081511, 8.404723}},       // 63 Eu
-    {{0.040189, 0.520672, 0.439139}, {0.262062, 2.123511, 8.487288}},       // 64 Gd
-    {{0.039023, 0.524918, 0.436059}, {0.262229, 2.163559, 8.550267}},       // 65 Tb
-    {{0.037953, 0.527885, 0.434162}, {0.262493, 2.201387, 8.592181}},       // 66 Dy
-    {{0.036973, 0.529599, 0.433428}, {0.262859, 2.236966, 8.613363}},       // 67 Ho
-    {{0.036061, 0.530053, 0.433886}, {0.263282, 2.270138, 8.613778}},       // 68 Er
-    {{0.035219, 0.529286, 0.435495}, {0.263789, 2.300950, 8.595025}},       // 69 Tm
-    {{0.039879, 0.538137, 0.421984}, {0.287388, 2.387333, 8.889780}},       // 70 Yb
-    {{0.044042, 0.527262, 0.428696}, {0.314608, 2.400067, 8.838363}},       // 71 Lu
-    {{0.046341, 0.513304, 0.440355}, {0.338320, 2.384377, 8.720544}},       // 72 Hf
-    {{0.046772, 0.497385, 0.455843}, {0.354006, 2.344679, 8.556609}},       // 73 Ta
-    {{0.041393, 0.480223, 0.478384}, {0.350715, 2.255570, 8.303468}},       // 74 W
-    {{0.036907, 0.472181, 0.490912}, {0.353997, 2.199549, 8.212812}},       // 75 Re
-    {{0.034963, 0.475762, 0.489275}, {0.376670, 2.196776, 8.334714}},       // 76 Os
-    {{0.034104, 0.479708, 0.486188}, {0.393042, 2.204669, 8.470239}},       // 77 Ir
-    {{0.033163, 0.485001, 0.481836}, {0.408218, 2.218152, 8.618409}},       // 78 Pt
-    {{0.030290, 0.475643, 0.494067}, {0.351971, 2.172894, 8.492543}},       // 79 Au
-    {{0.033711, 0.476928, 0.489361}, {0.365296, 2.203440, 8.634686}},       // 80 Hg
-    {{0.033153, 0.456078, 0.510769}, {0.318536, 2.138106, 8.341804}},       // 81 Tl
-    {{0.040002, 0.460516, 0.499482}, {0.355922, 2.199896, 8.584103}},       // 82 Pb
-    {{0.046213, 0.458100, 0.495687}, {0.394814, 2.233992, 8.708281}},       // 83 Bi
-    {{0.051460, 0.451976, 0.496564}, {0.431089, 2.245817, 8.761687}},       // 84 Po
-    {{0.055542, 0.443926, 0.500532}, {0.463783, 2.238715, 8.771606}},       // 85 At
-    {{0.058326, 0.435257, 0.506417}, {0.492602, 2.215939, 8.756902}},       // 86 Rn
-    {{0.018315, 0.281828, 0.699857}, {0.167045, 1.379685, 6.299713}},       // 87 Fr
-    {{0.036688, 0.347048, 0.616264}, {0.261453, 1.733579, 7.295005}},       // 88 Ra
-    {{0.039057, 0.366922, 0.594021}, {0.279401, 1.808935, 7.637829}},       // 89 Ac
-    {{0.036115, 0.377643, 0.586242}, {0.271733, 1.826633, 7.770591}},       // 90 Th
-    {{0.031712, 0.381518, 0.586770}, {0.258098, 1.813697, 7.777773}},       // 91 Pa
-    {{0.028170, 0.386771, 0.585059}, {0.246396, 1.815004, 7.809271}},       // 92 U
+    {{1.0, 0.0, 0.0}, {1.0, 1.0, 1.0}},                                 // 0 (unused)
+    {{0.923031, 0.069000, 0.007969}, {0.343701, 2.003079, 2.003905}},   // 1 H
+    {{0.078383, 0.469505, 0.452112}, {0.566590, 0.566592, 2.258903}},   // 2 He
+    {{0.374983, 0.042946, 0.582071}, {0.195688, 2.168248, 2.168258}},   // 3 Li
+    {{0.442053, 0.345043, 0.212904}, {0.324879, 2.502640, 2.502649}},   // 4 Be
+    {{0.227362, 0.467792, 0.304846}, {0.275253, 1.023457, 3.994941}},   // 5 B
+    {{0.217905, 0.609817, 0.172278}, {0.339027, 1.384139, 6.278045}},   // 6 C
+    {{0.193833, 0.677015, 0.129152}, {0.391506, 1.611870, 7.717364}},   // 7 N
+    {{0.179535, 0.727832, 0.092633}, {0.448370, 1.872077, 9.373744}},   // 8 O
+    {{0.170285, 0.775889, 0.053826}, {0.507612, 2.163394, 13.719936}},  // 9 F
+    {{0.160706, 0.812947, 0.026347}, {0.563846, 2.440280, 27.951665}},  // 10 Ne
+    {{0.106477, 0.796438, 0.097085}, {0.191465, 2.204314, 9.699000}},   // 11 Na
+    {{0.155762, 0.713064, 0.131174}, {0.288656, 2.346049, 7.993277}},   // 12 Mg
+    {{0.100822, 0.247325, 0.651853}, {0.223568, 0.929550, 3.612438}},   // 13 Al
+    {{0.121569, 0.311861, 0.566570}, {0.288591, 1.134236, 4.173425}},   // 14 Si
+    {{0.129718, 0.389909, 0.480373}, {0.342912, 1.323511, 4.895331}},   // 15 P
+    {{0.126698, 0.462053, 0.411249}, {0.385382, 1.456400, 5.733888}},   // 16 S
+    {{0.117712, 0.517140, 0.365148}, {0.419820, 1.543774, 6.529046}},   // 17 Cl
+    {{0.109245, 0.559613, 0.331142}, {0.453622, 1.627799, 7.240683}},   // 18 Ar
+    {{0.066864, 0.581618, 0.351518}, {0.171145, 1.502223, 7.112950}},   // 19 K
+    {{0.101029, 0.585028, 0.313943}, {0.246128, 1.672385, 7.976159}},   // 20 Ca
+    {{0.100513, 0.593811, 0.305676}, {0.267228, 1.724253, 8.175729}},   // 21 Sc
+    {{0.097506, 0.609690, 0.292804}, {0.283225, 1.796359, 8.456329}},   // 22 Ti
+    {{0.090300, 0.632703, 0.276997}, {0.289667, 1.878967, 8.806600}},   // 23 V
+    {{0.082985, 0.656963, 0.260052}, {0.293705, 1.969969, 9.219595}},   // 24 Cr
+    {{0.076903, 0.679966, 0.243131}, {0.298331, 2.066398, 9.688290}},   // 25 Mn
+    {{0.071704, 0.701249, 0.227047}, {0.303312, 2.164869, 10.194991}},  // 26 Fe
+    {{0.067136, 0.720401, 0.212463}, {0.308422, 2.262878, 10.710705}},  // 27 Co
+    {{0.063069, 0.737154, 0.199777}, {0.313587, 2.358925, 11.202722}},  // 28 Ni
+    {{0.061338, 0.749016, 0.189646}, {0.322251, 2.454008, 11.625523}},  // 29 Cu
+    {{0.070693, 0.742086, 0.187221}, {0.357574, 2.547140, 11.712552}},  // 30 Zn
+    {{0.043401, 0.252146, 0.704453}, {0.229902, 1.339160, 4.186805}},   // 31 Ga
+    {{0.080062, 0.635755, 0.284183}, {0.350169, 2.415069, 8.327659}},   // 32 Ge
+    {{0.087616, 0.580238, 0.332146}, {0.394216, 2.342510, 7.569749}},   // 33 As
+    {{0.088834, 0.508024, 0.403142}, {0.427440, 2.174826, 6.762883}},   // 34 Se
+    {{0.086581, 0.470474, 0.442945}, {0.454928, 2.046558, 6.536368}},   // 35 Br
+    {{0.083404, 0.465929, 0.450667}, {0.480965, 1.991052, 6.666845}},   // 36 Kr
+    {{0.035501, 0.350939, 0.613560}, {0.166518, 1.370196, 5.373168}},   // 37 Rb
+    {{0.058111, 0.392495, 0.549394}, {0.240473, 1.594327, 6.018914}},   // 38 Sr
+    {{0.061570, 0.402680, 0.535750}, {0.265608, 1.614973, 6.279108}},   // 39 Y
+    {{0.062197, 0.420791, 0.517012}, {0.285777, 1.650240, 6.598333}},   // 40 Zr
+    {{0.057496, 0.440536, 0.501968}, {0.290683, 1.670133, 6.877711}},   // 41 Nb
+    {{0.048715, 0.463488, 0.487797}, {0.283333, 1.687849, 7.137071}},   // 42 Mo
+    {{0.042064, 0.485249, 0.472687}, {0.282067, 1.721869, 7.400967}},   // 43 Tc
+    {{0.038773, 0.510140, 0.451087}, {0.299368, 1.788220, 7.767444}},   // 44 Ru
+    {{0.038955, 0.535236, 0.425809}, {0.324788, 1.876624, 8.226207}},   // 45 Rh
+    {{0.038881, 0.557314, 0.403805}, {0.346385, 1.959529, 8.652747}},   // 46 Pd
+    {{0.037877, 0.560271, 0.401852}, {0.302020, 1.981014, 8.703744}},   // 47 Ag
+    {{0.045323, 0.569269, 0.385408}, {0.332213, 2.065090, 9.067425}},   // 48 Cd
+    {{0.044718, 0.540896, 0.414386}, {0.288228, 2.000065, 8.448992}},   // 49 In
+    {{0.056462, 0.552923, 0.390615}, {0.339123, 2.108831, 8.993731}},   // 50 Sn
+    {{0.065717, 0.552135, 0.382148}, {0.384700, 2.165892, 9.238165}},   // 51 Sb
+    {{0.072524, 0.546273, 0.381203}, {0.424565, 2.188889, 9.336296}},   // 52 Te
+    {{0.076872, 0.538425, 0.384703}, {0.459044, 2.186050, 9.352401}},   // 53 I
+    {{0.078896, 0.530703, 0.390401}, {0.488629, 2.165410, 9.332222}},   // 54 Xe
+    {{0.026123, 0.349586, 0.624291}, {0.161462, 1.347458, 5.830988}},   // 55 Cs
+    {{0.048482, 0.418755, 0.532763}, {0.245385, 1.658460, 6.929156}},   // 56 Ba
+    {{0.050657, 0.445033, 0.504310}, {0.260046, 1.756368, 7.364939}},   // 57 La
+    {{0.049678, 0.465652, 0.484670}, {0.262342, 1.836461, 7.672782}},   // 58 Ce
+    {{0.048660, 0.481510, 0.469830}, {0.265136, 1.901500, 7.928131}},   // 59 Pr
+    {{0.046435, 0.491417, 0.462148}, {0.263630, 1.946760, 8.059831}},   // 60 Nd
+    {{0.044555, 0.500455, 0.454990}, {0.262739, 1.992561, 8.187217}},   // 61 Pm
+    {{0.042919, 0.508398, 0.448683}, {0.262244, 2.037654, 8.303312}},   // 62 Sm
+    {{0.041483, 0.515171, 0.443346}, {0.262064, 2.081511, 8.404723}},   // 63 Eu
+    {{0.040189, 0.520672, 0.439139}, {0.262062, 2.123511, 8.487288}},   // 64 Gd
+    {{0.039023, 0.524918, 0.436059}, {0.262229, 2.163559, 8.550267}},   // 65 Tb
+    {{0.037953, 0.527885, 0.434162}, {0.262493, 2.201387, 8.592181}},   // 66 Dy
+    {{0.036973, 0.529599, 0.433428}, {0.262859, 2.236966, 8.613363}},   // 67 Ho
+    {{0.036061, 0.530053, 0.433886}, {0.263282, 2.270138, 8.613778}},   // 68 Er
+    {{0.035219, 0.529286, 0.435495}, {0.263789, 2.300950, 8.595025}},   // 69 Tm
+    {{0.039879, 0.538137, 0.421984}, {0.287388, 2.387333, 8.889780}},   // 70 Yb
+    {{0.044042, 0.527262, 0.428696}, {0.314608, 2.400067, 8.838363}},   // 71 Lu
+    {{0.046341, 0.513304, 0.440355}, {0.338320, 2.384377, 8.720544}},   // 72 Hf
+    {{0.046772, 0.497385, 0.455843}, {0.354006, 2.344679, 8.556609}},   // 73 Ta
+    {{0.041393, 0.480223, 0.478384}, {0.350715, 2.255570, 8.303468}},   // 74 W
+    {{0.036907, 0.472181, 0.490912}, {0.353997, 2.199549, 8.212812}},   // 75 Re
+    {{0.034963, 0.475762, 0.489275}, {0.376670, 2.196776, 8.334714}},   // 76 Os
+    {{0.034104, 0.479708, 0.486188}, {0.393042, 2.204669, 8.470239}},   // 77 Ir
+    {{0.033163, 0.485001, 0.481836}, {0.408218, 2.218152, 8.618409}},   // 78 Pt
+    {{0.030290, 0.475643, 0.494067}, {0.351971, 2.172894, 8.492543}},   // 79 Au
+    {{0.033711, 0.476928, 0.489361}, {0.365296, 2.203440, 8.634686}},   // 80 Hg
+    {{0.033153, 0.456078, 0.510769}, {0.318536, 2.138106, 8.341804}},   // 81 Tl
+    {{0.040002, 0.460516, 0.499482}, {0.355922, 2.199896, 8.584103}},   // 82 Pb
+    {{0.046213, 0.458100, 0.495687}, {0.394814, 2.233992, 8.708281}},   // 83 Bi
+    {{0.051460, 0.451976, 0.496564}, {0.431089, 2.245817, 8.761687}},   // 84 Po
+    {{0.055542, 0.443926, 0.500532}, {0.463783, 2.238715, 8.771606}},   // 85 At
+    {{0.058326, 0.435257, 0.506417}, {0.492602, 2.215939, 8.756902}},   // 86 Rn
+    {{0.018315, 0.281828, 0.699857}, {0.167045, 1.379685, 6.299713}},   // 87 Fr
+    {{0.036688, 0.347048, 0.616264}, {0.261453, 1.733579, 7.295005}},   // 88 Ra
+    {{0.039057, 0.366922, 0.594021}, {0.279401, 1.808935, 7.637829}},   // 89 Ac
+    {{0.036115, 0.377643, 0.586242}, {0.271733, 1.826633, 7.770591}},   // 90 Th
+    {{0.031712, 0.381518, 0.586770}, {0.258098, 1.813697, 7.777773}},   // 91 Pa
+    {{0.028170, 0.386771, 0.585059}, {0.246396, 1.815004, 7.809271}},   // 92 U
 };
 
 std::string lower_trim_rel(const std::string& s) {
   std::string out;
   for (unsigned char c : s) {
-    if (!std::isspace(c)) out.push_back(static_cast<char>(std::tolower(c)));
+    if (!std::isspace(c))
+      out.push_back(static_cast<char>(std::tolower(c)));
   }
   return out;
 }
@@ -159,13 +160,15 @@ ComplexSlogdetResult complex_slogdet_and_inv(std::size_t n,
     const double av = std::abs(v);
     if (!(av > 0.0) || !std::isfinite(av)) {
       res.singular = true;
-      if (A_inv_out != nullptr) A_inv_out[0] = {0.0, 0.0};
+      if (A_inv_out != nullptr)
+        A_inv_out[0] = {0.0, 0.0};
       return res;
     }
     res.phase = std::arg(v);
     res.phase_unit = v / av;
     res.logabs = std::log(av);
-    if (A_inv_out != nullptr) A_inv_out[0] = cdouble(1.0, 0.0) / v;
+    if (A_inv_out != nullptr)
+      A_inv_out[0] = cdouble(1.0, 0.0) / v;
     return res;
   }
 
@@ -173,7 +176,8 @@ ComplexSlogdetResult complex_slogdet_and_inv(std::size_t n,
   cdouble* lu = arena.alloc<cdouble>(n * n);
   std::memcpy(lu, A_in, n * n * sizeof(cdouble));
   std::size_t* piv = arena.alloc<std::size_t>(n);
-  for (std::size_t i = 0; i < n; ++i) piv[i] = i;
+  for (std::size_t i = 0; i < n; ++i)
+    piv[i] = i;
 
   int sign_perm = 1;
   for (std::size_t k = 0; k < n; ++k) {
@@ -189,7 +193,8 @@ ComplexSlogdetResult complex_slogdet_and_inv(std::size_t n,
     if (!(best_abs > 1e-300) || !std::isfinite(best_abs)) {
       res.singular = true;
       if (A_inv_out != nullptr) {
-        for (std::size_t m = 0; m < n * n; ++m) A_inv_out[m] = {0.0, 0.0};
+        for (std::size_t m = 0; m < n * n; ++m)
+          A_inv_out[m] = {0.0, 0.0};
       }
       return res;
     }
@@ -219,13 +224,15 @@ ComplexSlogdetResult complex_slogdet_and_inv(std::size_t n,
     unit_prod *= (diag / ad);
   }
   const double un = std::abs(unit_prod);
-  if (un > 0.0) unit_prod /= un;
+  if (un > 0.0)
+    unit_prod /= un;
   res.phase_unit = unit_prod;
   res.phase = std::arg(unit_prod);
   res.logabs = logabs;
 
   if (A_inv_out != nullptr) {
-    for (std::size_t m = 0; m < n * n; ++m) A_inv_out[m] = {0.0, 0.0};
+    for (std::size_t m = 0; m < n * n; ++m)
+      A_inv_out[m] = {0.0, 0.0};
     for (std::size_t i = 0; i < n; ++i) {
       A_inv_out[i * n + piv[i]] = {1.0, 0.0};
     }
@@ -233,7 +240,8 @@ ComplexSlogdetResult complex_slogdet_and_inv(std::size_t n,
     for (std::size_t i = 1; i < n; ++i) {
       for (std::size_t k = 0; k < i; ++k) {
         const cdouble l_ik = lu[i * n + k];
-        if (l_ik == cdouble(0.0, 0.0)) continue;
+        if (l_ik == cdouble(0.0, 0.0))
+          continue;
         for (std::size_t col = 0; col < n; ++col) {
           A_inv_out[i * n + col] -= l_ik * A_inv_out[k * n + col];
         }
@@ -245,7 +253,8 @@ ComplexSlogdetResult complex_slogdet_and_inv(std::size_t n,
       const cdouble inv_u = cdouble(1.0, 0.0) / lu[i * n + i];
       for (std::size_t k = i + 1; k < n; ++k) {
         const cdouble u_ik = lu[i * n + k];
-        if (u_ik == cdouble(0.0, 0.0)) continue;
+        if (u_ik == cdouble(0.0, 0.0))
+          continue;
         for (std::size_t col = 0; col < n; ++col) {
           A_inv_out[i * n + col] -= u_ik * A_inv_out[k * n + col];
         }
@@ -282,15 +291,15 @@ PsiVal compute_spinor_det_weights_and_inv(std::size_t k_det,
   ComplexSlogdetResult* sd = arena.alloc<ComplexSlogdetResult>(k_det);
   double max_la = -std::numeric_limits<double>::infinity();
   for (std::size_t k = 0; k < k_det; ++k) {
-    sd[k] = complex_slogdet_and_inv(
-        n_el, A_all + k * n_el * n_el,
-        (inv_A_all_out != nullptr) ? (inv_A_all_out + k * n_el * n_el) : nullptr, arena);
+    sd[k] = complex_slogdet_and_inv(n_el, A_all + k * n_el * n_el,
+                                    (inv_A_all_out != nullptr) ? (inv_A_all_out + k * n_el * n_el) : nullptr, arena);
     if (!sd[k].singular && std::isfinite(sd[k].logabs) && sd[k].logabs > max_la) {
       max_la = sd[k].logabs;
     }
   }
   if (!std::isfinite(max_la)) {
-    for (std::size_t k = 0; k < k_det; ++k) alpha_k_out[k] = {0.0, 0.0};
+    for (std::size_t k = 0; k < k_det; ++k)
+      alpha_k_out[k] = {0.0, 0.0};
     return PsiVal{0.0, -std::numeric_limits<double>::infinity(), true};
   }
 
@@ -304,7 +313,8 @@ PsiVal compute_spinor_det_weights_and_inv(std::size_t k_det,
         core::ArenaScope sub(arena);
         cdouble* a_reg = arena.alloc<cdouble>(n_el * n_el);
         std::memcpy(a_reg, A_all + k * n_el * n_el, n_el * n_el * sizeof(cdouble));
-        for (std::size_t d = 0; d < n_el; ++d) a_reg[d * n_el + d] += cdouble(1e-12, 0.0);
+        for (std::size_t d = 0; d < n_el; ++d)
+          a_reg[d * n_el + d] += cdouble(1e-12, 0.0);
         complex_slogdet_and_inv(n_el, a_reg, inv_A_all_out + k * n_el * n_el, arena);
       }
     } else {
@@ -314,7 +324,8 @@ PsiVal compute_spinor_det_weights_and_inv(std::size_t k_det,
   }
   const double abs_sum = std::abs(sum_scaled);
   if (!(abs_sum > 0.0) || !std::isfinite(abs_sum)) {
-    for (std::size_t k = 0; k < k_det; ++k) alpha_k_out[k] = {0.0, 0.0};
+    for (std::size_t k = 0; k < k_det; ++k)
+      alpha_k_out[k] = {0.0, 0.0};
     return PsiVal{0.0, -std::numeric_limits<double>::infinity(), true};
   }
   const cdouble inv_sum = cdouble(1.0, 0.0) / sum_scaled;
@@ -349,10 +360,14 @@ RelativisticHamiltonianKind parse_relativistic_hamiltonian(const std::string& na
 
 const char* relativistic_hamiltonian_name(RelativisticHamiltonianKind k) noexcept {
   switch (k) {
-    case RelativisticHamiltonianKind::kNone: return "none";
-    case RelativisticHamiltonianKind::kZora: return "zora";
-    case RelativisticHamiltonianKind::kZoraSo: return "zora_so";
-    case RelativisticHamiltonianKind::kSoEcp: return "so_ecp";
+    case RelativisticHamiltonianKind::kNone:
+      return "none";
+    case RelativisticHamiltonianKind::kZora:
+      return "zora";
+    case RelativisticHamiltonianKind::kZoraSo:
+      return "zora_so";
+    case RelativisticHamiltonianKind::kSoEcp:
+      return "so_ecp";
   }
   return "none";
 }
@@ -376,25 +391,33 @@ ZoraPotentialKind parse_zora_potential(const std::string& name) {
 
 const char* zora_potential_name(ZoraPotentialKind k) noexcept {
   switch (k) {
-    case ZoraPotentialKind::kNuclear: return "nuclear";
-    case ZoraPotentialKind::kScreened: return "screened";
-    case ZoraPotentialKind::kAtomicMapa: return "atomic";
-    case ZoraPotentialKind::kAtomicSapa: return "atomic_sapa";
+    case ZoraPotentialKind::kNuclear:
+      return "nuclear";
+    case ZoraPotentialKind::kScreened:
+      return "screened";
+    case ZoraPotentialKind::kAtomicMapa:
+      return "atomic";
+    case ZoraPotentialKind::kAtomicSapa:
+      return "atomic_sapa";
   }
   return "nuclear";
 }
 
 SoScreeningKind parse_so_screening(const std::string& name) {
   const std::string k = lower_trim_rel(name);
-  if (k.empty() || k == "none") return SoScreeningKind::kNone;
-  if (k == "boettger" || k == "snso") return SoScreeningKind::kBoettger;
+  if (k.empty() || k == "none")
+    return SoScreeningKind::kNone;
+  if (k == "boettger" || k == "snso")
+    return SoScreeningKind::kBoettger;
   throw std::invalid_argument("Unknown spin-orbit screening mode: '" + name + "'");
 }
 
 const char* so_screening_name(SoScreeningKind k) noexcept {
   switch (k) {
-    case SoScreeningKind::kNone: return "none";
-    case SoScreeningKind::kBoettger: return "boettger";
+    case SoScreeningKind::kNone:
+      return "none";
+    case SoScreeningKind::kBoettger:
+      return "boettger";
   }
   return "none";
 }
@@ -445,13 +468,15 @@ AtomicYukawaAtomParams lookup_atomic_yukawa_params(double charge) noexcept {
 // 2. ZoraEvaluator & Scaled ZORA
 // =============================================================================
 
-ZoraEvaluator::ZoraEvaluator(const SystemSpec& sys, const ZoraOptions& opts)
-    : active_(true), sys_(sys), opts_(opts) {
+ZoraEvaluator::ZoraEvaluator(const SystemSpec& sys, const ZoraOptions& opts) : active_(true), sys_(sys), opts_(opts) {
   if (!(opts_.speed_of_light > 0.0)) {
     throw std::invalid_argument("ZoraEvaluator: speed_of_light must be positive");
   }
   if (opts_.mapa_smooth_p < 1.0) {
     throw std::invalid_argument("ZoraEvaluator: mapa_smooth_p must be >= 1.0");
+  }
+  if (opts_.marginalize_spins && opts_.marginal_spin_max_electrons > kMaxMarginalSpinElectrons) {
+    throw std::invalid_argument("ZoraEvaluator: marginal_spin_max_electrons exceeds kMaxMarginalSpinElectrons (20)");
   }
   yukawa_.resize(sys_.atoms.size());
   for (std::size_t a = 0; a < sys_.atoms.size(); ++a) {
@@ -516,7 +541,8 @@ inline void eval_per_atom_zora_v_dv(const SystemSpec& sys,
     double u_max = 0.0;
     for (std::size_t a = 0; a < na; ++a) {
       const double u = std::max(-v_a_out[a], 0.0);
-      if (u > u_max) u_max = u;
+      if (u > u_max)
+        u_max = u;
     }
     if (u_max > 0.0) {
       double s_pow = 0.0;
@@ -544,15 +570,15 @@ inline void eval_per_atom_zora_v_dv(const SystemSpec& sys,
 
 void ZoraEvaluator::eval_model_potential_and_grad(core::ConstMatrixView R_ne3,
                                                   double* v_ne_out,
-                                                  double* grad_v_3ne_out) const noexcept {
+                                                  double* grad_v_3ne_out) const {
   const std::size_t ne = sys_.num_electrons();
   const std::size_t na = sys_.atoms.size();
   const core::ConstMatrixView R3(R_ne3.data(), ne, 3);
 
   std::vector<double> v_a(na), dv_a(na), dx_a(3 * na), r_a(na);
   for (std::size_t i = 0; i < ne; ++i) {
-    eval_per_atom_zora_v_dv(sys_, yukawa_, opts_.potential, opts_.mapa_smooth_p, R3.row_ptr(i),
-                            v_a.data(), dv_a.data(), dx_a.data(), r_a.data());
+    eval_per_atom_zora_v_dv(sys_, yukawa_, opts_.potential, opts_.mapa_smooth_p, R3.row_ptr(i), v_a.data(), dv_a.data(),
+                            dx_a.data(), r_a.data());
     double v_sum = 0.0;
     double gx = 0.0, gy = 0.0, gz = 0.0;
     for (std::size_t a = 0; a < na; ++a) {
@@ -562,7 +588,8 @@ void ZoraEvaluator::eval_model_potential_and_grad(core::ConstMatrixView R_ne3,
       gy += fac * dx_a[3 * a + 1];
       gz += fac * dx_a[3 * a + 2];
     }
-    if (v_ne_out != nullptr) v_ne_out[i] = v_sum;
+    if (v_ne_out != nullptr)
+      v_ne_out[i] = v_sum;
     if (grad_v_3ne_out != nullptr) {
       grad_v_3ne_out[3 * i + 0] = gx;
       grad_v_3ne_out[3 * i + 1] = gy;
@@ -571,9 +598,7 @@ void ZoraEvaluator::eval_model_potential_and_grad(core::ConstMatrixView R_ne3,
   }
 }
 
-void ZoraEvaluator::eval_k_and_grad(core::ConstMatrixView R_ne3,
-                                    double* k_ne_out,
-                                    double* grad_k_3ne_out) const noexcept {
+void ZoraEvaluator::eval_k_and_grad(core::ConstMatrixView R_ne3, double* k_ne_out, double* grad_k_3ne_out) const {
   const std::size_t ne = sys_.num_electrons();
   const double c2 = opts_.speed_of_light * opts_.speed_of_light;
   const double two_c2 = 2.0 * c2;
@@ -582,7 +607,8 @@ void ZoraEvaluator::eval_k_and_grad(core::ConstMatrixView R_ne3,
 
   for (std::size_t i = 0; i < ne; ++i) {
     const double k_i = c2 / (two_c2 - v_ne[i]);
-    if (k_ne_out != nullptr) k_ne_out[i] = k_i;
+    if (k_ne_out != nullptr)
+      k_ne_out[i] = k_i;
     if (grad_k_3ne_out != nullptr) {
       const double k2_over_c2 = (k_i * k_i) / c2;
       grad_k_3ne_out[3 * i + 0] = k2_over_c2 * gv[3 * i + 0];
@@ -594,7 +620,7 @@ void ZoraEvaluator::eval_k_and_grad(core::ConstMatrixView R_ne3,
 
 void ZoraEvaluator::eval_metric_chol_and_u(core::ConstMatrixView R_ne3,
                                            double* metric_chol_LT_out,
-                                           double* u_vec_out) const noexcept {
+                                           double* u_vec_out) const {
   const std::size_t ne = sys_.num_electrons();
   std::vector<double> k_ne(ne), gk(3 * ne);
   eval_k_and_grad(R_ne3, k_ne.data(), gk.data());
@@ -615,9 +641,9 @@ void ZoraEvaluator::eval_metric_chol_and_u(core::ConstMatrixView R_ne3,
   }
 }
 
-void ZoraEvaluator::eval_spin_orbit_field(core::ConstMatrixView R_ne3,
-                                          double* w_3ne_out) const noexcept {
-  if (w_3ne_out == nullptr) return;
+void ZoraEvaluator::eval_spin_orbit_field(core::ConstMatrixView R_ne3, double* w_3ne_out) const {
+  if (w_3ne_out == nullptr)
+    return;
   const std::size_t ne = sys_.num_electrons();
   const std::size_t na = sys_.atoms.size();
   if (opts_.so_screening == SoScreeningKind::kNone) {
@@ -631,8 +657,8 @@ void ZoraEvaluator::eval_spin_orbit_field(core::ConstMatrixView R_ne3,
   std::vector<double> v_a(na), dv_a(na), dx_a(3 * na), r_a(na);
 
   for (std::size_t i = 0; i < ne; ++i) {
-    eval_per_atom_zora_v_dv(sys_, yukawa_, opts_.potential, opts_.mapa_smooth_p, R3.row_ptr(i),
-                            v_a.data(), dv_a.data(), dx_a.data(), r_a.data());
+    eval_per_atom_zora_v_dv(sys_, yukawa_, opts_.potential, opts_.mapa_smooth_p, R3.row_ptr(i), v_a.data(), dv_a.data(),
+                            dx_a.data(), r_a.data());
     double v_sum = 0.0;
     double gx = 0.0, gy = 0.0, gz = 0.0;
     for (std::size_t a = 0; a < na; ++a) {
@@ -660,8 +686,9 @@ void ZoraEvaluator::eval_spin_orbit_field(core::ConstMatrixView R_ne3,
 
 double ZoraEvaluator::eval_scaled_zora_d_ibp(core::ConstMatrixView R_ne3,
                                              const double* grad_log_abs_3ne,
-                                             const double* grad_phase_3ne) const noexcept {
-  if (grad_log_abs_3ne == nullptr) return 0.0;
+                                             const double* grad_phase_3ne) const {
+  if (grad_log_abs_3ne == nullptr)
+    return 0.0;
   const std::size_t ne = sys_.num_electrons();
   const double c2 = opts_.speed_of_light * opts_.speed_of_light;
   std::vector<double> k_ne(ne);
@@ -728,7 +755,8 @@ ScaledZoraSummary scaled_zora_energy_linearized(const double* energy_series,
                                                 const double* d_series,
                                                 std::size_t n_steps) {
   ScaledZoraSummary out{};
-  if (n_steps == 0 || energy_series == nullptr || d_series == nullptr) return out;
+  if (n_steps == 0 || energy_series == nullptr || d_series == nullptr)
+    return out;
   double e_sum = 0.0, d_sum = 0.0;
   for (std::size_t t = 0; t < n_steps; ++t) {
     e_sum += energy_series[t];
@@ -738,13 +766,12 @@ ScaledZoraSummary scaled_zora_energy_linearized(const double* energy_series,
   out.mean_d = d_sum / static_cast<double>(n_steps);
   const double denom = 1.0 + out.mean_d;
   out.scaled_energy = out.mean_energy / denom;
-  if (n_steps < 2) return out;
+  if (n_steps < 2)
+    return out;
 
   std::vector<double> z_cur(n_steps);
   for (std::size_t t = 0; t < n_steps; ++t) {
-    z_cur[t] = ((energy_series[t] - out.mean_energy) -
-                out.scaled_energy * (d_series[t] - out.mean_d)) /
-               denom;
+    z_cur[t] = ((energy_series[t] - out.mean_energy) - out.scaled_energy * (d_series[t] - out.mean_d)) / denom;
   }
 
   double max_se = 0.0;
@@ -752,7 +779,8 @@ ScaledZoraSummary scaled_zora_energy_linearized(const double* energy_series,
   while (cur.size() >= 4) {
     const std::size_t m = cur.size();
     double mu = 0.0;
-    for (double v : cur) mu += v;
+    for (double v : cur)
+      mu += v;
     mu /= static_cast<double>(m);
     double s2 = 0.0;
     for (double v : cur) {
@@ -761,9 +789,11 @@ ScaledZoraSummary scaled_zora_energy_linearized(const double* energy_series,
     }
     s2 /= static_cast<double>(m * (m - 1));
     const double se = std::sqrt(s2);
-    if (se > max_se) max_se = se;
+    if (se > max_se)
+      max_se = se;
     const std::size_t m2 = m / 2;
-    if (m2 < 4) break;
+    if (m2 < 4)
+      break;
     std::vector<double> next(m2);
     for (std::size_t k = 0; k < m2; ++k) {
       next[k] = 0.5 * (cur[2 * k] + cur[2 * k + 1]);
@@ -773,9 +803,7 @@ ScaledZoraSummary scaled_zora_energy_linearized(const double* energy_series,
   if (max_se == 0.0 && n_steps >= 2) {
     double s2 = 0.0;
     for (std::size_t t = 0; t < n_steps; ++t) {
-      const double zt = ((energy_series[t] - out.mean_energy) -
-                         out.scaled_energy * (d_series[t] - out.mean_d)) /
-                        denom;
+      const double zt = ((energy_series[t] - out.mean_energy) - out.scaled_energy * (d_series[t] - out.mean_d)) / denom;
       s2 += zt * zt;
     }
     max_se = std::sqrt(s2 / static_cast<double>(n_steps * (n_steps - 1)));
@@ -788,9 +816,7 @@ ScaledZoraSummary scaled_zora_energy_linearized(const double* energy_series,
 // 3. Relativistic Nuclear Singularity & ZORA-Thomson Cusps
 // =============================================================================
 
-double nuclear_singularity_exponent(double charge,
-                                    double speed_of_light,
-                                    int angular_momentum) {
+double nuclear_singularity_exponent(double charge, double speed_of_light, int angular_momentum) {
   if (angular_momentum < 0) {
     throw std::invalid_argument("nuclear_singularity_exponent: angular_momentum must be >= 0");
   }
@@ -832,7 +858,8 @@ NuclearSingularitySpec NuclearSingularitySpec::build(const SystemSpec& sys,
 }
 
 double NuclearSingularitySpec::eval_log(core::ConstMatrixView R_ne3) const noexcept {
-  if (!enabled) return 0.0;
+  if (!enabled)
+    return 0.0;
   const std::size_t ne = R_ne3.size() / 3;
   const core::ConstMatrixView R3(R_ne3.data(), ne, 3);
   double acc = 0.0;
@@ -840,7 +867,8 @@ double NuclearSingularitySpec::eval_log(core::ConstMatrixView R_ne3) const noexc
     const double* ri = R3.row_ptr(i);
     for (std::size_t a = 0; a < atom_coords.size(); ++a) {
       const double s = exponents[a];
-      if (s == 0.0) continue;
+      if (s == 0.0)
+        continue;
       const double dx = ri[0] - atom_coords[a][0];
       const double dy = ri[1] - atom_coords[a][1];
       const double dz = ri[2] - atom_coords[a][2];
@@ -855,7 +883,8 @@ double NuclearSingularitySpec::eval_jet_accum(core::ConstMatrixView R_ne3,
                                               const double* metric_chol_LT,
                                               double* grad_accum_3ne,
                                               double& lap_accum) const noexcept {
-  if (!enabled) return 0.0;
+  if (!enabled)
+    return 0.0;
   const std::size_t ne = R_ne3.size() / 3;
   const core::ConstMatrixView R3(R_ne3.data(), ne, 3);
   double val = 0.0;
@@ -872,9 +901,8 @@ double NuclearSingularitySpec::eval_jet_accum(core::ConstMatrixView R_ne3,
     if (Li != nullptr) {
       for (int r = 0; r < 3; ++r) {
         for (int c = 0; c < 3; ++c) {
-          M_i[3 * r + c] = Li[3 * r + 0] * Li[3 * c + 0] +
-                           Li[3 * r + 1] * Li[3 * c + 1] +
-                           Li[3 * r + 2] * Li[3 * c + 2];
+          M_i[3 * r + c] =
+              Li[3 * r + 0] * Li[3 * c + 0] + Li[3 * r + 1] * Li[3 * c + 1] + Li[3 * r + 2] * Li[3 * c + 2];
         }
       }
       iso_m = M_i[0];
@@ -885,7 +913,8 @@ double NuclearSingularitySpec::eval_jet_accum(core::ConstMatrixView R_ne3,
 
     for (std::size_t a = 0; a < atom_coords.size(); ++a) {
       const double s = exponents[a];
-      if (s == 0.0) continue;
+      if (s == 0.0)
+        continue;
       const double rho = radii[a];
       const double dx = ri[0] - atom_coords[a][0];
       const double dy = ri[1] - atom_coords[a][1];
@@ -914,8 +943,7 @@ double NuclearSingularitySpec::eval_jet_accum(core::ConstMatrixView R_ne3,
         const double r_M_r = dx * (M_i[0] * dx + M_i[1] * dy + M_i[2] * dz) +
                              dy * (M_i[3] * dx + M_i[4] * dy + M_i[5] * dz) +
                              dz * (M_i[6] * dx + M_i[7] * dy + M_i[8] * dz);
-        const double d2_minus_d1 =
-            -(s * rho * (3.0 * r + 2.0 * rho)) / (r2 * r2 * r_plus_rho * r_plus_rho);
+        const double d2_minus_d1 = -(s * rho * (3.0 * r + 2.0 * rho)) / (r2 * r2 * r_plus_rho * r_plus_rho);
         lap += g_over_r * tr_M + d2_minus_d1 * r_M_r;
       }
     }
@@ -940,11 +968,13 @@ double NuclearSingularitySpec::eval_jet_accum(core::ConstMatrixView R_ne3,
 double NuclearSingularitySpec::eval_single_electron_delta(std::size_t /*elec_idx*/,
                                                           const double* r_new,
                                                           const double* r_old) const noexcept {
-  if (!enabled) return 0.0;
+  if (!enabled)
+    return 0.0;
   double delta = 0.0;
   for (std::size_t a = 0; a < atom_coords.size(); ++a) {
     const double s = exponents[a];
-    if (s == 0.0) continue;
+    if (s == 0.0)
+      continue;
     const double rho = radii[a];
     const double dx_n = r_new[0] - atom_coords[a][0];
     const double dy_n = r_new[1] - atom_coords[a][1];
@@ -978,10 +1008,10 @@ NuclearSingularityWavefunction::NuclearSingularityWavefunction(std::shared_ptr<W
   }
 }
 
-PsiVal NuclearSingularityWavefunction::eval_log_psi(core::ConstMatrixView R,
-                                                    core::Arena& arena) const {
+PsiVal NuclearSingularityWavefunction::eval_log_psi(core::ConstMatrixView R, core::Arena& arena) const {
   PsiVal p = base_->eval_log_psi(R, arena);
-  if (std::isfinite(p.log_abs)) p.log_abs += spec_.eval_log(R);
+  if (std::isfinite(p.log_abs))
+    p.log_abs += spec_.eval_log(R);
   return p;
 }
 
@@ -993,7 +1023,8 @@ JetEvalResult NuclearSingularityWavefunction::eval_jet(core::ConstMatrixView R,
   JetEvalResult res = base_->eval_jet(R, grad_log_abs_out, grad_phase_out, arena, metric_chol_LT);
   double lap_s = 0.0;
   const double log_s = spec_.eval_jet_accum(R, metric_chol_LT, grad_log_abs_out, lap_s);
-  if (std::isfinite(res.psi.log_abs)) res.psi.log_abs += log_s;
+  if (std::isfinite(res.psi.log_abs))
+    res.psi.log_abs += log_s;
   res.lap_log_abs += lap_s;
   return res;
 }
@@ -1004,17 +1035,23 @@ PsiVal NuclearSingularityWavefunction::eval_param_grad(core::ConstMatrixView R,
                                                        core::Arena& arena,
                                                        KfacBlockAccumulator* kfac_acc) const {
   PsiVal p = base_->eval_param_grad(R, dtheta_log_abs_out, dtheta_phase_out, arena, kfac_acc);
-  if (std::isfinite(p.log_abs)) p.log_abs += spec_.eval_log(R);
+  if (std::isfinite(p.log_abs))
+    p.log_abs += spec_.eval_log(R);
   return p;
 }
 
-std::unique_ptr<SingleElectronState> NuclearSingularityWavefunction::init_single_electron(
-    core::ConstMatrixView R, core::Arena& arena) const {
+std::unique_ptr<SingleElectronState> NuclearSingularityWavefunction::init_single_electron(core::ConstMatrixView R,
+                                                                                          core::Arena& arena) const {
   auto st = std::make_unique<SingularitySingleElectronState>();
   st->base_state = base_->init_single_electron(R, arena);
+  if (!st->base_state) {
+    throw std::logic_error(
+        "NuclearSingularityWavefunction::init_single_electron: base wavefunction returned null SingleElectronState");
+  }
   st->positions = st->base_state->positions;
   st->current_psi = st->base_state->current_psi;
-  if (std::isfinite(st->current_psi.log_abs)) st->current_psi.log_abs += spec_.eval_log(R);
+  if (std::isfinite(st->current_psi.log_abs))
+    st->current_psi.log_abs += spec_.eval_log(R);
   return st;
 }
 
@@ -1022,11 +1059,13 @@ PsiVal NuclearSingularityWavefunction::ratio_single_electron(const SingleElectro
                                                              std::size_t elec_idx,
                                                              const double* new_pos,
                                                              core::Arena& arena) const {
-  const auto& sst = static_cast<const SingularitySingleElectronState&>(state);
-  PsiVal r = base_->ratio_single_electron(*sst.base_state, elec_idx, new_pos, arena);
+  const auto* sst = dynamic_cast<const SingularitySingleElectronState*>(&state);
+  if (sst == nullptr || !sst->base_state) {
+    throw std::invalid_argument("NuclearSingularityWavefunction::ratio_single_electron: invalid SingleElectronState");
+  }
+  PsiVal r = base_->ratio_single_electron(*sst->base_state, elec_idx, new_pos, arena);
   if (std::isfinite(r.log_abs)) {
-    r.log_abs += spec_.eval_single_electron_delta(
-        elec_idx, new_pos, sst.positions.matrix_view().row_ptr(elec_idx));
+    r.log_abs += spec_.eval_single_electron_delta(elec_idx, new_pos, sst->positions.matrix_view().row_ptr(elec_idx));
   }
   return r;
 }
@@ -1035,12 +1074,15 @@ void NuclearSingularityWavefunction::accept_single_electron(SingleElectronState&
                                                             std::size_t elec_idx,
                                                             const double* new_pos,
                                                             core::Arena& arena) const {
-  auto& sst = static_cast<SingularitySingleElectronState&>(state);
-  base_->accept_single_electron(*sst.base_state, elec_idx, new_pos, arena);
-  std::memcpy(sst.positions.matrix_view().row_ptr(elec_idx), new_pos, 3 * sizeof(double));
-  sst.current_psi = sst.base_state->current_psi;
-  if (std::isfinite(sst.current_psi.log_abs)) {
-    sst.current_psi.log_abs += spec_.eval_log(sst.positions.matrix_view());
+  auto* sst = dynamic_cast<SingularitySingleElectronState*>(&state);
+  if (sst == nullptr || !sst->base_state) {
+    throw std::invalid_argument("NuclearSingularityWavefunction::accept_single_electron: invalid SingleElectronState");
+  }
+  base_->accept_single_electron(*sst->base_state, elec_idx, new_pos, arena);
+  std::memcpy(sst->positions.matrix_view().row_ptr(elec_idx), new_pos, 3 * sizeof(double));
+  sst->current_psi = sst->base_state->current_psi;
+  if (std::isfinite(sst->current_psi.log_abs)) {
+    sst->current_psi.log_abs += spec_.eval_log(sst->positions.matrix_view());
   }
 }
 
@@ -1057,61 +1099,65 @@ const std::vector<double>& NuclearSingularityWavefunction::current_spins() const
   return spinor_base_ ? spinor_base_->current_spins() : empty_spins_;
 }
 void NuclearSingularityWavefunction::set_current_spins(const double* spins, std::size_t n) {
-  if (spinor_base_) spinor_base_->set_current_spins(spins, n);
+  if (spinor_base_)
+    spinor_base_->set_current_spins(spins, n);
 }
 PsiVal NuclearSingularityWavefunction::eval_log_psi_with_spins(core::ConstMatrixView R,
                                                                const double* spins,
                                                                core::Arena& arena) const {
-  if (!spinor_base_) return eval_log_psi(R, arena);
+  if (!spinor_base_)
+    return eval_log_psi(R, arena);
   PsiVal p = spinor_base_->eval_log_psi_with_spins(R, spins, arena);
-  if (std::isfinite(p.log_abs)) p.log_abs += spec_.eval_log(R);
+  if (std::isfinite(p.log_abs))
+    p.log_abs += spec_.eval_log(R);
   return p;
 }
-JetEvalResult NuclearSingularityWavefunction::eval_jet_with_spins(
-    core::ConstMatrixView R,
-    const double* spins,
-    double* grad_log_abs_out,
-    double* grad_phase_out,
-    core::Arena& arena,
-    const double* metric_chol_LT) const {
-  if (!spinor_base_) return eval_jet(R, grad_log_abs_out, grad_phase_out, arena, metric_chol_LT);
-  JetEvalResult res = spinor_base_->eval_jet_with_spins(
-      R, spins, grad_log_abs_out, grad_phase_out, arena, metric_chol_LT);
+JetEvalResult NuclearSingularityWavefunction::eval_jet_with_spins(core::ConstMatrixView R,
+                                                                  const double* spins,
+                                                                  double* grad_log_abs_out,
+                                                                  double* grad_phase_out,
+                                                                  core::Arena& arena,
+                                                                  const double* metric_chol_LT) const {
+  if (!spinor_base_)
+    return eval_jet(R, grad_log_abs_out, grad_phase_out, arena, metric_chol_LT);
+  JetEvalResult res =
+      spinor_base_->eval_jet_with_spins(R, spins, grad_log_abs_out, grad_phase_out, arena, metric_chol_LT);
   double lap_s = 0.0;
   const double log_s = spec_.eval_jet_accum(R, metric_chol_LT, grad_log_abs_out, lap_s);
-  if (std::isfinite(res.psi.log_abs)) res.psi.log_abs += log_s;
+  if (std::isfinite(res.psi.log_abs))
+    res.psi.log_abs += log_s;
   res.lap_log_abs += lap_s;
   return res;
 }
-PsiVal NuclearSingularityWavefunction::eval_param_grad_with_spins(
-    core::ConstMatrixView R,
-    const double* spins,
-    double* dtheta_log_abs_out,
-    double* dtheta_phase_out,
-    core::Arena& arena,
-    KfacBlockAccumulator* kfac_acc) const {
+PsiVal NuclearSingularityWavefunction::eval_param_grad_with_spins(core::ConstMatrixView R,
+                                                                  const double* spins,
+                                                                  double* dtheta_log_abs_out,
+                                                                  double* dtheta_phase_out,
+                                                                  core::Arena& arena,
+                                                                  KfacBlockAccumulator* kfac_acc) const {
   if (!spinor_base_) {
     return eval_param_grad(R, dtheta_log_abs_out, dtheta_phase_out, arena, kfac_acc);
   }
-  PsiVal p = spinor_base_->eval_param_grad_with_spins(
-      R, spins, dtheta_log_abs_out, dtheta_phase_out, arena, kfac_acc);
-  if (std::isfinite(p.log_abs)) p.log_abs += spec_.eval_log(R);
+  PsiVal p = spinor_base_->eval_param_grad_with_spins(R, spins, dtheta_log_abs_out, dtheta_phase_out, arena, kfac_acc);
+  if (std::isfinite(p.log_abs))
+    p.log_abs += spec_.eval_log(R);
   return p;
 }
-void NuclearSingularityWavefunction::eval_spinor_components_primal(
-    core::ConstMatrixView R, double* comp_4_k_n_n_out, core::Arena& arena) const {
-  if (spinor_base_) spinor_base_->eval_spinor_components_primal(R, comp_4_k_n_n_out, arena);
+void NuclearSingularityWavefunction::eval_spinor_components_primal(core::ConstMatrixView R,
+                                                                   double* comp_4_k_n_n_out,
+                                                                   core::Arena& arena) const {
+  if (spinor_base_)
+    spinor_base_->eval_spinor_components_primal(R, comp_4_k_n_n_out, arena);
 }
-void NuclearSingularityWavefunction::eval_spinor_components_jet(
-    core::ConstMatrixView R,
-    const double* metric_chol_LT,
-    double* comp_4_k_n_n_out,
-    double* jac_d_4_k_n_n_out,
-    double* lap_4_k_n_n_out,
-    core::Arena& arena) const {
+void NuclearSingularityWavefunction::eval_spinor_components_jet(core::ConstMatrixView R,
+                                                                const double* metric_chol_LT,
+                                                                double* comp_4_k_n_n_out,
+                                                                double* jac_d_4_k_n_n_out,
+                                                                double* lap_4_k_n_n_out,
+                                                                core::Arena& arena) const {
   if (spinor_base_) {
-    spinor_base_->eval_spinor_components_jet(
-        R, metric_chol_LT, comp_4_k_n_n_out, jac_d_4_k_n_n_out, lap_4_k_n_n_out, arena);
+    spinor_base_->eval_spinor_components_jet(R, metric_chol_LT, comp_4_k_n_n_out, jac_d_4_k_n_n_out, lap_4_k_n_n_out,
+                                             arena);
   }
 }
 double NuclearSingularityWavefunction::eval_spinor_jastrow(core::ConstMatrixView R,
@@ -1120,15 +1166,13 @@ double NuclearSingularityWavefunction::eval_spinor_jastrow(core::ConstMatrixView
                                                            double* grad_j_3n_out,
                                                            double* lap_j_out,
                                                            core::Arena& arena) const {
-  return spinor_base_
-             ? spinor_base_->eval_spinor_jastrow(R, spins, metric_chol_LT, grad_j_3n_out, lap_j_out, arena)
-             : 0.0;
+  return spinor_base_ ? spinor_base_->eval_spinor_jastrow(R, spins, metric_chol_LT, grad_j_3n_out, lap_j_out, arena)
+                      : 0.0;
 }
-void NuclearSingularityWavefunction::eval_spin_flip_jastrow_deltas(
-    core::ConstMatrixView R,
-    const double* spins,
-    double* delta_j_ne_out,
-    double* grad_delta_j_ne_x_3n_out) const {
+void NuclearSingularityWavefunction::eval_spin_flip_jastrow_deltas(core::ConstMatrixView R,
+                                                                   const double* spins,
+                                                                   double* delta_j_ne_out,
+                                                                   double* grad_delta_j_ne_x_3n_out) const {
   if (spinor_base_) {
     spinor_base_->eval_spin_flip_jastrow_deltas(R, spins, delta_j_ne_out, grad_delta_j_ne_x_3n_out);
   }
@@ -1139,14 +1183,16 @@ double NuclearSingularityWavefunction::eval_spinor_singularity(core::ConstMatrix
                                                                double* lap_s_out) const {
   double v = 0.0;
   double lp = 0.0;
-  if (grad_s_3n_out != nullptr) std::memset(grad_s_3n_out, 0, R.size() * sizeof(double));
+  if (grad_s_3n_out != nullptr)
+    std::memset(grad_s_3n_out, 0, R.size() * sizeof(double));
   if (spinor_base_) {
     double base_lp = 0.0;
     v += spinor_base_->eval_spinor_singularity(R, metric_chol_LT, grad_s_3n_out, &base_lp);
     lp += base_lp;
   }
   v += spec_.eval_jet_accum(R, metric_chol_LT, grad_s_3n_out, lp);
-  if (lap_s_out != nullptr) *lap_s_out = lp;
+  if (lap_s_out != nullptr)
+    *lap_s_out = lp;
   return v;
 }
 
@@ -1243,8 +1289,7 @@ cdouble eval_discrete_so_from_orbital_jac(const SpinorCapableWavefunction& wf,
         const double cd = 0.5 * (1.0 - spins[i]);
         for (std::size_t m = 0; m < ne; ++m) {
           const std::size_t idx = (k * ne + i) * ne + m;
-          A_all[idx] = cdouble(cu * u_re[idx] + cd * d_re[idx],
-                               cu * u_im[idx] + cd * d_im[idx]);
+          A_all[idx] = cdouble(cu * u_re[idx] + cd * d_re[idx], cu * u_im[idx] + cd * d_im[idx]);
         }
       }
     }
@@ -1260,8 +1305,7 @@ cdouble eval_discrete_so_from_orbital_jac(const SpinorCapableWavefunction& wf,
       const double cd_f = 0.5 * (1.0 + spins[i]);
       for (std::size_t m = 0; m < ne; ++m) {
         const std::size_t idx = (k * ne + i) * ne + m;
-        A_tilde[idx] = cdouble(cu_f * u_re[idx] + cd_f * d_re[idx],
-                               cu_f * u_im[idx] + cd_f * d_im[idx]);
+        A_tilde[idx] = cdouble(cu_f * u_re[idx] + cd_f * d_re[idx], cu_f * u_im[idx] + cd_f * d_im[idx]);
         Delta[idx] = A_tilde[idx] - A_all[idx];
       }
     }
@@ -1288,7 +1332,8 @@ cdouble eval_discrete_so_from_orbital_jac(const SpinorCapableWavefunction& wf,
   // If `p_flip_n_x_3n_out != nullptr` (needed for 2e BP-SO), compute full `[f, c]` for all `f, c`;
   // otherwise we only need `f == i` (`c = 3*i + d`) for 1e ZORA-SOC!
   if (p_flip_n_x_3n_out != nullptr) {
-    for (std::size_t m = 0; m < ne * D; ++m) p_flip_n_x_3n_out[m] = {0.0, 0.0};
+    for (std::size_t m = 0; m < ne * D; ++m)
+      p_flip_n_x_3n_out[m] = {0.0, 0.0};
   }
 
   cdouble* p_diag_3n = arena.alloc_zero<cdouble>(D);
@@ -1306,7 +1351,8 @@ cdouble eval_discrete_so_from_orbital_jac(const SpinorCapableWavefunction& wf,
     cdouble g_det_c{0.0, 0.0};
     for (std::size_t k = 0; k < K; ++k) {
       const cdouble ak = alpha[k];
-      if (ak == cdouble(0.0, 0.0)) continue;
+      if (ak == cdouble(0.0, 0.0))
+        continue;
       const cdouble* inv_k = inv_A + k * ne * ne;
 
       for (std::size_t j = 0; j < ne; ++j) {
@@ -1314,8 +1360,7 @@ cdouble eval_discrete_so_from_orbital_jac(const SpinorCapableWavefunction& wf,
         const double cd = 0.5 * (1.0 - spins[j]);
         for (std::size_t n = 0; n < ne; ++n) {
           const std::size_t idx = (k * ne + j) * ne + n;
-          dA_mat[j * ne + n] = cdouble(cu * du_re[idx] + cd * dd_re[idx],
-                                       cu * du_im[idx] + cd * dd_im[idx]);
+          dA_mat[j * ne + n] = cdouble(cu * du_re[idx] + cd * dd_re[idx], cu * du_im[idx] + cd * dd_im[idx]);
         }
       }
       // B_mat = inv_k * dA_mat, g_kc = Tr(B_mat)
@@ -1352,8 +1397,10 @@ cdouble eval_discrete_so_from_orbital_jac(const SpinorCapableWavefunction& wf,
           t3 += Delta[(k * ne + f) * ne + m] * bw;
         }
         const cdouble contrib = ak * (r_ki[k * ne + f] * g_kc + t2 - t3);
-        if (f == e_c) p_diag_3n[c] += contrib;
-        if (p_flip_n_x_3n_out != nullptr) p_flip_n_x_3n_out[f * D + c] += contrib;
+        if (f == e_c)
+          p_diag_3n[c] += contrib;
+        if (p_flip_n_x_3n_out != nullptr)
+          p_flip_n_x_3n_out[f * D + c] += contrib;
       }
     }
     g_tot[c] = g_det_c + cdouble(ds_dx_3n[c], 0.0);
@@ -1361,13 +1408,13 @@ cdouble eval_discrete_so_from_orbital_jac(const SpinorCapableWavefunction& wf,
 
   for (std::size_t f = 0; f < ne; ++f) {
     cdouble rho_f{0.0, 0.0};
-    for (std::size_t k = 0; k < K; ++k) rho_f += alpha[k] * r_ki[k * ne + f];
+    for (std::size_t k = 0; k < K; ++k)
+      rho_f += alpha[k] * r_ki[k * ne + f];
     const double exp_dj = std::exp(dj[f]);
     if (p_flip_n_x_3n_out != nullptr) {
       for (std::size_t c = 0; c < D; ++c) {
         p_flip_n_x_3n_out[f * D + c] =
-            exp_dj * (p_flip_n_x_3n_out[f * D + c] +
-                      rho_f * cdouble(ds_dx_3n[c] + gdj[f * D + c], 0.0));
+            exp_dj * (p_flip_n_x_3n_out[f * D + c] + rho_f * cdouble(ds_dx_3n[c] + gdj[f * D + c], 0.0));
       }
     }
     for (int d = 0; d < 3; ++d) {
@@ -1443,7 +1490,8 @@ cdouble eval_continuous_so_from_orbital_jac(const SpinorCapableWavefunction& wf,
       psi_s[i] += alpha[k] * s;
     }
   }
-  if (psi_s_ne_out != nullptr) std::memcpy(psi_s_ne_out, psi_s, ne * sizeof(cdouble));
+  if (psi_s_ne_out != nullptr)
+    std::memcpy(psi_s_ne_out, psi_s, ne * sizeof(cdouble));
 
   cdouble* g_tot = arena.alloc_zero<cdouble>(D);
   cdouble* mixed_3n = arena.alloc_zero<cdouble>(D);
@@ -1465,7 +1513,8 @@ cdouble eval_continuous_so_from_orbital_jac(const SpinorCapableWavefunction& wf,
       cdouble sum_ak_d2{0.0, 0.0};
       for (std::size_t k = 0; k < K; ++k) {
         const cdouble ak = alpha[k];
-        if (ak == cdouble(0.0, 0.0)) continue;
+        if (ak == cdouble(0.0, 0.0))
+          continue;
         const cdouble* inv_k = inv_A + k * ne * ne;
         for (std::size_t j = 0; j < ne; ++j) {
           const cdouble ep_j = std::polar(1.0, spins[j]);
@@ -1481,7 +1530,8 @@ cdouble eval_continuous_so_from_orbital_jac(const SpinorCapableWavefunction& wf,
         for (std::size_t m = 0; m < ne; ++m) {
           for (std::size_t n = 0; n < ne; ++n) {
             cdouble acc{0.0, 0.0};
-            for (std::size_t j = 0; j < ne; ++j) acc += inv_k[m * ne + j] * dA_mat[j * ne + n];
+            for (std::size_t j = 0; j < ne; ++j)
+              acc += inv_k[m * ne + j] * dA_mat[j * ne + n];
             B_mat[m * ne + n] = acc;
           }
           g_kc += B_mat[m * ne + m];
@@ -1497,7 +1547,8 @@ cdouble eval_continuous_so_from_orbital_jac(const SpinorCapableWavefunction& wf,
           const cdouble dd(dd_re[idx], dd_im[idx]);
           const cdouble ds_da = cdouble(0.0, 1.0) * (ep * du - em * dd);
           cdouble bw{0.0, 0.0};
-          for (std::size_t n = 0; n < ne; ++n) bw += B_mat[m * ne + n] * inv_k[n * ne + i];
+          for (std::size_t n = 0; n < ne; ++n)
+            bw += B_mat[m * ne + n] * inv_k[n * ne + i];
           d2 += ds_da * inv_k[m * ne + i] - dA_ds[idx] * bw;
         }
         sum_ak_d2 += ak * d2;
@@ -1506,7 +1557,8 @@ cdouble eval_continuous_so_from_orbital_jac(const SpinorCapableWavefunction& wf,
       mixed_3n[c] = sum_ak_gks_gkc - psi_s[i] * g_det_c + sum_ak_d2;
     }
   }
-  if (g_3n_out != nullptr) std::memcpy(g_3n_out, g_tot, D * sizeof(cdouble));
+  if (g_3n_out != nullptr)
+    std::memcpy(g_3n_out, g_tot, D * sizeof(cdouble));
 
   cdouble so_sum{0.0, 0.0};
   for (std::size_t i = 0; i < ne; ++i) {
@@ -1574,16 +1626,15 @@ std::complex<double> eval_zora_so_walker_energy(const SpinorCapableWavefunction&
       const double inv_sq = 1.0 / std::sqrt(std::max(k_ne[c / 3], 1e-300));
       const double* src = jac_y + c * 4 * knn;
       double* dst = d_comp_dx + c * 4 * knn;
-      for (std::size_t m = 0; m < 4 * knn; ++m) dst[m] = src[m] * inv_sq;
+      for (std::size_t m = 0; m < 4 * knn; ++m)
+        dst[m] = src[m] * inv_sq;
     }
 
     double* gs_y = arena.alloc_zero<double>(D);
     double laps_y = 0.0;
     const double sing_val = wf.eval_spinor_singularity(R_ne3, chol_LT, gs_y, &laps_y);
 
-    auto eval_single_spin_from_comp = [&](const double* s_vec,
-                                          double& log_prob_out,
-                                          PsiVal& pval_out,
+    auto eval_single_spin_from_comp = [&](const double* s_vec, double& log_prob_out, PsiVal& pval_out,
                                           cdouble* g_euclid_out) -> cdouble {
       core::ArenaScope sub(arena);
       double* gj_y = arena.alloc_zero<double>(D);
@@ -1613,15 +1664,13 @@ std::complex<double> eval_zora_so_walker_energy(const SpinorCapableWavefunction&
 
       for (std::size_t k = 0; k < K; ++k) {
         for (std::size_t i = 0; i < ne; ++i) {
-          const cdouble cu = wf.is_continuous_spin() ? std::polar(1.0, s_vec[i])
-                                                     : cdouble(0.5 * (1.0 + s_vec[i]), 0.0);
-          const cdouble cd = wf.is_continuous_spin() ? std::polar(1.0, -s_vec[i])
-                                                     : cdouble(0.5 * (1.0 - s_vec[i]), 0.0);
+          const cdouble cu = wf.is_continuous_spin() ? std::polar(1.0, s_vec[i]) : cdouble(0.5 * (1.0 + s_vec[i]), 0.0);
+          const cdouble cd =
+              wf.is_continuous_spin() ? std::polar(1.0, -s_vec[i]) : cdouble(0.5 * (1.0 - s_vec[i]), 0.0);
           for (std::size_t m = 0; m < ne; ++m) {
             const std::size_t idx = (k * ne + i) * ne + m;
             A_all[idx] = cu * cdouble(u_re[idx], u_im[idx]) + cd * cdouble(d_re[idx], d_im[idx]);
-            lapA_y[idx] =
-                cu * cdouble(lu_re[idx], lu_im[idx]) + cd * cdouble(ld_re[idx], ld_im[idx]);
+            lapA_y[idx] = cu * cdouble(lu_re[idx], lu_im[idx]) + cd * cdouble(ld_re[idx], ld_im[idx]);
           }
         }
       }
@@ -1630,12 +1679,14 @@ std::complex<double> eval_zora_so_walker_energy(const SpinorCapableWavefunction&
       cdouble* inv_A = arena.alloc<cdouble>(knn);
       PsiVal det_psi = compute_spinor_det_weights_and_inv(K, ne, A_all, alpha, inv_A, arena);
       pval_out = det_psi;
-      if (std::isfinite(pval_out.log_abs)) pval_out.log_abs += j_val + sing_val;
+      if (std::isfinite(pval_out.log_abs))
+        pval_out.log_abs += j_val + sing_val;
       log_prob_out = 2.0 * pval_out.log_abs;
 
       if (!std::isfinite(det_psi.log_abs)) {
         if (g_euclid_out != nullptr) {
-          for (std::size_t c = 0; c < D; ++c) g_euclid_out[c] = {0.0, 0.0};
+          for (std::size_t c = 0; c < D; ++c)
+            g_euclid_out[c] = {0.0, 0.0};
         }
         return cdouble(v_coulomb, 0.0);
       }
@@ -1652,24 +1703,25 @@ std::complex<double> eval_zora_so_walker_energy(const SpinorCapableWavefunction&
         const double* dd_re = jac_y + (c * 4 + 2) * knn;
         const double* dd_im = jac_y + (c * 4 + 3) * knn;
         for (std::size_t k = 0; k < K; ++k) {
-          if (alpha[k] == cdouble(0.0, 0.0)) continue;
+          if (alpha[k] == cdouble(0.0, 0.0))
+            continue;
           const cdouble* inv_k = inv_A + k * ne * ne;
           for (std::size_t j = 0; j < ne; ++j) {
-            const cdouble cu = wf.is_continuous_spin() ? std::polar(1.0, s_vec[j])
-                                                       : cdouble(0.5 * (1.0 + s_vec[j]), 0.0);
-            const cdouble cd = wf.is_continuous_spin() ? std::polar(1.0, -s_vec[j])
-                                                       : cdouble(0.5 * (1.0 - s_vec[j]), 0.0);
+            const cdouble cu =
+                wf.is_continuous_spin() ? std::polar(1.0, s_vec[j]) : cdouble(0.5 * (1.0 + s_vec[j]), 0.0);
+            const cdouble cd =
+                wf.is_continuous_spin() ? std::polar(1.0, -s_vec[j]) : cdouble(0.5 * (1.0 - s_vec[j]), 0.0);
             for (std::size_t n = 0; n < ne; ++n) {
               const std::size_t idx = (k * ne + j) * ne + n;
-              dA_mat[j * ne + n] =
-                  cu * cdouble(du_re[idx], du_im[idx]) + cd * cdouble(dd_re[idx], dd_im[idx]);
+              dA_mat[j * ne + n] = cu * cdouble(du_re[idx], du_im[idx]) + cd * cdouble(dd_re[idx], dd_im[idx]);
             }
           }
           cdouble g_kc{0.0, 0.0};
           for (std::size_t m = 0; m < ne; ++m) {
             for (std::size_t n = 0; n < ne; ++n) {
               cdouble acc{0.0, 0.0};
-              for (std::size_t j = 0; j < ne; ++j) acc += inv_k[m * ne + j] * dA_mat[j * ne + n];
+              for (std::size_t j = 0; j < ne; ++j)
+                acc += inv_k[m * ne + j] * dA_mat[j * ne + n];
               B_mat[m * ne + n] = acc;
             }
             g_kc += B_mat[m * ne + m];
@@ -1688,12 +1740,14 @@ std::complex<double> eval_zora_so_walker_energy(const SpinorCapableWavefunction&
 
       cdouble lap_det{0.0, 0.0};
       for (std::size_t k = 0; k < K; ++k) {
-        if (alpha[k] == cdouble(0.0, 0.0)) continue;
+        if (alpha[k] == cdouble(0.0, 0.0))
+          continue;
         const cdouble* inv_k = inv_A + k * ne * ne;
         const cdouble* la_k = lapA_y + k * ne * ne;
         cdouble tr_lap{0.0, 0.0};
         for (std::size_t m = 0; m < ne; ++m) {
-          for (std::size_t j = 0; j < ne; ++j) tr_lap += inv_k[m * ne + j] * la_k[j * ne + m];
+          for (std::size_t j = 0; j < ne; ++j)
+            tr_lap += inv_k[m * ne + j] * la_k[j * ne + m];
         }
         lap_det += alpha[k] * (tr_lap + g_kc_sq_sum[k] - tr_b2_k[k]);
       }
@@ -1702,9 +1756,9 @@ std::complex<double> eval_zora_so_walker_energy(const SpinorCapableWavefunction&
       cdouble gk_dot_gx{0.0, 0.0};
       for (std::size_t c = 0; c < D; ++c) {
         g_dot_ds += g_det_y[c] * ds_dy[c];
-        const cdouble gx_c =
-            (g_det_y[c] + ds_dy[c]) / std::sqrt(std::max(k_ne[c / 3], 1e-300));
-        if (g_euclid_out != nullptr) g_euclid_out[c] = gx_c;
+        const cdouble gx_c = (g_det_y[c] + ds_dy[c]) / std::sqrt(std::max(k_ne[c / 3], 1e-300));
+        if (g_euclid_out != nullptr)
+          g_euclid_out[c] = gx_c;
         gk_dot_gx += gk_3n[c] * gx_c;
       }
       // Note: coordinates `y` were scaled by `sqrt(K_i)` (not `sqrt(kappa_i) = sqrt(2 K_i)`),
@@ -1715,62 +1769,70 @@ std::complex<double> eval_zora_so_walker_energy(const SpinorCapableWavefunction&
       cdouble e_so{0.0, 0.0};
       if (zopts.spin_orbit) {
         if (wf.is_continuous_spin()) {
-          e_so = eval_continuous_so_from_orbital_jac(
-              wf, s_vec, w_3n, comp, d_comp_dx, ds_dx, nullptr, nullptr, arena);
+          e_so = eval_continuous_so_from_orbital_jac(wf, s_vec, w_3n, comp, d_comp_dx, ds_dx, nullptr, nullptr, arena);
         } else {
-          e_so = eval_discrete_so_from_orbital_jac(
-              wf, R_ne3, s_vec, w_3n, comp, d_comp_dx, ds_dx, A_all, alpha, inv_A,
-              nullptr, nullptr, arena);
+          e_so = eval_discrete_so_from_orbital_jac(wf, R_ne3, s_vec, w_3n, comp, d_comp_dx, ds_dx, A_all, alpha, inv_A,
+                                                   nullptr, nullptr, arena);
         }
       }
       return cdouble(v_coulomb, 0.0) + t_zora + e_so;
     };
 
+    if (zopts.marginalize_spins && !wf.is_continuous_spin() &&
+        zopts.marginal_spin_max_electrons > kMaxMarginalSpinElectrons) {
+      throw std::invalid_argument(
+          "eval_zora_so_walker_energy: marginal_spin_max_electrons exceeds kMaxMarginalSpinElectrons (20)");
+    }
     if (zopts.marginalize_spins && !wf.is_continuous_spin() && ne >= 1 &&
-        static_cast<int>(ne) <= zopts.marginal_spin_max_electrons) {
-      const std::size_t n_cfg = (std::size_t(1) << ne);
+        static_cast<int>(ne) <= zopts.marginal_spin_max_electrons &&
+        ne <= static_cast<std::size_t>(kMaxMarginalSpinElectrons)) {
+      const std::size_t n_cfg = static_cast<std::size_t>(std::uint64_t{1} << ne);
       double* lp_all = arena.alloc<double>(n_cfg);
       cdouble* el_all = arena.alloc<cdouble>(n_cfg);
-      double s_buf[32]{};
+      double* s_buf = arena.alloc_zero<double>(ne);
       double max_lp = -std::numeric_limits<double>::infinity();
 
       PsiVal cur_psi{};
-      cdouble* g_cur = (grad_log_abs_out != nullptr || grad_phase_out != nullptr)
-                           ? arena.alloc<cdouble>(D)
-                           : nullptr;
+      cdouble* g_cur = (grad_log_abs_out != nullptr || grad_phase_out != nullptr) ? arena.alloc<cdouble>(D) : nullptr;
       bool matched_cur = false;
 
       for (std::size_t m = 0; m < n_cfg; ++m) {
         bool is_cur = true;
         for (std::size_t i = 0; i < ne; ++i) {
           s_buf[i] = ((m >> (ne - 1 - i)) & 1U) ? -1.0 : 1.0;
-          if (std::abs(s_buf[i] - spins[i]) > 0.5) is_cur = false;
+          if (std::abs(s_buf[i] - spins[i]) > 0.5)
+            is_cur = false;
         }
         PsiVal pv{};
-        el_all[m] = eval_single_spin_from_comp(
-            s_buf, lp_all[m], pv, (is_cur && g_cur != nullptr) ? g_cur : nullptr);
+        el_all[m] = eval_single_spin_from_comp(s_buf, lp_all[m], pv, (is_cur && g_cur != nullptr) ? g_cur : nullptr);
         if (is_cur) {
           cur_psi = pv;
           matched_cur = true;
         }
-        if (std::isfinite(lp_all[m]) && lp_all[m] > max_lp) max_lp = lp_all[m];
+        if (std::isfinite(lp_all[m]) && lp_all[m] > max_lp)
+          max_lp = lp_all[m];
       }
       if (!matched_cur && (psi_out != nullptr || g_cur != nullptr)) {
         double dummy_lp = 0.0;
         eval_single_spin_from_comp(spins, dummy_lp, cur_psi, g_cur);
       }
-      if (psi_out != nullptr) *psi_out = cur_psi;
+      if (psi_out != nullptr)
+        *psi_out = cur_psi;
       if (g_cur != nullptr) {
         for (std::size_t c = 0; c < D; ++c) {
-          if (grad_log_abs_out != nullptr) grad_log_abs_out[c] = g_cur[c].real();
-          if (grad_phase_out != nullptr) grad_phase_out[c] = g_cur[c].imag();
+          if (grad_log_abs_out != nullptr)
+            grad_log_abs_out[c] = g_cur[c].real();
+          if (grad_phase_out != nullptr)
+            grad_phase_out[c] = g_cur[c].imag();
         }
       }
-      if (!std::isfinite(max_lp)) return cdouble(v_coulomb, 0.0);
+      if (!std::isfinite(max_lp))
+        return cdouble(v_coulomb, 0.0);
       double w_sum = 0.0;
       cdouble el_weighted{0.0, 0.0};
       for (std::size_t m = 0; m < n_cfg; ++m) {
-        if (!std::isfinite(lp_all[m])) continue;
+        if (!std::isfinite(lp_all[m]))
+          continue;
         const double wm = std::exp(lp_all[m] - max_lp);
         w_sum += wm;
         if (wm > 1e-30 && std::isfinite(el_all[m].real()) && std::isfinite(el_all[m].imag())) {
@@ -1782,14 +1844,16 @@ std::complex<double> eval_zora_so_walker_energy(const SpinorCapableWavefunction&
 
     double lp0 = 0.0;
     PsiVal pv0{};
-    cdouble* g_euclid =
-        (grad_log_abs_out != nullptr || grad_phase_out != nullptr) ? arena.alloc<cdouble>(D) : nullptr;
+    cdouble* g_euclid = (grad_log_abs_out != nullptr || grad_phase_out != nullptr) ? arena.alloc<cdouble>(D) : nullptr;
     const cdouble el = eval_single_spin_from_comp(spins, lp0, pv0, g_euclid);
-    if (psi_out != nullptr) *psi_out = pv0;
+    if (psi_out != nullptr)
+      *psi_out = pv0;
     if (g_euclid != nullptr) {
       for (std::size_t c = 0; c < D; ++c) {
-        if (grad_log_abs_out != nullptr) grad_log_abs_out[c] = g_euclid[c].real();
-        if (grad_phase_out != nullptr) grad_phase_out[c] = g_euclid[c].imag();
+        if (grad_log_abs_out != nullptr)
+          grad_log_abs_out[c] = g_euclid[c].real();
+        if (grad_phase_out != nullptr)
+          grad_phase_out[c] = g_euclid[c].imag();
       }
     }
     return el;
@@ -1799,15 +1863,18 @@ std::complex<double> eval_zora_so_walker_energy(const SpinorCapableWavefunction&
   double* gt_re = arena.alloc<double>(D);
   double* gt_im = arena.alloc<double>(D);
   const JetEvalResult j0 = wf.eval_jet_with_spins(R_ne3, spins, gt_re, gt_im, arena, chol_LT);
-  if (psi_out != nullptr) *psi_out = j0.psi;
+  if (psi_out != nullptr)
+    *psi_out = j0.psi;
 
   const cdouble t_zora = compute_metric_kinetic_from_jet(ne, j0, gt_re, gt_im, u_vec);
   double* ge_re = arena.alloc<double>(D);
   double* ge_im = arena.alloc<double>(D);
   recover_euclidean_grad_from_chol(ne, chol_LT, gt_re, ge_re);
   recover_euclidean_grad_from_chol(ne, chol_LT, gt_im, ge_im);
-  if (grad_log_abs_out != nullptr) std::memcpy(grad_log_abs_out, ge_re, D * sizeof(double));
-  if (grad_phase_out != nullptr) std::memcpy(grad_phase_out, ge_im, D * sizeof(double));
+  if (grad_log_abs_out != nullptr)
+    std::memcpy(grad_log_abs_out, ge_re, D * sizeof(double));
+  if (grad_phase_out != nullptr)
+    std::memcpy(grad_phase_out, ge_im, D * sizeof(double));
 
   if (!zopts.spin_orbit || !std::isfinite(j0.psi.log_abs)) {
     return cdouble(v_coulomb, 0.0) + t_zora;
@@ -1832,8 +1899,7 @@ std::complex<double> eval_zora_so_walker_energy(const SpinorCapableWavefunction&
     s_flip[i] = spins[i];
     if (std::isfinite(jf.psi.log_abs)) {
       const cdouble ratio =
-          std::exp(cdouble(jf.psi.log_abs - j0.psi.log_abs,
-                           jf.psi.sign_or_phase - j0.psi.sign_or_phase));
+          std::exp(cdouble(jf.psi.log_abs - j0.psi.log_abs, jf.psi.sign_or_phase - j0.psi.sign_or_phase));
       const cdouble gf_i[3] = {{gf_re[3 * i + 0], gf_im[3 * i + 0]},
                                {gf_re[3 * i + 1], gf_im[3 * i + 1]},
                                {gf_re[3 * i + 2], gf_im[3 * i + 2]}};
@@ -1845,13 +1911,12 @@ std::complex<double> eval_zora_so_walker_energy(const SpinorCapableWavefunction&
   return cdouble(v_coulomb, 0.0) + t_zora + cdouble(0.0, -1.0) * so_sum;
 }
 
-SpinOrbitObservableResult eval_zora_spin_orbit_observable(
-    const SpinorCapableWavefunction& wf,
-    const ZoraEvaluator& zora,
-    core::ConstMatrixView R_ne3,
-    const double* spins_override,
-    const std::array<double, 3>& center,
-    core::Arena& arena) {
+SpinOrbitObservableResult eval_zora_spin_orbit_observable(const SpinorCapableWavefunction& wf,
+                                                          const ZoraEvaluator& zora,
+                                                          core::ConstMatrixView R_ne3,
+                                                          const double* spins_override,
+                                                          const std::array<double, 3>& center,
+                                                          core::Arena& arena) {
   SpinOrbitObservableResult out{};
   const std::size_t ne = wf.system().num_electrons();
   const std::size_t D = 3 * ne;
@@ -1879,15 +1944,15 @@ SpinOrbitObservableResult eval_zora_spin_orbit_observable(
       double* gj = arena.alloc_zero<double>(D);
       const double j_val = wf.eval_spinor_jastrow(R_ne3, s_vec, nullptr, gj, nullptr, arena);
       double* ds_dx = arena.alloc<double>(D);
-      for (std::size_t c = 0; c < D; ++c) ds_dx[c] = gj[c] + gs[c];
+      for (std::size_t c = 0; c < D; ++c)
+        ds_dx[c] = gj[c] + gs[c];
 
       cdouble* g_tot = arena.alloc<cdouble>(D);
       cdouble* psi_s = wf.is_continuous_spin() ? arena.alloc<cdouble>(ne) : nullptr;
       cdouble e_so{0.0, 0.0};
 
       if (wf.is_continuous_spin()) {
-        e_so = eval_continuous_so_from_orbital_jac(
-            wf, s_vec, w_3n, comp, d_comp_dx, ds_dx, g_tot, psi_s, arena);
+        e_so = eval_continuous_so_from_orbital_jac(wf, s_vec, w_3n, comp, d_comp_dx, ds_dx, g_tot, psi_s, arena);
         lp_out = 0.0;
       } else {
         cdouble* A_all = arena.alloc<cdouble>(knn);
@@ -1901,8 +1966,7 @@ SpinOrbitObservableResult eval_zora_spin_orbit_observable(
             const double cd = 0.5 * (1.0 - s_vec[i]);
             for (std::size_t m = 0; m < ne; ++m) {
               const std::size_t idx = (k * ne + i) * ne + m;
-              A_all[idx] = cdouble(cu * u_re[idx] + cd * d_re[idx],
-                                   cu * u_im[idx] + cd * d_im[idx]);
+              A_all[idx] = cdouble(cu * u_re[idx] + cd * d_re[idx], cu * u_im[idx] + cd * d_im[idx]);
             }
           }
         }
@@ -1911,9 +1975,8 @@ SpinOrbitObservableResult eval_zora_spin_orbit_observable(
         PsiVal pv = compute_spinor_det_weights_and_inv(K, ne, A_all, alpha, inv_A, arena);
         lp_out = std::isfinite(pv.log_abs) ? (2.0 * (pv.log_abs + j_val + sing_val))
                                            : -std::numeric_limits<double>::infinity();
-        e_so = eval_discrete_so_from_orbital_jac(
-            wf, R_ne3, s_vec, w_3n, comp, d_comp_dx, ds_dx, A_all, alpha, inv_A,
-            g_tot, nullptr, arena);
+        e_so = eval_discrete_so_from_orbital_jac(wf, R_ne3, s_vec, w_3n, comp, d_comp_dx, ds_dx, A_all, alpha, inv_A,
+                                                 g_tot, nullptr, arena);
       }
 
       cdouble lz{0.0, 0.0};
@@ -1925,10 +1988,12 @@ SpinOrbitObservableResult eval_zora_spin_orbit_observable(
       double sz = 0.0;
       if (wf.is_continuous_spin()) {
         cdouble sz_c{0.0, 0.0};
-        for (std::size_t i = 0; i < ne; ++i) sz_c += cdouble(0.0, -0.5) * psi_s[i];
+        for (std::size_t i = 0; i < ne; ++i)
+          sz_c += cdouble(0.0, -0.5) * psi_s[i];
         sz = sz_c.real();
       } else {
-        for (std::size_t i = 0; i < ne; ++i) sz += 0.5 * s_vec[i];
+        for (std::size_t i = 0; i < ne; ++i)
+          sz += 0.5 * s_vec[i];
       }
       r_out.e_so = e_so.real();
       r_out.sz = sz;
@@ -1936,24 +2001,33 @@ SpinOrbitObservableResult eval_zora_spin_orbit_observable(
       r_out.jz = r_out.lz + r_out.sz;
     };
 
+    if (zopts.marginalize_spins && !wf.is_continuous_spin() &&
+        zopts.marginal_spin_max_electrons > kMaxMarginalSpinElectrons) {
+      throw std::invalid_argument(
+          "eval_zora_spin_orbit_observable: marginal_spin_max_electrons exceeds kMaxMarginalSpinElectrons (20)");
+    }
     if (zopts.marginalize_spins && !wf.is_continuous_spin() && ne >= 1 &&
-        static_cast<int>(ne) <= zopts.marginal_spin_max_electrons) {
-      const std::size_t n_cfg = (std::size_t(1) << ne);
+        static_cast<int>(ne) <= zopts.marginal_spin_max_electrons &&
+        ne <= static_cast<std::size_t>(kMaxMarginalSpinElectrons)) {
+      const std::size_t n_cfg = static_cast<std::size_t>(std::uint64_t{1} << ne);
       double* lp_all = arena.alloc<double>(n_cfg);
       SpinOrbitObservableResult* obs_all = arena.alloc<SpinOrbitObservableResult>(n_cfg);
-      double s_buf[32]{};
+      double* s_buf = arena.alloc_zero<double>(ne);
       double max_lp = -std::numeric_limits<double>::infinity();
       for (std::size_t m = 0; m < n_cfg; ++m) {
         for (std::size_t i = 0; i < ne; ++i) {
           s_buf[i] = ((m >> (ne - 1 - i)) & 1U) ? -1.0 : 1.0;
         }
         eval_one(s_buf, lp_all[m], obs_all[m]);
-        if (std::isfinite(lp_all[m]) && lp_all[m] > max_lp) max_lp = lp_all[m];
+        if (std::isfinite(lp_all[m]) && lp_all[m] > max_lp)
+          max_lp = lp_all[m];
       }
-      if (!std::isfinite(max_lp)) return out;
+      if (!std::isfinite(max_lp))
+        return out;
       double w_sum = 0.0;
       for (std::size_t m = 0; m < n_cfg; ++m) {
-        if (!std::isfinite(lp_all[m])) continue;
+        if (!std::isfinite(lp_all[m]))
+          continue;
         const double wm = std::exp(lp_all[m] - max_lp);
         w_sum += wm;
         if (wm > 1e-30) {
@@ -1993,11 +2067,12 @@ SpinOrbitObservableResult eval_zora_spin_orbit_observable(
   for (std::size_t i = 0; i < ne; ++i) {
     const double xr = R3(i, 0) - center[0];
     const double yr = R3(i, 1) - center[1];
-    lz += cdouble(0.0, -1.0) * (xr * cdouble(gre[3 * i + 1], gim[3 * i + 1]) -
-                                yr * cdouble(gre[3 * i + 0], gim[3 * i + 0]));
+    lz += cdouble(0.0, -1.0) *
+          (xr * cdouble(gre[3 * i + 1], gim[3 * i + 1]) - yr * cdouble(gre[3 * i + 0], gim[3 * i + 0]));
   }
   double sz = 0.0;
-  for (std::size_t i = 0; i < ne; ++i) sz += 0.5 * spins[i];
+  for (std::size_t i = 0; i < ne; ++i)
+    sz += 0.5 * spins[i];
   out.sz = sz;
   out.lz = lz.real();
   out.jz = out.lz + out.sz;
@@ -2015,7 +2090,8 @@ BreitPauliScalarResult eval_breit_pauli_scalar(const Wavefunction& wf,
   const std::size_t nalpha = sys.n_alpha();
   const std::size_t nbeta = sys.n_beta();
   const std::size_t D = 3 * ne;
-  if (ne == 0) return out;
+  if (ne == 0)
+    return out;
   const double c2 = speed_of_light * speed_of_light;
   const double width = (contact_width > 0.0) ? contact_width : 0.5;
 
@@ -2054,11 +2130,9 @@ BreitPauliScalarResult eval_breit_pauli_scalar(const Wavefunction& wf,
     r_pert.data()[col] = orig;
 
     for (std::size_t row = 0; row < D; ++row) {
-      H_re[row * D + col] =
-          (-gp2_r[row] + 8.0 * gp1_r[row] - 8.0 * gm1_r[row] + gm2_r[row]) / (12.0 * h_fd);
+      H_re[row * D + col] = (-gp2_r[row] + 8.0 * gp1_r[row] - 8.0 * gm1_r[row] + gm2_r[row]) / (12.0 * h_fd);
       if (is_cplx) {
-        H_im[row * D + col] =
-            (-gp2_i[row] + 8.0 * gp1_i[row] - 8.0 * gm1_i[row] + gm2_i[row]) / (12.0 * h_fd);
+        H_im[row * D + col] = (-gp2_i[row] + 8.0 * gp1_i[row] - 8.0 * gm1_i[row] + gm2_i[row]) / (12.0 * h_fd);
       }
     }
   }
@@ -2091,7 +2165,8 @@ BreitPauliScalarResult eval_breit_pauli_scalar(const Wavefunction& wf,
     for (int d = 0; d < 3; ++d) {
       const std::size_t idx = 3 * i + d;
       lr += H_re[idx * D + idx];
-      if (is_cplx) li += H_im[idx * D + idx];
+      if (is_cplx)
+        li += H_im[idx * D + idx];
       const cdouble g(g_re[idx], is_cplx ? g_im[idx] : 0.0);
       g_sq += g * g;
     }
@@ -2106,8 +2181,7 @@ BreitPauliScalarResult eval_breit_pauli_scalar(const Wavefunction& wf,
   double d1_sum = 0.0;
   for (std::size_t i = 0; i < ne; ++i) {
     for (std::size_t a = 0; a < sys.atoms.size(); ++a) {
-      const double rv[3] = {R3(i, 0) - sys.atoms[a].coords[0],
-                            R3(i, 1) - sys.atoms[a].coords[1],
+      const double rv[3] = {R3(i, 0) - sys.atoms[a].coords[0], R3(i, 1) - sys.atoms[a].coords[1],
                             R3(i, 2) - sys.atoms[a].coords[2]};
       d1_sum += sys.atoms[a].charge * contact_est(rv, g_re + 3 * i, lapl_r[i]);
     }
@@ -2119,11 +2193,11 @@ BreitPauliScalarResult eval_breit_pauli_scalar(const Wavefunction& wf,
   for (std::size_t i = 0; i < nalpha; ++i) {
     for (std::size_t j = nalpha; j < nalpha + nbeta; ++j) {
       const double rv[3] = {R3(i, 0) - R3(j, 0), R3(i, 1) - R3(j, 1), R3(i, 2) - R3(j, 2)};
-      const double gab[3] = {0.5 * (g_re[3 * i + 0] - g_re[3 * j + 0]),
-                             0.5 * (g_re[3 * i + 1] - g_re[3 * j + 1]),
+      const double gab[3] = {0.5 * (g_re[3 * i + 0] - g_re[3 * j + 0]), 0.5 * (g_re[3 * i + 1] - g_re[3 * j + 1]),
                              0.5 * (g_re[3 * i + 2] - g_re[3 * j + 2])};
       double cross_ij = 0.0;
-      for (int d = 0; d < 3; ++d) cross_ij += H_re[(3 * i + d) * D + (3 * j + d)];
+      for (int d = 0; d < 3; ++d)
+        cross_ij += H_re[(3 * i + d) * D + (3 * j + d)];
       const double lap_ab = 0.25 * (lapl_r[i] + lapl_r[j] - 2.0 * cross_ij);
       delta_ee += 3.0 * grad_contact_est(rv, gab) - 2.0 * contact_est(rv, gab, lap_ab);
     }
@@ -2148,16 +2222,14 @@ BreitPauliScalarResult eval_breit_pauli_scalar(const Wavefunction& wf,
       cdouble symm{0.0, 0.0};
       cdouble comp_term{0.0, 0.0};
       const double w = std::exp(-((r / width) * (r / width)));
-      const double gw[3] = {(-2.0 * w / (width * width)) * rv[0],
-                            (-2.0 * w / (width * width)) * rv[1],
+      const double gw[3] = {(-2.0 * w / (width * width)) * rv[0], (-2.0 * w / (width * width)) * rv[1],
                             (-2.0 * w / (width * width)) * rv[2]};
 
       for (int a = 0; a < 3; ++a) {
         const cdouble gi_a(g_re[3 * i + a], is_cplx ? g_im[3 * i + a] : 0.0);
         for (int b = 0; b < 3; ++b) {
           const cdouble gj_b(g_re[3 * j + b], is_cplx ? g_im[3 * j + b] : 0.0);
-          const cdouble hij(H_re[(3 * i + a) * D + (3 * j + b)],
-                            is_cplx ? H_im[(3 * i + a) * D + (3 * j + b)] : 0.0);
+          const cdouble hij(H_re[(3 * i + a) * D + (3 * j + b)], is_cplx ? H_im[(3 * i + a) * D + (3 * j + b)] : 0.0);
           const cdouble d2psi = hij + gi_a * gj_b;
           direct -= M[a][b] * d2psi;
           symm += std::conj(gi_a) * M[a][b] * gj_b;
@@ -2180,17 +2252,21 @@ void eval_ewald_coulomb_fields_bp(core::ConstMatrixView R_ne3,
                                   double r_cutoff) noexcept {
   const std::size_t ne = R_ne3.size() / 3;
   const core::ConstMatrixView R3(R_ne3.data(), ne, 3);
-  if (a_lr_n_n_3_out != nullptr) std::memset(a_lr_n_n_3_out, 0, ne * ne * 3 * sizeof(double));
-  if (phi_sr_n_n_out != nullptr) std::memset(phi_sr_n_n_out, 0, ne * ne * sizeof(double));
+  if (a_lr_n_n_3_out != nullptr)
+    std::memset(a_lr_n_n_3_out, 0, ne * ne * 3 * sizeof(double));
+  if (phi_sr_n_n_out != nullptr)
+    std::memset(phi_sr_n_n_out, 0, ne * ne * sizeof(double));
 
   for (std::size_t i = 0; i < ne; ++i) {
     for (std::size_t j = 0; j < ne; ++j) {
-      if (i == j) continue;
+      if (i == j)
+        continue;
       const double dx = R3(i, 0) - R3(j, 0);
       const double dy = R3(i, 1) - R3(j, 1);
       const double dz = R3(i, 2) - R3(j, 2);
       const double r = std::sqrt(dx * dx + dy * dy + dz * dz);
-      if (!(r > r_cutoff)) continue;
+      if (!(r > r_cutoff))
+        continue;
       const double r_inv = 1.0 / r;
       if (switch_width <= 0.0) {
         const double r_inv3 = r_inv * r_inv * r_inv;
@@ -2205,8 +2281,7 @@ void eval_ewald_coulomb_fields_bp(core::ConstMatrixView R_ne3,
         double g_fac = 0.0;
         if (t < 1e-3) {
           const double w3 = switch_width * switch_width * switch_width;
-          g_fac = (4.0 * kInvSqrtPi / w3) *
-                  (1.0 / 3.0 - t2 / 5.0 + (t2 * t2) / 14.0 - (t2 * t2 * t2) / 54.0);
+          g_fac = (4.0 * kInvSqrtPi / w3) * (1.0 / 3.0 - t2 / 5.0 + (t2 * t2) / 14.0 - (t2 * t2 * t2) / 54.0);
         } else {
           g_fac = (std::erf(t) - 2.0 * kInvSqrtPi * t * std::exp(-t2)) * (r_inv * r_inv * r_inv);
         }
@@ -2241,7 +2316,8 @@ BpSo2eResult contract_bp_so_2e_lr_sr(std::size_t ne,
   for (std::size_t i = 0; i < ne; ++i) {
     double a_sum[3]{0.0, 0.0, 0.0};
     for (std::size_t j = 0; j < ne; ++j) {
-      if (i == j) continue;
+      if (i == j)
+        continue;
       const double* a_ij = a_lr + (i * ne + j) * 3;
       a_sum[0] += a_ij[0];
       a_sum[1] += a_ij[1];
@@ -2268,7 +2344,8 @@ BpSo2eResult contract_bp_so_2e_lr_sr(std::size_t ne,
     for (std::size_t i = 0; i < ne; ++i) {
       double p_sum = 0.0;
       for (std::size_t j = 0; j < ne; ++j) {
-        if (i == j) continue;
+        if (i == j)
+          continue;
         p_sum += phi_sr[i * ne + j];
         soo_sr += phi_sr[i * ne + j] * c_sr_ki[j * ne + i];
       }
@@ -2296,7 +2373,8 @@ BpSo2eResult eval_bp_so_2e_observable(const SpinorCapableWavefunction& wf,
                                       core::Arena& arena) {
   BpSo2eResult out{};
   const std::size_t ne = wf.system().num_electrons();
-  if (ne < 2) return out;
+  if (ne < 2)
+    return out;
   const std::size_t D = 3 * ne;
   const std::size_t K = wf.effective_determinants();
   const std::size_t knn = K * ne * ne;
@@ -2323,7 +2401,7 @@ BpSo2eResult eval_bp_so_2e_observable(const SpinorCapableWavefunction& wf,
     const double sing_val = wf.eval_spinor_singularity(R_ne3, nullptr, gs, nullptr);
 
     if (marginalize_spins && ne <= 10) {
-      const std::size_t n_cfg = (std::size_t(1) << ne);
+      const std::size_t n_cfg = static_cast<std::size_t>(std::uint64_t{1} << ne);
       cdouble* psi_m = arena.alloc_zero<cdouble>(n_cfg);
       cdouble* grad_m = arena.alloc_zero<cdouble>(n_cfg * D);
 
@@ -2336,7 +2414,7 @@ BpSo2eResult eval_bp_so_2e_observable(const SpinorCapableWavefunction& wf,
       cdouble* ph_mk = arena.alloc<cdouble>(n_cfg * K);
       cdouble* g_mk = arena.alloc_zero<cdouble>(n_cfg * K * D);
       double max_la = -std::numeric_limits<double>::infinity();
-      double s_vec[16]{};
+      double* s_vec = arena.alloc_zero<double>(ne);
 
       for (std::size_t m = 0; m < n_cfg; ++m) {
         core::ArenaScope sub(arena);
@@ -2353,8 +2431,7 @@ BpSo2eResult eval_bp_so_2e_observable(const SpinorCapableWavefunction& wf,
             const double cd = 0.5 * (1.0 - s_vec[i]);
             for (std::size_t col = 0; col < ne; ++col) {
               const std::size_t idx = (k * ne + i) * ne + col;
-              A_mat[i * ne + col] = cdouble(cu * u_re[idx] + cd * d_re[idx],
-                                            cu * u_im[idx] + cd * d_im[idx]);
+              A_mat[i * ne + col] = cdouble(cu * u_re[idx] + cd * d_re[idx], cu * u_im[idx] + cd * d_im[idx]);
             }
           }
           const auto sd = complex_slogdet_and_inv(ne, A_mat, inv_k, arena);
@@ -2366,7 +2443,8 @@ BpSo2eResult eval_bp_so_2e_observable(const SpinorCapableWavefunction& wf,
           const double la = sd.logabs + j_val + sing_val;
           la_mk[m * K + k] = la;
           ph_mk[m * K + k] = sd.phase_unit;
-          if (la > max_la) max_la = la;
+          if (la > max_la)
+            max_la = la;
 
           for (std::size_t c = 0; c < D; ++c) {
             const double* du_re = d_comp_dx + (c * 4 + 0) * knn;
@@ -2379,8 +2457,7 @@ BpSo2eResult eval_bp_so_2e_observable(const SpinorCapableWavefunction& wf,
               const double cd = 0.5 * (1.0 - s_vec[j]);
               for (std::size_t col = 0; col < ne; ++col) {
                 const std::size_t idx = (k * ne + j) * ne + col;
-                const cdouble da(cu * du_re[idx] + cd * dd_re[idx],
-                                 cu * du_im[idx] + cd * dd_im[idx]);
+                const cdouble da(cu * du_re[idx] + cd * dd_re[idx], cu * du_im[idx] + cd * dd_im[idx]);
                 tr += inv_k[col * ne + j] * da;
               }
             }
@@ -2389,13 +2466,15 @@ BpSo2eResult eval_bp_so_2e_observable(const SpinorCapableWavefunction& wf,
         }
       }
 
-      if (!std::isfinite(max_la)) return out;
+      if (!std::isfinite(max_la))
+        return out;
       double denom = 0.0;
       for (std::size_t m = 0; m < n_cfg; ++m) {
         cdouble pm{0.0, 0.0};
         for (std::size_t k = 0; k < K; ++k) {
           const double la = la_mk[m * K + k];
-          if (!std::isfinite(la) || la < max_la - 250.0) continue;
+          if (!std::isfinite(la) || la < max_la - 250.0)
+            continue;
           const cdouble w_mk = ph_mk[m * K + k] * std::exp(la - max_la);
           pm += w_mk;
           for (std::size_t c = 0; c < D; ++c) {
@@ -2405,7 +2484,8 @@ BpSo2eResult eval_bp_so_2e_observable(const SpinorCapableWavefunction& wf,
         psi_m[m] = pm;
         denom += std::norm(pm);
       }
-      if (!(denom > 0.0)) return out;
+      if (!(denom > 0.0))
+        return out;
       const double inv_denom = 1.0 / denom;
 
       for (std::size_t m = 0; m < n_cfg; ++m) {
@@ -2430,8 +2510,7 @@ BpSo2eResult eval_bp_so_2e_observable(const SpinorCapableWavefunction& wf,
               }
               cross_complex_complex(gfc, grad_m + m * D + 3 * i, cr_f);
               cross_complex_complex(gmc, grad_m + m * D + 3 * i, cr_d);
-              c_sr[k * ne + i] +=
-                  (cr_f[0] + cdouble(0.0, s_mk) * cr_f[1] + s_mk * cr_d[2]) * inv_denom;
+              c_sr[k * ne + i] += (cr_f[0] + cdouble(0.0, s_mk) * cr_f[1] + s_mk * cr_d[2]) * inv_denom;
             }
           }
         }
@@ -2443,13 +2522,13 @@ BpSo2eResult eval_bp_so_2e_observable(const SpinorCapableWavefunction& wf,
     double* gj = arena.alloc_zero<double>(D);
     wf.eval_spinor_jastrow(R_ne3, spins, nullptr, gj, nullptr, arena);
     double* ds_dx = arena.alloc<double>(D);
-    for (std::size_t c = 0; c < D; ++c) ds_dx[c] = gj[c] + gs[c];
+    for (std::size_t c = 0; c < D; ++c)
+      ds_dx[c] = gj[c] + gs[c];
     double* zero_w = arena.alloc_zero<double>(D);
     cdouble* g_tot = arena.alloc<cdouble>(D);
     cdouble* p_flip = arena.alloc<cdouble>(ne * D);
-    eval_discrete_so_from_orbital_jac(
-        wf, R_ne3, spins, zero_w, comp, d_comp_dx, ds_dx, nullptr, nullptr, nullptr,
-        g_tot, p_flip, arena);
+    eval_discrete_so_from_orbital_jac(wf, R_ne3, spins, zero_w, comp, d_comp_dx, ds_dx, nullptr, nullptr, nullptr,
+                                      g_tot, p_flip, arena);
 
     // Compute exact `rho_k = Psi^{(k)} / Psi` as well:
     const double* u_re = comp + 0 * knn;
@@ -2465,8 +2544,7 @@ BpSo2eResult eval_bp_so_2e_observable(const SpinorCapableWavefunction& wf,
         const double cd = 0.5 * (1.0 - spins[i]);
         for (std::size_t m = 0; m < ne; ++m) {
           const std::size_t idx = (k * ne + i) * ne + m;
-          A_all[idx] = cdouble(cu * u_re[idx] + cd * d_re[idx],
-                               cu * u_im[idx] + cd * d_im[idx]);
+          A_all[idx] = cdouble(cu * u_re[idx] + cd * d_re[idx], cu * u_im[idx] + cd * d_im[idx]);
         }
       }
     }
@@ -2483,8 +2561,7 @@ BpSo2eResult eval_bp_so_2e_observable(const SpinorCapableWavefunction& wf,
         cdouble rk{0.0, 0.0};
         for (std::size_t m = 0; m < ne; ++m) {
           const std::size_t idx = (kd * ne + f) * ne + m;
-          const cdouble af(cu_f * u_re[idx] + cd_f * d_re[idx],
-                           cu_f * u_im[idx] + cd_f * d_im[idx]);
+          const cdouble af(cu_f * u_re[idx] + cd_f * d_re[idx], cu_f * u_im[idx] + cd_f * d_im[idx]);
           rk += af * inv_A[(kd * ne + m) * ne + f];
         }
         rho_det += alpha[kd] * rk;
@@ -2526,9 +2603,11 @@ BpSo2eResult eval_bp_so_2e_observable(const SpinorCapableWavefunction& wf,
   double* g0_r = arena.alloc<double>(D);
   double* g0_i = arena.alloc<double>(D);
   const JetEvalResult j0 = wf.eval_jet_with_spins(R_ne3, spins, g0_r, g0_i, arena, nullptr);
-  if (!std::isfinite(j0.psi.log_abs)) return out;
+  if (!std::isfinite(j0.psi.log_abs))
+    return out;
   cdouble* g0 = arena.alloc<cdouble>(D);
-  for (std::size_t c = 0; c < D; ++c) g0[c] = {g0_r[c], g0_i[c]};
+  for (std::size_t c = 0; c < D; ++c)
+    g0[c] = {g0_r[c], g0_i[c]};
 
   double* s_flip = arena.alloc<double>(ne);
   std::memcpy(s_flip, spins, ne * sizeof(double));
@@ -2539,10 +2618,10 @@ BpSo2eResult eval_bp_so_2e_observable(const SpinorCapableWavefunction& wf,
     s_flip[f] = -spins[f];
     const JetEvalResult jf = wf.eval_jet_with_spins(R_ne3, s_flip, gf_r, gf_i, arena, nullptr);
     s_flip[f] = spins[f];
-    const cdouble ratio = std::isfinite(jf.psi.log_abs)
-                              ? std::exp(cdouble(jf.psi.log_abs - j0.psi.log_abs,
-                                                 jf.psi.sign_or_phase - j0.psi.sign_or_phase))
-                              : cdouble(0.0, 0.0);
+    const cdouble ratio =
+        std::isfinite(jf.psi.log_abs)
+            ? std::exp(cdouble(jf.psi.log_abs - j0.psi.log_abs, jf.psi.sign_or_phase - j0.psi.sign_or_phase))
+            : cdouble(0.0, 0.0);
     const double sf = spins[f];
     for (std::size_t i = 0; i < ne; ++i) {
       cdouble pf_i[3];
@@ -2574,7 +2653,7 @@ double eval_spinor_marginalized_s2(const SpinorCapableWavefunction& wf,
   }
   const std::size_t K = wf.effective_determinants();
   const std::size_t knn = K * ne * ne;
-  const std::size_t n_cfg = (std::size_t(1) << ne);
+  const std::size_t n_cfg = static_cast<std::size_t>(std::uint64_t{1} << ne);
 
   core::ArenaScope scope(arena);
   double* comp = arena.alloc<double>(4 * knn);
@@ -2587,7 +2666,7 @@ double eval_spinor_marginalized_s2(const SpinorCapableWavefunction& wf,
   double* la_m = arena.alloc<double>(n_cfg);
   cdouble* ph_m = arena.alloc<cdouble>(n_cfg);
   double max_la = -std::numeric_limits<double>::infinity();
-  double s_vec[16]{};
+  double* s_vec = arena.alloc_zero<double>(ne);
 
   for (std::size_t m = 0; m < n_cfg; ++m) {
     core::ArenaScope sub(arena);
@@ -2603,8 +2682,7 @@ double eval_spinor_marginalized_s2(const SpinorCapableWavefunction& wf,
         const double cd = 0.5 * (1.0 - s_vec[i]);
         for (std::size_t col = 0; col < ne; ++col) {
           const std::size_t idx = (k * ne + i) * ne + col;
-          A_all[idx] = cdouble(cu * u_re[idx] + cd * d_re[idx],
-                               cu * u_im[idx] + cd * d_im[idx]);
+          A_all[idx] = cdouble(cu * u_re[idx] + cd * d_re[idx], cu * u_im[idx] + cd * d_im[idx]);
         }
       }
     }
@@ -2615,10 +2693,12 @@ double eval_spinor_marginalized_s2(const SpinorCapableWavefunction& wf,
     } else {
       la_m[m] = pv.log_abs + j_val;
       ph_m[m] = std::polar(1.0, pv.sign_or_phase);
-      if (la_m[m] > max_la) max_la = la_m[m];
+      if (la_m[m] > max_la)
+        max_la = la_m[m];
     }
   }
-  if (!std::isfinite(max_la)) return 0.0;
+  if (!std::isfinite(max_la))
+    return 0.0;
 
   cdouble* psi = arena.alloc<cdouble>(n_cfg);
   double denom = 0.0;
@@ -2626,7 +2706,8 @@ double eval_spinor_marginalized_s2(const SpinorCapableWavefunction& wf,
     psi[m] = std::isfinite(la_m[m]) ? (ph_m[m] * std::exp(la_m[m] - max_la)) : cdouble(0.0, 0.0);
     denom += std::norm(psi[m]);
   }
-  if (!(denom > 0.0)) return 0.0;
+  if (!(denom > 0.0))
+    return 0.0;
 
   // S^2 = sum_i 3/4 + 2 * sum_{i < j} (1/4 s_i s_j + 1/2 P_{ij}^{spin-swap} on opposite spins)
   double s2_num = 0.0;
@@ -2670,30 +2751,50 @@ namespace {
 
 int parse_ang_mom_letter(const std::string& tok) {
   const std::string k = lower_trim_rel(tok);
-  if (k == "ul" || k == "local" || k == "-1") return -1;
-  if (k == "s" || k == "0") return 0;
-  if (k == "p" || k == "1") return 1;
-  if (k == "d" || k == "2") return 2;
-  if (k == "f" || k == "3") return 3;
-  if (k == "g" || k == "4") return 4;
-  if (k == "h" || k == "5") return 5;
-  if (k == "i" || k == "6") return 6;
+  if (k == "ul" || k == "local" || k == "-1")
+    return -1;
+  if (k == "s" || k == "0")
+    return 0;
+  if (k == "p" || k == "1")
+    return 1;
+  if (k == "d" || k == "2")
+    return 2;
+  if (k == "f" || k == "3")
+    return 3;
+  if (k == "g" || k == "4")
+    return 4;
+  if (k == "h" || k == "5")
+    return 5;
+  if (k == "i" || k == "6")
+    return 6;
   return -2;
 }
 
 double eval_so_ecp_channel(const std::vector<SOECPPrimitive>& prims, double r, double r2) noexcept {
-  if (prims.empty()) return 0.0;
+  if (prims.empty())
+    return 0.0;
   const double r_safe = std::max(r, 1e-12);
   double acc = 0.0;
   for (const auto& p : prims) {
-    if (p.coeff == 0.0) continue;
+    if (p.coeff == 0.0)
+      continue;
     const double e = std::exp(-p.alpha * r2);
     switch (p.n) {
-      case 0: acc += p.coeff * e / (r_safe * r_safe); break;
-      case 1: acc += p.coeff * e / r_safe; break;
-      case 2: acc += p.coeff * e; break;
-      case 3: acc += p.coeff * r * e; break;
-      default: acc += p.coeff * std::pow(r_safe, p.n - 2) * e; break;
+      case 0:
+        acc += p.coeff * e / (r_safe * r_safe);
+        break;
+      case 1:
+        acc += p.coeff * e / r_safe;
+        break;
+      case 2:
+        acc += p.coeff * e;
+        break;
+      case 3:
+        acc += p.coeff * r * e;
+        break;
+      default:
+        acc += p.coeff * std::pow(r_safe, p.n - 2) * e;
+        break;
     }
   }
   return acc;
@@ -2703,9 +2804,8 @@ inline std::string canon_elem_sym_rel(const std::string& raw) {
   std::string out;
   for (char ch : raw) {
     if (std::isalpha(static_cast<unsigned char>(ch))) {
-      out.push_back(out.empty()
-                        ? static_cast<char>(std::toupper(static_cast<unsigned char>(ch)))
-                        : static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+      out.push_back(out.empty() ? static_cast<char>(std::toupper(static_cast<unsigned char>(ch)))
+                                : static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
     }
   }
   return out;
@@ -2716,8 +2816,7 @@ inline std::string canon_elem_sym_rel(const std::string& raw) {
 SOECPAtomSpec parse_so_ecp_spec(const std::string& text, const std::string& target_symbol) {
   SOECPAtomSpec out;
   out.symbol = target_symbol;
-  const std::string canon_target =
-      target_symbol.empty() ? std::string{} : canon_elem_sym_rel(target_symbol);
+  const std::string canon_target = target_symbol.empty() ? std::string{} : canon_elem_sym_rel(target_symbol);
 
   std::istringstream iss(text);
   std::string line;
@@ -2728,12 +2827,15 @@ SOECPAtomSpec parse_so_ecp_spec(const std::string& text, const std::string& targ
 
   while (std::getline(iss, line)) {
     const auto hash_pos = line.find('#');
-    if (hash_pos != std::string::npos) line = line.substr(0, hash_pos);
+    if (hash_pos != std::string::npos)
+      line = line.substr(0, hash_pos);
     std::istringstream ls(line);
     std::vector<std::string> toks;
     std::string tk;
-    while (ls >> tk) toks.push_back(tk);
-    if (toks.empty()) continue;
+    while (ls >> tk)
+      toks.push_back(tk);
+    if (toks.empty())
+      continue;
 
     const std::string t0 = lower_trim_rel(toks[0]);
     if (t0 == "ecp") {
@@ -2744,7 +2846,8 @@ SOECPAtomSpec parse_so_ecp_spec(const std::string& text, const std::string& targ
       in_so_section = true;
       continue;
     }
-    if (t0 == "end") break;
+    if (t0 == "end")
+      break;
 
     if (toks.size() >= 3 && lower_trim_rel(toks[1]) == "nelec") {
       const std::string sym = canon_elem_sym_rel(toks[0]);
@@ -2756,22 +2859,26 @@ SOECPAtomSpec parse_so_ecp_spec(const std::string& text, const std::string& targ
       continue;
     }
 
-    if (toks.size() >= 2 && !std::isdigit(static_cast<unsigned char>(toks[0][0])) &&
-        toks[0][0] != '-' && toks[0][0] != '+') {
+    if (toks.size() >= 2 && !std::isdigit(static_cast<unsigned char>(toks[0][0])) && toks[0][0] != '-' &&
+        toks[0][0] != '+') {
       const std::string sym = canon_elem_sym_rel(toks[0]);
       active_elem = canon_target.empty() || (sym == canon_target);
-      if (!active_elem) continue;
-      if (out.symbol.empty()) out.symbol = sym;
+      if (!active_elem)
+        continue;
+      if (out.symbol.empty())
+        out.symbol = sym;
       const int lm = parse_ang_mom_letter(toks[1]);
       if (lm >= -1) {
         cur_l = lm;
         cur_is_so = in_so_section || (toks.size() >= 3 && lower_trim_rel(toks[2]) == "so");
-        if (cur_l > out.l_max) out.l_max = cur_l;
+        if (cur_l > out.l_max)
+          out.l_max = cur_l;
       }
       continue;
     }
 
-    if (!active_elem) continue;
+    if (!active_elem)
+      continue;
     // Primitive line: `n  alpha  c_arep  [c_sorep]`
     if (toks.size() >= 3) {
       char* endp = nullptr;
@@ -2805,13 +2912,20 @@ SOECPAtomSpec parse_so_ecp_spec(const std::string& text, const std::string& targ
 }
 
 QuadratureRule get_so_ecp_quadrature_rule(int quad_points) {
-  if (quad_points <= 6) return get_quadrature_rule("octahedron-6");
-  if (quad_points == 12) return get_quadrature_rule("icosahedron-12");
-  if (quad_points == 14) return get_quadrature_rule("lebedev-14");
-  if (quad_points == 24) return get_quadrature_rule("spherical-24");
-  if (quad_points == 26) return get_quadrature_rule("lebedev-26");
-  if (quad_points == 38) return get_quadrature_rule("lebedev-38");
-  if (quad_points == 50) return get_quadrature_rule("lebedev-50");
+  if (quad_points <= 6)
+    return get_quadrature_rule("octahedron-6");
+  if (quad_points == 12)
+    return get_quadrature_rule("icosahedron-12");
+  if (quad_points == 14)
+    return get_quadrature_rule("lebedev-14");
+  if (quad_points == 24)
+    return get_quadrature_rule("spherical-24");
+  if (quad_points == 26)
+    return get_quadrature_rule("lebedev-26");
+  if (quad_points == 38)
+    return get_quadrature_rule("lebedev-38");
+  if (quad_points == 50)
+    return get_quadrature_rule("lebedev-50");
   try {
     return get_quadrature_rule("lebedev-" + std::to_string(quad_points));
   } catch (...) {
@@ -2823,21 +2937,30 @@ SOECPEvaluator::SOECPEvaluator(const SystemSpec& eff_sys,
                                const std::vector<const SOECPAtomSpec*>& atom_specs,
                                const SOECPOptions& opts)
     : eff_sys_(eff_sys), opts_(opts) {
+  if (opts_.marginalize_spins && opts_.marginal_spin_max_electrons > kMaxMarginalSpinElectrons) {
+    throw std::invalid_argument("SOECPEvaluator: marginal_spin_max_electrons exceeds kMaxMarginalSpinElectrons (20)");
+  }
   rule_ = get_so_ecp_quadrature_rule(opts_.quad_points);
   obs_rule_ = get_so_ecp_quadrature_rule(std::max(opts_.quad_points, 38));
 
   for (std::size_t ia = 0; ia < eff_sys_.atoms.size() && ia < atom_specs.size(); ++ia) {
     const SOECPAtomSpec* sp = atom_specs[ia];
-    if (sp == nullptr) continue;
+    if (sp == nullptr)
+      continue;
     int l_max = 0;
     bool has_nl = false;
     for (const auto& t : sp->terms) {
       if (t.l >= 0 && t.coeff != 0.0) {
         has_nl = true;
-        if (t.l > l_max) l_max = t.l;
+        if (t.l > l_max)
+          l_max = t.l;
       }
     }
-    if (!has_nl) continue;
+    if (!has_nl)
+      continue;
+    if (l_max >= kMaxSoEcpL) {
+      throw std::invalid_argument("SOECPEvaluator: ECP angular momentum l_max >= kMaxSoEcpL (16)");
+    }
 
     SOECPAtomEntry ent;
     ent.atom_idx = ia;
@@ -2845,9 +2968,11 @@ SOECPEvaluator::SOECPEvaluator(const SystemSpec& eff_sys,
     ent.arep_channels.resize(static_cast<std::size_t>(l_max + 1));
     ent.sorep_channels.resize(static_cast<std::size_t>(l_max + 1));
     for (const auto& t : sp->terms) {
-      if (t.l < 0 || t.coeff == 0.0) continue;
+      if (t.l < 0 || t.coeff == 0.0)
+        continue;
       if (t.is_so) {
-        if (t.l >= 1) ent.sorep_channels[static_cast<std::size_t>(t.l)].push_back(t);
+        if (t.l >= 1)
+          ent.sorep_channels[static_cast<std::size_t>(t.l)].push_back(t);
       } else {
         ent.arep_channels[static_cast<std::size_t>(t.l)].push_back(t);
       }
@@ -2859,10 +2984,8 @@ SOECPEvaluator::SOECPEvaluator(const SystemSpec& eff_sys,
       const double r2 = r * r;
       double vmax = 0.0;
       for (int l = 0; l <= l_max; ++l) {
-        vmax = std::max(vmax, std::abs(eval_so_ecp_channel(
-                                  ent.arep_channels[static_cast<std::size_t>(l)], r, r2)));
-        vmax = std::max(vmax, std::abs(eval_so_ecp_channel(
-                                  ent.sorep_channels[static_cast<std::size_t>(l)], r, r2)));
+        vmax = std::max(vmax, std::abs(eval_so_ecp_channel(ent.arep_channels[static_cast<std::size_t>(l)], r, r2)));
+        vmax = std::max(vmax, std::abs(eval_so_ecp_channel(ent.sorep_channels[static_cast<std::size_t>(l)], r, r2)));
       }
       if (vmax > opts_.cutoff_tol) {
         r_cut = std::min(20.0, r + 0.02);
@@ -2879,7 +3002,8 @@ namespace {
 inline void legendre_p_and_deriv(int l_max, double x, double* p_out, double* dp_out) noexcept {
   p_out[0] = 1.0;
   dp_out[0] = 0.0;
-  if (l_max <= 0) return;
+  if (l_max <= 0)
+    return;
   p_out[1] = x;
   dp_out[1] = 1.0;
   for (int l = 2; l <= l_max; ++l) {
@@ -2898,7 +3022,8 @@ std::complex<double> SOECPEvaluator::eval_nonlocal(const SpinorCapableWavefuncti
                                                    bool sorep_only,
                                                    bool use_obs_grid,
                                                    const double* fixed_so3_rotations) const {
-  if (!active()) return {0.0, 0.0};
+  if (!active())
+    return {0.0, 0.0};
   const std::size_t ne = eff_sys_.num_electrons();
   const std::size_t K = wf.effective_determinants();
   const std::size_t knn = K * ne * ne;
@@ -2913,9 +3038,14 @@ std::complex<double> SOECPEvaluator::eval_nonlocal(const SpinorCapableWavefuncti
   core::MatrixView<double> r_trial = core::make_arena_matrix<double>(arena, ne, 3, false);
   std::memcpy(r_trial.data(), R_ne3.data(), ne * 3 * sizeof(double));
 
-  const bool do_marg = opts_.marginalize_spins && !wf.is_continuous_spin() &&
-                       wf.has_spin_free_components() && ne >= 1 &&
-                       static_cast<int>(ne) <= opts_.marginal_spin_max_electrons;
+  if (opts_.marginalize_spins && !wf.is_continuous_spin() &&
+      opts_.marginal_spin_max_electrons > kMaxMarginalSpinElectrons) {
+    throw std::invalid_argument(
+        "SOECPEvaluator::eval_nonlocal: marginal_spin_max_electrons exceeds kMaxMarginalSpinElectrons (20)");
+  }
+  const bool do_marg = opts_.marginalize_spins && !wf.is_continuous_spin() && wf.has_spin_free_components() &&
+                       ne >= 1 && static_cast<int>(ne) <= opts_.marginal_spin_max_electrons &&
+                       ne <= static_cast<std::size_t>(kMaxMarginalSpinElectrons);
 
   // Base evaluation at R:
   double* comp_base = wf.has_spin_free_components() ? arena.alloc<double>(4 * knn) : nullptr;
@@ -2923,10 +3053,10 @@ std::complex<double> SOECPEvaluator::eval_nonlocal(const SpinorCapableWavefuncti
     wf.eval_spinor_components_primal(R_ne3, comp_base, arena);
   }
 
-  auto eval_spin_psi_from_comp = [&](const double* comp_ptr,
-                                     core::ConstMatrixView pos_v,
+  auto eval_spin_psi_from_comp = [&](const double* comp_ptr, core::ConstMatrixView pos_v,
                                      const double* s_vec) -> PsiVal {
-    if (comp_ptr == nullptr) return wf.eval_log_psi_with_spins(pos_v, s_vec, arena);
+    if (comp_ptr == nullptr)
+      return wf.eval_log_psi_with_spins(pos_v, s_vec, arena);
     core::ArenaScope sub(arena);
     const double* u_re = comp_ptr + 0 * knn;
     const double* u_im = comp_ptr + 1 * knn;
@@ -2936,10 +3066,8 @@ std::complex<double> SOECPEvaluator::eval_nonlocal(const SpinorCapableWavefuncti
     cdouble* alpha = arena.alloc<cdouble>(K);
     for (std::size_t k = 0; k < K; ++k) {
       for (std::size_t i = 0; i < ne; ++i) {
-        const cdouble cu = wf.is_continuous_spin() ? std::polar(1.0, s_vec[i])
-                                                   : cdouble(0.5 * (1.0 + s_vec[i]), 0.0);
-        const cdouble cd = wf.is_continuous_spin() ? std::polar(1.0, -s_vec[i])
-                                                   : cdouble(0.5 * (1.0 - s_vec[i]), 0.0);
+        const cdouble cu = wf.is_continuous_spin() ? std::polar(1.0, s_vec[i]) : cdouble(0.5 * (1.0 + s_vec[i]), 0.0);
+        const cdouble cd = wf.is_continuous_spin() ? std::polar(1.0, -s_vec[i]) : cdouble(0.5 * (1.0 - s_vec[i]), 0.0);
         for (std::size_t m = 0; m < ne; ++m) {
           const std::size_t idx = (k * ne + i) * ne + m;
           A_all[idx] = cu * cdouble(u_re[idx], u_im[idx]) + cd * cdouble(d_re[idx], d_im[idx]);
@@ -2955,18 +3083,20 @@ std::complex<double> SOECPEvaluator::eval_nonlocal(const SpinorCapableWavefuncti
   };
 
   if (do_marg) {
-    const std::size_t n_cfg = (std::size_t(1) << ne);
+    const std::size_t n_cfg = static_cast<std::size_t>(std::uint64_t{1} << ne);
     PsiVal* pv_base = arena.alloc<PsiVal>(n_cfg);
     double max_la = -std::numeric_limits<double>::infinity();
-    double s_vec[16]{};
+    double* s_vec = arena.alloc_zero<double>(ne);
     for (std::size_t m = 0; m < n_cfg; ++m) {
-      for (std::size_t i = 0; i < ne; ++i) s_vec[i] = ((m >> (ne - 1 - i)) & 1U) ? -1.0 : 1.0;
+      for (std::size_t i = 0; i < ne; ++i)
+        s_vec[i] = ((m >> (ne - 1 - i)) & 1U) ? -1.0 : 1.0;
       pv_base[m] = eval_spin_psi_from_comp(comp_base, R_ne3, s_vec);
       if (std::isfinite(pv_base[m].log_abs) && pv_base[m].log_abs > max_la) {
         max_la = pv_base[m].log_abs;
       }
     }
-    if (!std::isfinite(max_la)) return {0.0, 0.0};
+    if (!std::isfinite(max_la))
+      return {0.0, 0.0};
     cdouble* psi0_m = arena.alloc<cdouble>(n_cfg);
     double denom = 0.0;
     for (std::size_t m = 0; m < n_cfg; ++m) {
@@ -2975,18 +3105,22 @@ std::complex<double> SOECPEvaluator::eval_nonlocal(const SpinorCapableWavefuncti
                       : cdouble(0.0, 0.0);
       denom += std::norm(psi0_m[m]);
     }
-    if (!(denom > 0.0)) return {0.0, 0.0};
+    if (!(denom > 0.0))
+      return {0.0, 0.0};
 
     cdouble total_num{0.0, 0.0};
     double* comp_q = arena.alloc<double>(4 * knn);
     cdouble* psiq_m = arena.alloc<cdouble>(n_cfg);
-    double p_leg[16]{}, dp_leg[16]{}, v_sc[16]{}, v_so[16]{};
+    double p_leg[kMaxSoEcpL]{}, dp_leg[kMaxSoEcpL]{}, v_sc[kMaxSoEcpL]{}, v_so[kMaxSoEcpL]{};
 
     for (std::size_t ie = 0; ie < ne; ++ie) {
       const std::size_t bit_i = (std::size_t(1) << (ne - 1 - ie));
       const double rx = R3(ie, 0), ry = R3(ie, 1), rz = R3(ie, 2);
       for (std::size_t ea = 0; ea < entries_.size(); ++ea) {
         const auto& ent = entries_[ea];
+        if (ent.l_max < 0 || ent.l_max >= kMaxSoEcpL) {
+          throw std::invalid_argument("SOECPEvaluator::eval_nonlocal: ent.l_max out of range");
+        }
         const auto& ac = eff_sys_.atoms[ent.atom_idx].coords;
         const double dx = rx - ac[0], dy = ry - ac[1], dz = rz - ac[2];
         const double r2 = dx * dx + dy * dy + dz * dz;
@@ -2998,7 +3132,8 @@ std::complex<double> SOECPEvaluator::eval_nonlocal(const SpinorCapableWavefuncti
           // Match `so_ecp.py`: draw rotation for every `(ie, ea)` pair consistently
           sample_so3_quaternion(rng, rot);
         }
-        if (r >= ent.r_cut || r < 1e-12) continue;
+        if (r >= ent.r_cut || r < 1e-12)
+          continue;
 
         double max_ch = 0.0;
         for (int l = 0; l <= ent.l_max; ++l) {
@@ -3006,7 +3141,8 @@ std::complex<double> SOECPEvaluator::eval_nonlocal(const SpinorCapableWavefuncti
           v_so[l] = (l >= 1) ? eval_so_ecp_channel(ent.sorep_channels[l], r, r2) : 0.0;
           max_ch = std::max(max_ch, std::max(std::abs(v_sc[l]), std::abs(v_so[l])));
         }
-        if (max_ch <= opts_.cutoff_tol) continue;
+        if (max_ch <= opts_.cutoff_tol)
+          continue;
 
         const double rh[3] = {dx / r, dy / r, dz / r};
         for (std::size_t q = 0; q < nq; ++q) {
@@ -3020,7 +3156,8 @@ std::complex<double> SOECPEvaluator::eval_nonlocal(const SpinorCapableWavefuncti
           double k_sc = 0.0, k_so = 0.0;
           for (int l = 0; l <= ent.l_max; ++l) {
             k_sc += (2.0 * l + 1.0) * v_sc[l] * p_leg[l];
-            if (l >= 1) k_so += 0.5 * (2.0 * l + 1.0) * v_so[l] * dp_leg[l];
+            if (l >= 1)
+              k_so += 0.5 * (2.0 * l + 1.0) * v_so[l] * dp_leg[l];
           }
           k_sc *= qrule.weights[q];
           k_so *= qrule.weights[q];
@@ -3031,24 +3168,23 @@ std::complex<double> SOECPEvaluator::eval_nonlocal(const SpinorCapableWavefuncti
           wf.eval_spinor_components_primal(r_trial, comp_q, arena);
 
           for (std::size_t m = 0; m < n_cfg; ++m) {
-            for (std::size_t i = 0; i < ne; ++i) s_vec[i] = ((m >> (ne - 1 - i)) & 1U) ? -1.0 : 1.0;
+            for (std::size_t i = 0; i < ne; ++i)
+              s_vec[i] = ((m >> (ne - 1 - i)) & 1U) ? -1.0 : 1.0;
             const PsiVal pvq = eval_spin_psi_from_comp(comp_q, r_trial, s_vec);
-            psiq_m[m] = std::isfinite(pvq.log_abs)
-                            ? std::polar(std::exp(pvq.log_abs - max_la), pvq.sign_or_phase)
-                            : cdouble(0.0, 0.0);
+            psiq_m[m] = std::isfinite(pvq.log_abs) ? std::polar(std::exp(pvq.log_abs - max_la), pvq.sign_or_phase)
+                                                   : cdouble(0.0, 0.0);
           }
 
           // w_q = om x r_hat (`so_ecp.py:424`):
-          const double wq[3] = {om[1] * rh[2] - om[2] * rh[1],
-                                om[2] * rh[0] - om[0] * rh[2],
+          const double wq[3] = {om[1] * rh[2] - om[2] * rh[1], om[2] * rh[0] - om[0] * rh[2],
                                 om[0] * rh[1] - om[1] * rh[0]};
           for (std::size_t m = 0; m < n_cfg; ++m) {
             const double si = ((m & bit_i) != 0) ? -1.0 : 1.0;
             const cdouble p_same = psiq_m[m];
             const cdouble p_flip = psiq_m[m ^ bit_i];
-            total_num += std::conj(psi0_m[m]) *
-                         (k_sc * p_same + k_so * (cdouble(0.0, si * wq[2]) * p_same +
-                                                  cdouble(si * wq[1], wq[0]) * p_flip));
+            total_num +=
+                std::conj(psi0_m[m]) *
+                (k_sc * p_same + k_so * (cdouble(0.0, si * wq[2]) * p_same + cdouble(si * wq[1], wq[0]) * p_flip));
           }
         }
         r_trial(ie, 0) = rx;
@@ -3061,19 +3197,23 @@ std::complex<double> SOECPEvaluator::eval_nonlocal(const SpinorCapableWavefuncti
 
   // Single-spin path (`has_spin_free_components` evaluates `same` and `flip` from 1 `comp_q` pass!):
   const PsiVal psi0 = eval_spin_psi_from_comp(comp_base, R_ne3, spins);
-  if (!std::isfinite(psi0.log_abs)) return {0.0, 0.0};
+  if (!std::isfinite(psi0.log_abs))
+    return {0.0, 0.0};
 
   cdouble total_vnl{0.0, 0.0};
   double* comp_q = wf.has_spin_free_components() ? arena.alloc<double>(4 * knn) : nullptr;
   double* s_flip = arena.alloc<double>(ne);
   std::memcpy(s_flip, spins, ne * sizeof(double));
-  double p_leg[16]{}, dp_leg[16]{}, v_sc[16]{}, v_so[16]{};
+  double p_leg[kMaxSoEcpL]{}, dp_leg[kMaxSoEcpL]{}, v_sc[kMaxSoEcpL]{}, v_so[kMaxSoEcpL]{};
 
   for (std::size_t ie = 0; ie < ne; ++ie) {
     const double si = spins[ie];
     const double rx = R3(ie, 0), ry = R3(ie, 1), rz = R3(ie, 2);
     for (std::size_t ea = 0; ea < entries_.size(); ++ea) {
       const auto& ent = entries_[ea];
+      if (ent.l_max < 0 || ent.l_max >= kMaxSoEcpL) {
+        throw std::invalid_argument("SOECPEvaluator::eval_nonlocal: ent.l_max out of range");
+      }
       const auto& ac = eff_sys_.atoms[ent.atom_idx].coords;
       const double dx = rx - ac[0], dy = ry - ac[1], dz = rz - ac[2];
       const double r2 = dx * dx + dy * dy + dz * dz;
@@ -3084,7 +3224,8 @@ std::complex<double> SOECPEvaluator::eval_nonlocal(const SpinorCapableWavefuncti
       } else if (do_rot) {
         sample_so3_quaternion(rng, rot);
       }
-      if (r >= ent.r_cut || r < 1e-12) continue;
+      if (r >= ent.r_cut || r < 1e-12)
+        continue;
 
       double max_ch = 0.0;
       for (int l = 0; l <= ent.l_max; ++l) {
@@ -3092,7 +3233,8 @@ std::complex<double> SOECPEvaluator::eval_nonlocal(const SpinorCapableWavefuncti
         v_so[l] = (l >= 1) ? eval_so_ecp_channel(ent.sorep_channels[l], r, r2) : 0.0;
         max_ch = std::max(max_ch, std::max(std::abs(v_sc[l]), std::abs(v_so[l])));
       }
-      if (max_ch <= opts_.cutoff_tol) continue;
+      if (max_ch <= opts_.cutoff_tol)
+        continue;
 
       const double rh[3] = {dx / r, dy / r, dz / r};
       for (std::size_t q = 0; q < nq; ++q) {
@@ -3106,7 +3248,8 @@ std::complex<double> SOECPEvaluator::eval_nonlocal(const SpinorCapableWavefuncti
         double k_sc = 0.0, k_so = 0.0;
         for (int l = 0; l <= ent.l_max; ++l) {
           k_sc += (2.0 * l + 1.0) * v_sc[l] * p_leg[l];
-          if (l >= 1) k_so += 0.5 * (2.0 * l + 1.0) * v_so[l] * dp_leg[l];
+          if (l >= 1)
+            k_so += 0.5 * (2.0 * l + 1.0) * v_so[l] * dp_leg[l];
         }
         k_sc *= qrule.weights[q];
         k_so *= qrule.weights[q];
@@ -3119,11 +3262,10 @@ std::complex<double> SOECPEvaluator::eval_nonlocal(const SpinorCapableWavefuncti
           wf.eval_spinor_components_primal(r_trial, comp_q, arena);
         }
         const PsiVal pv_same = eval_spin_psi_from_comp(comp_q, r_trial, spins);
-        const cdouble rho_same =
-            std::isfinite(pv_same.log_abs)
-                ? std::polar(std::exp(std::min(pv_same.log_abs - psi0.log_abs, 50.0)),
-                             pv_same.sign_or_phase - psi0.sign_or_phase)
-                : cdouble(0.0, 0.0);
+        const cdouble rho_same = std::isfinite(pv_same.log_abs)
+                                     ? std::polar(std::exp(std::min(pv_same.log_abs - psi0.log_abs, 50.0)),
+                                                  pv_same.sign_or_phase - psi0.sign_or_phase)
+                                     : cdouble(0.0, 0.0);
 
         cdouble rho_flip{0.0, 0.0};
         if (std::abs(k_so) > 0.0) {
@@ -3136,12 +3278,10 @@ std::complex<double> SOECPEvaluator::eval_nonlocal(const SpinorCapableWavefuncti
           }
         }
 
-        const double wq[3] = {om[1] * rh[2] - om[2] * rh[1],
-                              om[2] * rh[0] - om[0] * rh[2],
+        const double wq[3] = {om[1] * rh[2] - om[2] * rh[1], om[2] * rh[0] - om[0] * rh[2],
                               om[0] * rh[1] - om[1] * rh[0]};
-        total_vnl += k_sc * rho_same +
-                     k_so * (cdouble(0.0, si * wq[2]) * rho_same +
-                             cdouble(si * wq[1], wq[0]) * rho_flip);
+        total_vnl +=
+            k_sc * rho_same + k_so * (cdouble(0.0, si * wq[2]) * rho_same + cdouble(si * wq[1], wq[0]) * rho_flip);
       }
       r_trial(ie, 0) = rx;
       r_trial(ie, 1) = ry;
@@ -3151,12 +3291,11 @@ std::complex<double> SOECPEvaluator::eval_nonlocal(const SpinorCapableWavefuncti
   return total_vnl;
 }
 
-SpinOrbitObservableResult SOECPEvaluator::eval_spin_orbit_observable(
-    const SpinorCapableWavefunction& wf,
-    core::ConstMatrixView R_ne3,
-    const double* spins_override,
-    const std::array<double, 3>& center,
-    core::Arena& arena) const {
+SpinOrbitObservableResult SOECPEvaluator::eval_spin_orbit_observable(const SpinorCapableWavefunction& wf,
+                                                                     core::ConstMatrixView R_ne3,
+                                                                     const double* spins_override,
+                                                                     const std::array<double, 3>& center,
+                                                                     core::Arena& arena) const {
   SpinOrbitObservableResult out{};
   core::PCG64 dummy_rng(0ULL);
   out.e_so = eval_nonlocal(wf, R_ne3, spins_override, dummy_rng, arena,
@@ -3178,8 +3317,8 @@ SpinOrbitObservableResult SOECPEvaluator::eval_spin_orbit_observable(
   for (std::size_t i = 0; i < ne; ++i) {
     const double xr = R3(i, 0) - center[0];
     const double yr = R3(i, 1) - center[1];
-    lz += cdouble(0.0, -1.0) * (xr * cdouble(gre[3 * i + 1], gim[3 * i + 1]) -
-                                yr * cdouble(gre[3 * i + 0], gim[3 * i + 0]));
+    lz += cdouble(0.0, -1.0) *
+          (xr * cdouble(gre[3 * i + 1], gim[3 * i + 1]) - yr * cdouble(gre[3 * i + 0], gim[3 * i + 0]));
     sz += 0.5 * spins[i];
   }
   out.sz = sz;
@@ -3199,9 +3338,12 @@ void eval_spinor_ghf_slater_matrix(const SpinorGhfSpec& spec,
   const std::size_t ne = spec.system.num_electrons();
   const std::size_t nao = spec.basis.num_ao();
   if (!spec.valid() || ne == 0 || nao == 0) {
-    if (target_re_n_x_n_out != nullptr) std::memset(target_re_n_x_n_out, 0, ne * ne * sizeof(double));
-    if (target_im_n_x_n_out != nullptr) std::memset(target_im_n_x_n_out, 0, ne * ne * sizeof(double));
-    if (psi_out != nullptr) *psi_out = PsiVal{0.0, -std::numeric_limits<double>::infinity(), true};
+    if (target_re_n_x_n_out != nullptr)
+      std::memset(target_re_n_x_n_out, 0, ne * ne * sizeof(double));
+    if (target_im_n_x_n_out != nullptr)
+      std::memset(target_im_n_x_n_out, 0, ne * ne * sizeof(double));
+    if (psi_out != nullptr)
+      *psi_out = PsiVal{0.0, -std::numeric_limits<double>::infinity(), true};
     return;
   }
 
@@ -3211,8 +3353,7 @@ void eval_spinor_ghf_slater_matrix(const SpinorGhfSpec& spec,
   spec.basis.eval_ao_batch(R3, ao);
 
   const bool has_im =
-      (spec.mo_coeff_im.rank() == 2 && spec.mo_coeff_im.dim(0) == 2 * nao &&
-       spec.mo_coeff_im.dim(1) == ne);
+      (spec.mo_coeff_im.rank() == 2 && spec.mo_coeff_im.dim(0) == 2 * nao && spec.mo_coeff_im.dim(1) == ne);
   const double* cr_up = spec.mo_coeff_re.data();
   const double* cr_dn = spec.mo_coeff_re.data() + nao * ne;
   const double* ci_up = has_im ? spec.mo_coeff_im.data() : nullptr;
@@ -3237,8 +3378,10 @@ void eval_spinor_ghf_slater_matrix(const SpinorGhfSpec& spec,
       }
       const cdouble val = cu * cdouble(ur, ui) + cd * cdouble(dr, di);
       mat[i * ne + j] = val;
-      if (target_re_n_x_n_out != nullptr) target_re_n_x_n_out[i * ne + j] = val.real();
-      if (target_im_n_x_n_out != nullptr) target_im_n_x_n_out[i * ne + j] = val.imag();
+      if (target_re_n_x_n_out != nullptr)
+        target_re_n_x_n_out[i * ne + j] = val.real();
+      if (target_im_n_x_n_out != nullptr)
+        target_im_n_x_n_out[i * ne + j] = val.imag();
     }
   }
 

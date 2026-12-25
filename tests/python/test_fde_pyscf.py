@@ -42,12 +42,14 @@ import subprocess
 import sys
 
 import numpy as np
-import pyscf
+import pytest
+
+pytest.importorskip("pyscf.gto")
+pytest.importorskip("scipy")
 from pyscf import dft
 from pyscf import gto
 from pyscf import scf
 from pyscf.dft import numint
-import pytest
 
 import nodusformer_fde as nfde
 from nodusformer_fde import fde_pyscf

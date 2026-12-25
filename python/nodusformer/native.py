@@ -1,30 +1,12 @@
 """Native NodusFormer and FiR-NodusFormer evaluation on a CUDA device or the CPU."""
 
-from importlib import import_module
-from importlib.machinery import PathFinder
-from pathlib import Path
-import sys
+from collections.abc import Mapping
+import json
 from threading import Lock
 
 import numpy as np
 
-
-def _bindings():
-    try:
-        return import_module('ferminet_cpp')
-    except ModuleNotFoundError as exc:
-        if exc.name != 'ferminet_cpp':
-            raise
-        root = Path(__file__).resolve().parents[2]
-        paths = [str(root / build / 'python') for build in ('build_cuda', 'build', 'build_cpu')]
-        spec = PathFinder.find_spec('ferminet_cpp', paths)
-        if spec is None:
-            raise ImportError(
-                'Build the ferminet_cpp_py CMake target for this Python interpreter '
-                'and put its build/python directory on PYTHONPATH.'
-            ) from exc
-        sys.path.append(str(Path(spec.origin).parent))
-        return import_module('ferminet_cpp')
+from ._bindings import import_ferminet_cpp
 
 
 def _seed(key):
@@ -53,7 +35,7 @@ def _parameter_leaves(tree):
 class _NativeNodusFormer:
     def __init__(self, nspins, charges, device, precision, device_id, workspace_mib, options,
                  arch='nodusformer'):
-        self._fc = fc = _bindings()
+        self._fc = fc = import_ferminet_cpp()
         if device not in ('auto', 'cuda', 'cpu'):
             raise ValueError("device must be 'auto', 'cuda' or 'cpu'")
         if precision not in ('fp32', 'fp64', 'tf32'):
@@ -181,99 +163,94 @@ def _normalize_native_options(precision, options, label):
     return precision
 
 
-def _v2_tier_options(
-    *,
-    determinants,
-    embed_dim,
-    num_heads,
-    heads_dim,
-    qk_dim,
-    lowrank_rank,
-    attn_mode,
-    jastrow_hidden_dim,
-):
-    return {
-        'num_layers': 4,
-        'embed_dim': embed_dim,
-        'mlp_hidden_dims': [embed_dim],
-        'num_heads': num_heads,
-        'heads_dim': heads_dim,
-        'qk_dim': qk_dim,
-        'dense_steps': [1, 2, 3],
-        'use_layer_norm': True,
-        'lowrank_rank': lowrank_rank,
-        'use_neural_pair_jastrow': True,
-        'pair_jastrow_ctx_dim': 16,
-        'pair_jastrow_hidden_dim': jastrow_hidden_dim,
-        'pair_jastrow_scale': 0.5,
-        'pair_jastrow_r0': 3.5,
-        'determinants': determinants,
-        'bias_orbitals': True,
-        'envelope': 'isotropic',
-        'jastrow': 'simple_ee',
-        'rescale_inputs': True,
-        'attn_mode': attn_mode,
-        'use_attn_out_proj': True,
-        'use_det_weights': False,
-        'envelope_sigma_min': 0.05,
-        'pair_rbf_profile': 'core_resolved',
-        'use_l0_residual': True,
-        'use_mb_jastrow': True,
-        'mb_jastrow_hidden_dim': jastrow_hidden_dim,
-    }
+_NODUSFORMER_TIERS = (
+    's1',
+    's1_hybrid',
+    's2',
+    's2_hybrid',
+    's2_wide',
+    's2_wide_hybrid',
+    'compact',
+)
 
+_NODUSFORMER_WF_KEYS = (
+    'num_layers',
+    'embed_dim',
+    'mlp_hidden_dims',
+    'num_heads',
+    'heads_dim',
+    'qk_dim',
+    'dense_steps',
+    'use_layer_norm',
+    'lowrank_rank',
+    'use_neural_pair_jastrow',
+    'pair_jastrow_ctx_dim',
+    'pair_jastrow_hidden_dim',
+    'pair_jastrow_scale',
+    'pair_jastrow_r0',
+    'pair_jastrow_cutoff',
+    'attn_mode',
+    'use_attn_out_proj',
+    'use_det_weights',
+    'envelope_sigma_min',
+    'pair_rbf_profile',
+    'use_l0_residual',
+    'use_mb_jastrow',
+    'mb_jastrow_hidden_dim',
+    'use_en_jastrow',
+    'en_jastrow_init_cusp_frac',
+    'normalize_envelope_pi',
+    'normalize_lowrank_heads',
+    'zora_envelope_init',
+    'lowrank_v_kfac_kronecker',
+)
 
-NODUSFORMER_PRESETS = {
-    's1': _v2_tier_options(
-        determinants=16, embed_dim=48, num_heads=4, heads_dim=16, qk_dim=16,
-        lowrank_rank=32, attn_mode='dense_v', jastrow_hidden_dim=48,
-    ),
-    's1_hybrid': _v2_tier_options(
-        determinants=16, embed_dim=48, num_heads=4, heads_dim=16, qk_dim=16,
-        lowrank_rank=32, attn_mode='hybrid', jastrow_hidden_dim=48,
-    ),
-    's2': _v2_tier_options(
-        determinants=24, embed_dim=64, num_heads=4, heads_dim=24, qk_dim=16,
-        lowrank_rank=32, attn_mode='dense_v', jastrow_hidden_dim=48,
-    ),
-    's2_hybrid': _v2_tier_options(
-        determinants=24, embed_dim=64, num_heads=4, heads_dim=24, qk_dim=16,
-        lowrank_rank=32, attn_mode='hybrid', jastrow_hidden_dim=48,
-    ),
-    's2_wide': _v2_tier_options(
-        determinants=24, embed_dim=64, num_heads=4, heads_dim=32, qk_dim=16,
-        lowrank_rank=32, attn_mode='dense_v', jastrow_hidden_dim=64,
-    ),
-    's2_wide_hybrid': _v2_tier_options(
-        determinants=24, embed_dim=64, num_heads=4, heads_dim=32, qk_dim=16,
-        lowrank_rank=32, attn_mode='hybrid', jastrow_hidden_dim=64,
-    ),
-}
-
-_PRESET_ALIASES = {
-    's1_dv64': 's1',
-    's1_hyb64': 's1_hybrid',
-    's2_dv96': 's2',
-    's2_hyb96': 's2_hybrid',
-    's2_dv128': 's2_wide',
-    's2_128': 's2_wide',
-    's2_hyb128': 's2_wide_hybrid',
-}
+_NETWORK_TOP_KEYS = (
+    'determinants',
+    'bias_orbitals',
+    'envelope',
+    'jastrow',
+    'rescale_inputs',
+    'zora_features',
+)
 
 
 def nodusformer_preset_options(preset):
     """Return a copy of the NodusFormerWavefunction keyword options for a named tier preset."""
-    key = str(preset).strip().lower().replace('-', '_')
-    if key.startswith('nodusformer_'):
-        key = key[len('nodusformer_'):]
-    key = _PRESET_ALIASES.get(key, key)
-    if key not in NODUSFORMER_PRESETS:
-        valid = ', '.join(sorted(NODUSFORMER_PRESETS))
+    if preset is None or not str(preset).strip():
+        valid = ', '.join(_NODUSFORMER_TIERS)
         raise ValueError(f"Unknown NodusFormer preset {preset!r}; expected one of: {valid}")
-    opts = dict(NODUSFORMER_PRESETS[key])
-    opts['mlp_hidden_dims'] = list(opts['mlp_hidden_dims'])
-    opts['dense_steps'] = list(opts['dense_steps'])
+    fc = import_ferminet_cpp()
+    cfg = fc.FermiNetConfig().apply_nodusformer_preset(str(preset))
+    net_cfg = json.loads(cfg.to_json())['network']
+    nf_cfg = net_cfg['nodusformer']
+    opts = {k: net_cfg[k] for k in _NETWORK_TOP_KEYS}
+    for k in _NODUSFORMER_WF_KEYS:
+        if k in nf_cfg:
+            val = nf_cfg[k]
+            opts[k] = list(val) if isinstance(val, list) else val
     return opts
+
+
+class _NodusFormerPresetMap(Mapping):
+    """Lazy read-only mapping of canonical NodusFormer preset tiers backed by C++."""
+
+    def __iter__(self):
+        return iter(_NODUSFORMER_TIERS)
+
+    def __len__(self):
+        return len(_NODUSFORMER_TIERS)
+
+    def __contains__(self, key):
+        return key in _NODUSFORMER_TIERS
+
+    def __getitem__(self, key):
+        if key not in _NODUSFORMER_TIERS:
+            raise KeyError(key)
+        return nodusformer_preset_options(key)
+
+
+NODUSFORMER_PRESETS = _NodusFormerPresetMap()
 
 
 def make_nodusformer(nspins, charges, *, device='auto', precision='fp32', device_id=0,

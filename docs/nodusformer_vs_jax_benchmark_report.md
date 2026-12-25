@@ -68,7 +68,7 @@
 
 我们在合并 `PR #7` (`4c52419`) 的基础上，分三轮完成了全链路无损优化，核心改动落位于以下源文件：
 
-1. **[net_nodusformer.cu](file:///root/NodusFormer/src/cuda/net_nodusformer.cu) & [net.hpp](file:///root/NodusFormer/include/ferminet/cuda/net.hpp)**：
+1. **[net_nodusformer.cu](../src/cuda/net_nodusformer.cu) & [net.hpp](../include/ferminet/cuda/net.hpp)**：
    - **原生 `T` 精度前向拉普拉斯与算子融合**：新增 `nf_tanh_jet_kernel<T>`（融合可选偏置）、`fused_mlp_out_tanh_res_g0_jet_5p_kernel<T>`（单核融合偏置、`tanh` 二阶导、残差与 `g0_scale`，消除 16 次 `add_bias_jet` 显存往返）以及 `fused_sparse_add_tanh_res_jet_kernel<T>`；在 `eval_log_psi_chunk_impl` 与 `eval_jet_chunk` 中将 11 个细碎 Q/K/V/`w_ga` 投影打包为 3 个宽矩阵 `align4` GEMM。
    - **无序上三角对（$0 \le i < j < N_e$）全链路化**：构建 `build_upair_rbf_primal_kernel`、`build_upair_rbf_8p_kernel`、`sparse_qk_bias_attention_jet_upair_kernel`、`factored_dense_q_bias_attention_jet_accum_upair_kernel`（利用半束寄存器洗牌单遍写出 `q_full.grad` 并以全 32 通道并行规约拉普拉斯）与 `nj_damped_tanh_sum_upair_kernel`（在前向中直接融合欧氏 `simple_ee` Jastrow）。
    - **零显存临时缓冲低秩 `slogdet` Jet 与多尺度子束 LU**：
@@ -79,16 +79,16 @@
      - 将 `eval_log_psi_chunk` 升级为 **4 桶 LRU × 4 直接指针槽** CUDA Graph 缓存（`log_psi_buckets_[4]`），并在 `eval_log_psi_batch` 中令非整块尾部分片直接走轻量级 `ctx.arena()`，彻底根除 `ccECP` 求积与 `MCMC` 交替调用时的图销毁抖动与 `cudaMemcpyAsync` 暂存开销。
    - **参数梯度与 KFAC 共享 Gram 矩阵**：在 `eval_param_grad_chunk` 中预计算并跨注意力层复用 `pair_f^T * pair_f`（3 次降至 1 次）与 `g_post^T * g_post`（4 次降至 1 次），且 KFAC 模式不再分配全量 `spring_buf`。
 
-2. **[kernels.cu](file:///root/NodusFormer/src/cuda/kernels.cu)**：
+2. **[kernels.cu](../src/cuda/kernels.cu)**：
    - **16 字节 `align4` 自动对齐暂存**：在 `cuda_linear_vjp_batched` 与 `cuda_linear_jet` 中检测未满足 16 字节地址对齐或 4 元素步长对齐的权重/梯度/协方差子矩阵（如 `ld = 257` 的 `kfac_A` 或紧随标量块后的 `W`/`dW`），在 256 字节对齐的 `DeviceArena` 中完成高速 `ampere_sgemm` 后通过轻量二维核回写，消除 `cutlass_80_simt_sgemm_..._align1` 回退。
    - **`SPRING` 零散射直接写入**：在 `cuda_linear_vjp_batched` 中利用 `blas::gemm_strided_batched`（`ldc = Cout, strideC = spring_dO.ld()`）将逐行走者权重雅可比直接写入 `spring_dO` 目标列偏移，彻底删除 `d_dw_batch` 与 `scatter_spring_w_kernel`。
    - 保持通用 `unary_jet_kernel` 与 `slater_per_matrix_fp64_kernel` 的双精度提升路径，确保 `FermiNet` 与 `Psiformer` 在单精度模式下仍满足 `< 5e-5` 的严苛拉普拉斯对偶精度。
 
-3. **[opt.cu](file:///root/NodusFormer/src/cuda/opt.cu)**：
+3. **[opt.cu](../src/cuda/opt.cu)**：
    - **原生 FP32 批量 Cholesky KFAC 求逆（带自动逐块 FP64 安全回退）**：在 `GpuKfacOptimizer<float>::update_inverses` 中采用单次锁页内存打包 H2D 传输 + `cusolverDnSpotrfBatched` + `cublasStrsmBatched`，若任一分块 Cholesky 失败或对角主元 `< 1e-5f`，仅对该分块自动回退至双精度特征分解求逆，兼顾微秒级速度与病态曲率鲁棒性。
    - **扩展混合精度 `SPRING` 覆盖范围**：将 `GpuSpringOptimizer` 的 FP32 `syrk`/`Spotrf` + 3 步双精度残差迭代精化阈值下调至 `B >= 128`，全面加速 `B = 256` 分子与重原子训练。
 
-4. **[net_features_jastrow.cu](file:///root/NodusFormer/src/cuda/net_features_jastrow.cu) & [trainer.cpp](file:///root/NodusFormer/src/cuda/trainer.cpp)**：
+4. **[net_features_jastrow.cu](../src/cuda/net_features_jastrow.cu) & [trainer.cpp](../src/cuda/trainer.cpp)**：
    - 用多束合并规约核 `accum_kfac_diag_from_O_small_kernel` / `accum_kfac_diag_from_O_tiled_kernel` 替换单块双精度串行核；将 OBC 距离特征与 `simple_ee` Jastrow 全面切换至原生 `float` 并在 `grad_r_inout == nullptr` 时跳过梯度累加。
    - 按电子数自适应设定 `NodusFormer` 最优 `jet_chunk`（`ne < 14 -> 1024`, `14..23 -> 512`, `24..47 -> 256`, `>= 48 -> 128`），并在 `GpuTrainer::benchmark` 中增加第 2 次预热以隔离首次图捕获开销。
 

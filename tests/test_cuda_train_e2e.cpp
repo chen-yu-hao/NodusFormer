@@ -11,7 +11,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -25,14 +27,14 @@ namespace {
 
 int g_fail = 0;
 
-#define CHECK(cond, ...)                                               \
-  do {                                                                 \
-    if (!(cond)) {                                                     \
+#define CHECK(cond, ...)                                                        \
+  do {                                                                          \
+    if (!(cond)) {                                                              \
       std::fprintf(stderr, "  [FAIL] %s:%d: %s | ", __FILE__, __LINE__, #cond); \
-      std::fprintf(stderr, __VA_ARGS__);                               \
-      std::fprintf(stderr, "\n");                                      \
-      ++g_fail;                                                        \
-    }                                                                  \
+      std::fprintf(stderr, __VA_ARGS__);                                        \
+      std::fprintf(stderr, "\n");                                               \
+      ++g_fail;                                                                 \
+    }                                                                           \
   } while (0)
 
 using Clock = std::chrono::steady_clock;
@@ -42,15 +44,15 @@ double secs_since(Clock::time_point t0) {
 
 double tail_mean_energy(const std::vector<train::TrainStepStats>& h, std::size_t tail_n) {
   tail_n = std::min(tail_n, h.size());
-  if (tail_n == 0) return 0.0;
+  if (tail_n == 0)
+    return 0.0;
   double s = 0.0;
-  for (std::size_t i = h.size() - tail_n; i < h.size(); ++i) s += h[i].energy;
+  for (std::size_t i = h.size() - tail_n; i < h.size(); ++i)
+    s += h[i].energy;
   return s / static_cast<double>(tail_n);
 }
 
-opt::FermiNetConfig make_test_cfg(const std::string& preset,
-                                  std::size_t batch,
-                                  const std::string& optimizer) {
+opt::FermiNetConfig make_test_cfg(const std::string& preset, std::size_t batch, const std::string& optimizer) {
   opt::FermiNetConfig c = train::make_preset(preset);
   c.batch_size = batch;
   c.network.network_type = "ferminet";
@@ -87,8 +89,7 @@ cuda::GpuTrainerOptions make_gpu_opts(cuda::CudaPrecision prec, std::uint64_t se
 // -----------------------------------------------------------------------------
 void test_he_spring_fp32_and_fp64() {
   for (auto prec : {cuda::CudaPrecision::kFp32, cuda::CudaPrecision::kFp64}) {
-    std::printf("\n=== 1. He (2e) GPU P-SPRING [%s] -> exact -2.903724 Ha ===\n",
-                cuda::cuda_precision_name(prec));
+    std::printf("\n=== 1. He (2e) GPU P-SPRING [%s] -> exact -2.903724 Ha ===\n", cuda::cuda_precision_name(prec));
     auto c = make_test_cfg("he", 1024, "spring");
     c.optim.lr = {0.05, 1.0, 1000.0};
     c.optim.spring.damping.damping = 1e-3;
@@ -103,11 +104,10 @@ void test_he_spring_fp32_and_fp64() {
     const double e = tail_mean_energy(h, 120);
     const double err_mha = (e - (-2.903724)) * 1e3;
     std::printf("  He [%s] <E>_last120 = %.6f Ha (err %+.3f mHa) in %.2f s (%.2f ms/step)\n",
-                cuda::cuda_precision_name(prec), e, err_mha, secs_since(t0),
-                1e3 * secs_since(t0) / 450.0);
+                cuda::cuda_precision_name(prec), e, err_mha, secs_since(t0), 1e3 * secs_since(t0) / 450.0);
     CHECK(std::isfinite(e) && std::abs(err_mha) < 1.0,
-          "He [%s] energy %.6f Ha exceeded 1.0 mHa tolerance (err = %+.3f mHa)",
-          cuda::cuda_precision_name(prec), e, err_mha);
+          "He [%s] energy %.6f Ha exceeded 1.0 mHa tolerance (err = %+.3f mHa)", cuda::cuda_precision_name(prec), e,
+          err_mha);
   }
 }
 
@@ -128,8 +128,7 @@ void test_li_hf_pretrain_and_spring() {
   const auto t0 = Clock::now();
   cuda::CudaTrainerRunner tr(c, make_gpu_opts(cuda::CudaPrecision::kFp32, 13));
   const auto pre_hist = tr.pretrain();
-  CHECK(pre_hist.losses.size() == 400 &&
-            pre_hist.losses.back() < 0.25 * pre_hist.losses.front(),
+  CHECK(pre_hist.losses.size() == 400 && pre_hist.losses.back() < 0.25 * pre_hist.losses.front(),
         "Li GPU HF pretrain orbital MSE did not drop >= 4x (%.4e -> %.4e)",
         pre_hist.losses.empty() ? -1.0 : pre_hist.losses.front(),
         pre_hist.losses.empty() ? -1.0 : pre_hist.losses.back());
@@ -138,8 +137,7 @@ void test_li_hf_pretrain_and_spring() {
   const auto h = tr.run(650);
   const double e = tail_mean_energy(h, 150);
   const double err_mha = (e - (-7.478060)) * 1e3;
-  std::printf("  Li [fp32] <E>_last150 = %.6f Ha (err %+.3f mHa) in %.2f s\n", e, err_mha,
-              secs_since(t0));
+  std::printf("  Li [fp32] <E>_last150 = %.6f Ha (err %+.3f mHa) in %.2f s\n", e, err_mha, secs_since(t0));
   CHECK(std::isfinite(e) && std::abs(err_mha) < 1.0,
         "Li [fp32] energy %.6f Ha exceeded 1.0 mHa tolerance (err = %+.3f mHa)", e, err_mha);
 }
@@ -166,10 +164,8 @@ void test_be_kfac() {
   const auto h = tr.run(650);
   const double e = tail_mean_energy(h, 150);
   const double err_mha = (e - (-14.66736)) * 1e3;
-  std::printf("  Be KFAC [fp32] <E>_last120 = %.6f Ha (err %+.2f mHa) in %.2f s\n", e, err_mha,
-              secs_since(t0));
-  CHECK(std::isfinite(e) && std::abs(err_mha) < 7.5,
-        "Be KFAC [fp32] energy %.6f Ha off by %+.2f mHa", e, err_mha);
+  std::printf("  Be KFAC [fp32] <E>_last120 = %.6f Ha (err %+.2f mHa) in %.2f s\n", e, err_mha, secs_since(t0));
+  CHECK(std::isfinite(e) && std::abs(err_mha) < 7.5, "Be KFAC [fp32] energy %.6f Ha off by %+.2f mHa", e, err_mha);
 }
 
 // -----------------------------------------------------------------------------
@@ -194,10 +190,9 @@ void test_carbon_ccecp_gpu() {
   const double e = tail_mean_energy(h, 120);
   // Exact Carbon ^3P ccECP CCSD(T)/FCI energy (Bennett et al., JCP 147, 244108, 2017): -5.41751 Ha
   const double err_mha = (e - (-5.41751)) * 1e3;
-  std::printf("  C_ccecp [fp32] <E>_last120 = %.6f Ha (err %+.2f mHa vs -5.41751) in %.2f s\n", e,
-              err_mha, secs_since(t0));
-  CHECK(std::isfinite(e) && std::abs(err_mha) < 8.0,
-        "C_ccecp [fp32] energy %.6f Ha off by %+.2f mHa", e, err_mha);
+  std::printf("  C_ccecp [fp32] <E>_last120 = %.6f Ha (err %+.2f mHa vs -5.41751) in %.2f s\n", e, err_mha,
+              secs_since(t0));
+  CHECK(std::isfinite(e) && std::abs(err_mha) < 8.0, "C_ccecp [fp32] energy %.6f Ha off by %+.2f mHa", e, err_mha);
 }
 
 // -----------------------------------------------------------------------------
@@ -206,9 +201,9 @@ void test_carbon_ccecp_gpu() {
 void test_checkpoint_interchangeability() {
   std::printf("\n=== 5. CPU <-> GPU (.npz) Checkpoint Save/Restore Interchangeability ===\n");
   const char* tmp_env = std::getenv("TMPDIR");
-  const std::filesystem::path base_tmp =
-      (tmp_env != nullptr && tmp_env[0] != '\0') ? std::filesystem::path(tmp_env)
-                                                 : std::filesystem::temp_directory_path();
+  const std::filesystem::path base_tmp = (tmp_env != nullptr && tmp_env[0] != '\0')
+                                             ? std::filesystem::path(tmp_env)
+                                             : std::filesystem::temp_directory_path();
   const std::filesystem::path ckpt_dir = base_tmp / "ferminet_cuda_ckpt_test";
   std::filesystem::remove_all(ckpt_dir);
   std::filesystem::create_directories(ckpt_dir);
@@ -242,12 +237,9 @@ void test_checkpoint_interchangeability() {
   CHECK(gpu_f64.restore_checkpoint(npz_gpu), "GPU FP64 failed to restore GPU FP32 .npz checkpoint");
   const auto [e_gpu64, v_gpu64] = gpu_f64.evaluate_energy();
 
-  std::printf("  GPU-FP32 E = %.8f | CPU-restored E = %.8f | GPU-FP64-restored E = %.8f\n",
-              e_gpu32, e_cpu, e_gpu64);
-  CHECK(std::abs(e_cpu - e_gpu64) < 1e-11, "CPU vs GPU-FP64 restored energy mismatch %.3e",
-        std::abs(e_cpu - e_gpu64));
-  CHECK(std::abs(e_gpu32 - e_cpu) < 5e-5, "GPU-FP32 vs CPU restored energy mismatch %.3e",
-        std::abs(e_gpu32 - e_cpu));
+  std::printf("  GPU-FP32 E = %.8f | CPU-restored E = %.8f | GPU-FP64-restored E = %.8f\n", e_gpu32, e_cpu, e_gpu64);
+  CHECK(std::abs(e_cpu - e_gpu64) < 1e-11, "CPU vs GPU-FP64 restored energy mismatch %.3e", std::abs(e_cpu - e_gpu64));
+  CHECK(std::abs(e_gpu32 - e_cpu) < 5e-5, "GPU-FP32 vs CPU restored energy mismatch %.3e", std::abs(e_gpu32 - e_cpu));
 
   // Advance CPU Trainer 3 steps, save CPU `.npz`, restore back into GPU FP32:
   cpu_tr.run(3);
@@ -284,9 +276,9 @@ void test_ch4_and_c2h4_b4096_fp32() {
     cuda::CudaTrainerRunner tr(ch4, gopts);
     tr.burn_in(2);
     const auto st = tr.step();
-    std::printf("  CH4 (10e, FermiNet P=%zu, B=4096) P-SPRING step: E=%.4f Ha | %.1f ms (mcmc %.1f, E_L %.1f, opt %.1f)\n",
-                tr.num_params(), st.energy, st.step_time_ms, st.mcmc_time_ms, st.energy_time_ms,
-                st.update_time_ms);
+    std::printf(
+        "  CH4 (10e, FermiNet P=%zu, B=4096) P-SPRING step: E=%.4f Ha | %.1f ms (mcmc %.1f, E_L %.1f, opt %.1f)\n",
+        tr.num_params(), st.energy, st.step_time_ms, st.mcmc_time_ms, st.energy_time_ms, st.update_time_ms);
     CHECK(st.finite, "CH4 B=4096 FP32 P-SPRING step produced non-finite stats");
   }
 
@@ -298,12 +290,8 @@ void test_ch4_and_c2h4_b4096_fp32() {
     c2h4.batch_size = 4096;
     c2h4.system.electrons = {8, 8};
     c2h4.system.molecule = {
-        Atom("C", 6, {0.0, 0.0, -1.265}),
-        Atom("C", 6, {0.0, 0.0, +1.265}),
-        Atom("H", 1, {0.0, +1.745, -2.329}),
-        Atom("H", 1, {0.0, -1.745, -2.329}),
-        Atom("H", 1, {0.0, +1.745, +2.329}),
-        Atom("H", 1, {0.0, -1.745, +2.329}),
+        Atom("C", 6, {0.0, 0.0, -1.265}),    Atom("C", 6, {0.0, 0.0, +1.265}),    Atom("H", 1, {0.0, +1.745, -2.329}),
+        Atom("H", 1, {0.0, -1.745, -2.329}), Atom("H", 1, {0.0, +1.745, +2.329}), Atom("H", 1, {0.0, -1.745, +2.329}),
     };
     c2h4.network.network_type = "psiformer";
     c2h4.network.determinants = 16;
@@ -320,9 +308,10 @@ void test_ch4_and_c2h4_b4096_fp32() {
     cuda::CudaTrainerRunner tr(c2h4, gopts);
     tr.burn_in(1);
     const auto st = tr.step();
-    std::printf("  C2H4 (16e, Psiformer P=%zu, B=4096) Sharded P-SPRING step: E=%.4f Ha | %.1f ms (mcmc %.1f, E_L %.1f, opt %.1f)\n",
-                tr.num_params(), st.energy, st.step_time_ms, st.mcmc_time_ms, st.energy_time_ms,
-                st.update_time_ms);
+    std::printf(
+        "  C2H4 (16e, Psiformer P=%zu, B=4096) Sharded P-SPRING step: E=%.4f Ha | %.1f ms (mcmc %.1f, E_L %.1f, opt "
+        "%.1f)\n",
+        tr.num_params(), st.energy, st.step_time_ms, st.mcmc_time_ms, st.energy_time_ms, st.update_time_ms);
     CHECK(st.finite, "C2H4 B=4096 FP32 Psiformer Sharded P-SPRING step produced non-finite stats");
   }
 }
@@ -381,8 +370,7 @@ void test_he_ekspring_kspring_and_ghmc() {
     const double err_mha = (e - (-2.903724)) * 1e3;
     std::printf("  He K-SPRING [fp32] <E>_last100 = %.6f Ha (err %+.3f mHa)\n", e, err_mha);
     CHECK(std::isfinite(e) && std::abs(err_mha) < 2.5,
-          "He K-SPRING [fp32] energy %.6f Ha exceeded 2.5 mHa tolerance (err = %+.3f mHa)",
-          e, err_mha);
+          "He K-SPRING [fp32] energy %.6f Ha exceeded 2.5 mHa tolerance (err = %+.3f mHa)", e, err_mha);
   }
 }
 
@@ -420,8 +408,7 @@ void test_nodusformer_gpu_kfac_and_spring() {
     tr.burn_in(10);
     const auto hist = tr.run(10);
     std::printf("  Li (3e, NodusFormer P=%zu, B=256) GPU KFAC: pretrain %.3e->%.3e | E=%.5f Ha (%.1f ms/step)\n",
-                tr.num_params(), ph.losses.front(), ph.losses.back(), hist.back().energy,
-                hist.back().step_time_ms);
+                tr.num_params(), ph.losses.front(), ph.losses.back(), hist.back().energy, hist.back().step_time_ms);
     CHECK(hist.back().finite, "NodusFormer Li GPU KFAC step non-finite");
   }
 
@@ -430,12 +417,8 @@ void test_nodusformer_gpu_kfac_and_spring() {
     c2h4.batch_size = 4096;
     c2h4.system.electrons = {8, 8};
     c2h4.system.molecule = {
-        Atom("C", 6, {0.0, 0.0, -1.265}),
-        Atom("C", 6, {0.0, 0.0, +1.265}),
-        Atom("H", 1, {0.0, +1.745, -2.329}),
-        Atom("H", 1, {0.0, -1.745, -2.329}),
-        Atom("H", 1, {0.0, +1.745, +2.329}),
-        Atom("H", 1, {0.0, -1.745, +2.329}),
+        Atom("C", 6, {0.0, 0.0, -1.265}),    Atom("C", 6, {0.0, 0.0, +1.265}),    Atom("H", 1, {0.0, +1.745, -2.329}),
+        Atom("H", 1, {0.0, -1.745, -2.329}), Atom("H", 1, {0.0, +1.745, +2.329}), Atom("H", 1, {0.0, -1.745, +2.329}),
     };
     opt::presets::apply_nodusformer_preset(c2h4);
     c2h4.pretrain.method = "none";
@@ -450,9 +433,9 @@ void test_nodusformer_gpu_kfac_and_spring() {
     cuda::CudaTrainerRunner tr(c2h4, gopts);
     tr.burn_in(1);
     const auto st = tr.step();
-    std::printf("  C2H4 (16e, NodusFormer P=%zu, B=4096) GPU KFAC step: E=%.4f Ha | %.1f ms (mcmc %.1f, E_L %.1f, opt %.1f)\n",
-                tr.num_params(), st.energy, st.step_time_ms, st.mcmc_time_ms, st.energy_time_ms,
-                st.update_time_ms);
+    std::printf(
+        "  C2H4 (16e, NodusFormer P=%zu, B=4096) GPU KFAC step: E=%.4f Ha | %.1f ms (mcmc %.1f, E_L %.1f, opt %.1f)\n",
+        tr.num_params(), st.energy, st.step_time_ms, st.mcmc_time_ms, st.energy_time_ms, st.update_time_ms);
     CHECK(st.finite, "C2H4 B=4096 FP32 NodusFormer KFAC step produced non-finite stats");
   }
 }
@@ -500,11 +483,10 @@ void test_nodusformer_ekspring_semh_and_ema() {
       cuda::CudaTrainerRunner tr(c, make_gpu_opts(prec, 101 + variant));
       const auto hist = tr.run(6);
       CHECK(hist.size() == 6 && hist.back().finite,
-            "NodusFormer EK-SPRING v2 variant=%d [%s] produced non-finite stats",
-            variant, cuda::cuda_precision_name(prec));
+            "NodusFormer EK-SPRING v2 variant=%d [%s] produced non-finite stats", variant,
+            cuda::cuda_precision_name(prec));
       const auto& ema = tr.ema_params();
-      CHECK(ema.size() == tr.num_params(),
-            "GPU EMA param size mismatch (%zu vs %zu)", ema.size(), tr.num_params());
+      CHECK(ema.size() == tr.num_params(), "GPU EMA param size mismatch (%zu vs %zu)", ema.size(), tr.num_params());
       bool ema_fin = true;
       for (double v : ema) {
         if (!std::isfinite(v)) {
@@ -514,10 +496,8 @@ void test_nodusformer_ekspring_semh_and_ema() {
       }
       CHECK(ema_fin, "GPU EMA params contain non-finite entries");
       std::printf("  Be NodusFormer EK-SPRING v2 (%s, %s) [%s]: E=%.5f Ha, pmove=%.3f, ema=%zu\n",
-                  (variant == 0) ? "r<B UNR-GHMC" : "r==B SE-MH",
-                  (variant == 0) ? "B=64,r=32" : "B=32,r=32",
-                  cuda::cuda_precision_name(prec), hist.back().energy, hist.back().pmove,
-                  ema.size());
+                  (variant == 0) ? "r<B UNR-GHMC" : "r==B SE-MH", (variant == 0) ? "B=64,r=32" : "B=32,r=32",
+                  cuda::cuda_precision_name(prec), hist.back().energy, hist.back().pmove, ema.size());
     }
   }
 }
@@ -561,9 +541,8 @@ void test_fir_nodusformer_ekspring_and_rollback_ema() {
 
       cuda::CudaTrainerRunner tr(c, make_gpu_opts(prec, 201 + variant));
       const auto hist = tr.run(6);
-      CHECK(hist.size() == 6 && hist.back().finite,
-            "FiR-NodusFormer EK-SPRING v2 variant=%d [%s] non-finite",
-            variant, cuda::cuda_precision_name(prec));
+      CHECK(hist.size() == 6 && hist.back().finite, "FiR-NodusFormer EK-SPRING v2 variant=%d [%s] non-finite", variant,
+            cuda::cuda_precision_name(prec));
       const auto& ema = tr.ema_params();
       CHECK(ema.size() == tr.num_params(), "FiR GPU EMA param size mismatch");
       bool ema_fin = true;
@@ -575,9 +554,8 @@ void test_fir_nodusformer_ekspring_and_rollback_ema() {
       }
       CHECK(ema_fin, "FiR GPU EMA params contain non-finite entries");
       std::printf("  Be FiR-NodusFormer EK-SPRING v2 (%s) [%s]: E=%.5f Ha, pmove=%.3f, ema=%zu\n",
-                  (variant == 0) ? "r<B split-VJP" : "r==B single-pass",
-                  cuda::cuda_precision_name(prec), hist.back().energy, hist.back().pmove,
-                  ema.size());
+                  (variant == 0) ? "r<B split-VJP" : "r==B single-pass", cuda::cuda_precision_name(prec),
+                  hist.back().energy, hist.back().pmove, ema.size());
     }
   }
 
@@ -616,14 +594,12 @@ void test_fir_nodusformer_ekspring_and_rollback_ema() {
     CHECK(ema_good.size() == tr.num_params(), "pre-NaN EMA missing");
 
     // Inject NaN into walkers to force energy_bad -> rollback_to_good_snapshot
-    std::vector<double> bad_R(c.batch_size * tr.system().coord_dim(),
-                              std::numeric_limits<double>::quiet_NaN());
+    std::vector<double> bad_R(c.batch_size * tr.system().coord_dim(), std::numeric_limits<double>::quiet_NaN());
     tr.upload_walkers(bad_R.data(), bad_R.size());
     const auto s_rb = tr.step();
     CHECK(!s_rb.finite, "NaN-injected rollback step must report finite=false");
     const auto s_rec = tr.step();
-    CHECK(s_rec.finite, "post-rollback UNR-GHMC recovery step must be finite (E=%.5f)",
-          s_rec.energy);
+    CHECK(s_rec.finite, "post-rollback UNR-GHMC recovery step must be finite (E=%.5f)", s_rec.energy);
     const auto ema_after = tr.ema_params();
     bool ema_after_fin = (ema_after.size() == tr.num_params());
     for (double v : ema_after) {
@@ -677,7 +653,8 @@ void test_multiref_benchmark_restore() {
   CHECK(std::equal(x.data(), x.data() + x.size(), y.data()), "benchmark changed walkers");
   const auto p = control.download_params(), q = measured.download_params();
   double err = 0;
-  for (std::size_t i = 0; i < p.size(); ++i) err = std::max(err, std::abs(p[i] - q[i]));
+  for (std::size_t i = 0; i < p.size(); ++i)
+    err = std::max(err, std::abs(p[i] - q[i]));
   CHECK(err < 1e-9, "benchmark changed progressive update: %.3e", err);
   std::printf("[multiref restore] pmove=%.6f max_param_error=%.3e\n", a.pmove, err);
 }
@@ -728,20 +705,174 @@ void test_gpu_trainer_res_geodesic_oos_guard_without_oos_tr() {
   bool all_fin = true;
   double max_guard_diff = 0.0;
   for (std::size_t i = 0; i < 4; ++i) {
-    if (!h_in[i].finite || !h_oos[i].finite || !std::isfinite(h_in[i].energy) ||
-        !std::isfinite(h_oos[i].energy)) {
+    if (!h_in[i].finite || !h_oos[i].finite || !std::isfinite(h_in[i].energy) || !std::isfinite(h_oos[i].energy)) {
       all_fin = false;
     }
-    max_guard_diff = std::max(max_guard_diff,
-                              std::abs(h_in[i].opt.rnc.ess - h_oos[i].opt.rnc.ess) +
-                                  std::abs(h_in[i].opt.rnc.defect - h_oos[i].opt.rnc.defect));
+    max_guard_diff = std::max(max_guard_diff, std::abs(h_in[i].opt.rnc.ess - h_oos[i].opt.rnc.ess) +
+                                                  std::abs(h_in[i].opt.rnc.defect - h_oos[i].opt.rnc.defect));
   }
   CHECK(all_fin, "GpuTrainer RES with use_oos_trust_region=false, geodesic_oos_guard=true must be finite");
   CHECK(max_guard_diff > 1.0e-9,
         "geodesic_oos_guard=true with use_oos_trust_region=false must evaluate disjoint OOS guard (diff=%.3e)",
         max_guard_diff);
-  std::printf("[RES geodesic_oos_guard w/o OOS-TR] E_in=%.5f E_oos=%.5f guard_diff=%.3e OK\n",
-              h_in.back().energy, h_oos.back().energy, max_guard_diff);
+  std::printf("[RES geodesic_oos_guard w/o OOS-TR] E_in=%.5f E_oos=%.5f guard_diff=%.3e OK\n", h_in.back().energy,
+              h_oos.back().energy, max_guard_diff);
+}
+
+void test_gpu_smc_sampler_and_trainer_e2e() {
+  std::printf("\n=== 12. P0.6c GPU SMC Sampler Resampling & GpuTrainer E2E Validation ===\n");
+
+  // 1. Fail-fast checks on incompatible GpuTrainer combinations with smc.enabled = true:
+  {
+    auto c_leg = make_test_cfg("he", 32, "adam");
+    c_leg.mcmc.kernel = "legacy";
+    c_leg.smc.enabled = true;
+    cuda::GpuTrainer<double> tr_leg(c_leg, make_gpu_opts(cuda::CudaPrecision::kFp64, 11));
+    bool threw_leg = false;
+    try {
+      tr_leg.initialize();
+    } catch (const std::invalid_argument&) {
+      threw_leg = true;
+    }
+    CHECK(threw_leg, "GpuTrainer::initialize rejects smc.enabled with mcmc.kernel=legacy");
+
+    auto c_pt = make_test_cfg("he", 32, "adam");
+    c_pt.smc.enabled = true;
+    c_pt.optim.round2.pt_rungs = 2;
+    c_pt.optim.round2.pt_anneal_frac = 0.5;
+    c_pt.sync_subconfigs();
+    cuda::GpuTrainer<double> tr_pt(c_pt, make_gpu_opts(cuda::CudaPrecision::kFp64, 12));
+    bool threw_pt = false;
+    try {
+      tr_pt.initialize();
+    } catch (const std::invalid_argument&) {
+      threw_pt = true;
+    }
+    CHECK(threw_pt, "GpuTrainer::initialize rejects smc.enabled with pt_rungs >= 2");
+
+    auto c_sp = make_test_cfg("he", 32, "adam");
+    c_sp.system.relativistic.hamiltonian = "zora_so";
+    c_sp.system.relativistic.spin_orbit = true;
+    c_sp.smc.enabled = true;
+    c_sp.sync_subconfigs();
+    cuda::GpuTrainer<double> tr_sp(c_sp, make_gpu_opts(cuda::CudaPrecision::kFp64, 13));
+    bool threw_sp = false;
+    try {
+      tr_sp.initialize();
+    } catch (const std::invalid_argument&) {
+      threw_sp = true;
+    }
+    CHECK(threw_sp, "GpuTrainer::initialize rejects smc.enabled with spinor wavefunction");
+  }
+
+  // 2. Direct GpuSampler<double> SMC resampling verification (low ESS triggers systematic resampling):
+  {
+    cuda::CudaContext ctx(0, 32ULL << 20);
+    SystemSpec sys;
+    sys.ndim = 3;
+    sys.nspins = {1, 0};
+    sys.atoms = {Atom{"H", 1, {0.0, 0.0, 0.0}}};
+
+    cuda::GpuSamplerOptions sopts;
+    sopts.sampler.kernel = vmc::SamplerKernel::kRwmh;
+    sopts.sampler.steps = 0;  // isolate pure SMC weight + resampling step on step 1
+    sopts.sampler.smc_enabled = true;
+    sopts.sampler.smc_ess_threshold = 0.5;
+    sopts.sampler.smc_adaptive_steps = false;
+    sopts.sampler.smc_log_weight_clip = 10.0;
+
+    constexpr std::size_t B = 64;
+    cuda::GpuSampler<double> sampler(sys, sopts);
+    cuda::GpuSamplerState<double> state;
+    state.init(B, 3, 0.25, 0.0, 0.5);
+
+    std::vector<double> h_R(B * 3);
+    for (std::size_t w = 0; w < B; ++w) {
+      h_R[w * 3 + 0] = -1.5 + 3.0 * static_cast<double>(w) / static_cast<double>(B - 1);
+      h_R[w * 3 + 1] = 0.1 * static_cast<double>(w % 5);
+      h_R[w * 3 + 2] = 0.0;
+    }
+    cuda::DeviceBuffer<double> d_R(B * 3);
+    d_R.upload(h_R.data(), B * 3, ctx.stream());
+
+    double alpha_scale = 0.5;  // log_psi(R) = -alpha_scale * ||R||^2
+    cuda::GpuLogPsiBatchFn<double> lp_fn = [&alpha_scale](cuda::CudaContext& c, std::size_t nw, const double* d_pos,
+                                                          double* d_s, double* d_la) {
+      std::vector<double> pos(nw * 3);
+      FERMINET_CUDA_CHECK(
+          cudaMemcpyAsync(pos.data(), d_pos, nw * 3 * sizeof(double), cudaMemcpyDeviceToHost, c.stream()));
+      c.synchronize();
+      std::vector<double> signs(nw, 1.0), logs(nw, 0.0);
+      for (std::size_t i = 0; i < nw; ++i) {
+        const double r2 = pos[3 * i] * pos[3 * i] + pos[3 * i + 1] * pos[3 * i + 1] + pos[3 * i + 2] * pos[3 * i + 2];
+        logs[i] = -alpha_scale * r2;
+      }
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_s, signs.data(), nw * sizeof(double), cudaMemcpyHostToDevice, c.stream()));
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_la, logs.data(), nw * sizeof(double), cudaMemcpyHostToDevice, c.stream()));
+      c.synchronize();
+    };
+
+    const auto d0 = sampler.step(ctx, B, d_R.data(), state, lp_fn, {}, 42ULL, 0ULL, false, false);
+    CHECK(state.has_prev_log_psi && std::abs(d0.ess_ratio - 1.0) < 1e-12,
+          "SMC step 0 initializes has_prev_log_psi with ess_ratio=1.0 (got %.4f)", d0.ess_ratio);
+
+    // Large wavefunction shift forces low ESS (< 0.5) and systematic resampling:
+    // Parameters changed (`alpha_scale = 5.0`), so do not reuse cached `log|psi|` from step 0.
+    alpha_scale = 5.0;
+    const auto d1 = sampler.step(ctx, B, d_R.data(), state, lp_fn, {}, 42ULL, 1ULL, false, false);
+    CHECK(d1.ess_ratio < 0.5, "Large log_psi change drops SMC ESS below 0.5 (got %.4f)", d1.ess_ratio);
+    CHECK(d1.smc_resampled > 0.5, "Low ESS triggers systematic SMC resampling on GPU");
+
+    std::vector<double> h_R_after(B * 3);
+    d_R.download(h_R_after.data(), B * 3, ctx.stream());
+    ctx.synchronize();
+    bool all_fin = true;
+    for (double v : h_R_after)
+      all_fin = all_fin && std::isfinite(v);
+    CHECK(all_fin, "Resampled GPU SMC walkers remain finite");
+  }
+
+  // 3. End-to-end GpuTrainer<double> SMC run + train_stats.csv schema verification:
+  {
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "ferminet_test_gpu_smc_e2e";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+
+    auto cfg = make_test_cfg("he", 128, "spring");
+    cfg.optim.lr = {0.03, 1.0, 100.0};
+    cfg.optim.spring.damping.damping = 1e-3;
+    cfg.optim.spring.norm_constraint = 0.02;
+    cfg.smc.enabled = true;
+    cfg.smc.ess_threshold = 0.5;
+    cfg.smc.adaptive_steps = true;
+    cfg.smc.min_steps = 2;
+    cfg.smc.max_steps = 6;
+    cfg.smc.log_weight_clip = 2.0;
+    cfg.log.save_path = tmp_dir.string();
+    cfg.log.stats_frequency = 1;
+    cfg.sync_subconfigs();
+    cfg.optim.spring.lr = cfg.optim.lr;
+
+    auto opts = make_gpu_opts(cuda::CudaPrecision::kFp64, 17);
+    opts.verbose = false;
+    opts.write_outputs = true;
+
+    cuda::CudaTrainerRunner tr(cfg, opts);
+    tr.burn_in(20);
+    const auto hist = tr.run(10);
+    CHECK(hist.size() == 10, "GpuTrainer SMC completed 10 steps");
+    bool all_fin = true;
+    for (const auto& s : hist)
+      all_fin = all_fin && s.finite && std::isfinite(s.energy);
+    CHECK(all_fin, "All 10 GpuTrainer SMC steps are finite (final E=%.5f)", hist.back().energy);
+
+    std::ifstream ifs(tmp_dir / "train_stats.csv");
+    std::string hdr;
+    std::getline(ifs, hdr);
+    CHECK(hdr.find("smc_ess") != std::string::npos,
+          "train_stats.csv header includes smc_ess when smc.enabled=true (hdr=%s)", hdr.c_str());
+    std::filesystem::remove_all(tmp_dir, ec);
+  }
 }
 
 }  // namespace
@@ -749,12 +880,13 @@ void test_gpu_trainer_res_geodesic_oos_guard_without_oos_tr() {
 int main(int argc, char** argv) {
   try {
     if (cuda::device_count() <= 0) {
-      std::fprintf(stderr, "No CUDA GPU visible! Ensure CUDA_VISIBLE_DEVICES is set.\n");
-      return 1;
+      std::puts("SKIP: no CUDA GPU");
+      return 0;
     }
 
     test_multiref_benchmark_restore();
-    if (argc == 2 && std::string(argv[1]) == "--multiref-only") return g_fail ? 1 : 0;
+    if (argc == 2 && std::string(argv[1]) == "--multiref-only")
+      return g_fail ? 1 : 0;
     test_he_spring_fp32_and_fp64();
     test_li_hf_pretrain_and_spring();
     test_be_kfac();
@@ -766,6 +898,7 @@ int main(int argc, char** argv) {
     test_nodusformer_ekspring_semh_and_ema();
     test_fir_nodusformer_ekspring_and_rollback_ema();
     test_gpu_trainer_res_geodesic_oos_guard_without_oos_tr();
+    test_gpu_smc_sampler_and_trainer_e2e();
 
     if (g_fail == 0) {
       std::printf("\n[PASS] All test_cuda_train_e2e suites passed (0 failures)!\n");

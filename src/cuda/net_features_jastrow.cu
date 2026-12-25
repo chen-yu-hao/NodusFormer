@@ -1,3 +1,4 @@
+#include "src/cuda/cuda_math_primitives.cuh"
 #include "src/cuda/net_common.cuh"
 
 #include <algorithm>
@@ -21,14 +22,15 @@ void DeviceKfacStats<T>::init(const std::vector<ParamBlockMeta>& blocks) {
     for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
       const ParamBlockMeta& a = blocks_[bi].meta;
       const ParamBlockMeta& b = blocks[bi];
-      if (a.offset != b.offset || a.size != b.size || a.kfac_type != b.kfac_type ||
-          a.in_dim != b.in_dim || a.out_dim != b.out_dim || a.has_bias != b.has_bias ||
-          a.repeat_count != b.repeat_count || a.shape != b.shape) {
+      if (a.offset != b.offset || a.size != b.size || a.kfac_type != b.kfac_type || a.in_dim != b.in_dim ||
+          a.out_dim != b.out_dim || a.has_bias != b.has_bias || a.repeat_count != b.repeat_count ||
+          a.shape != b.shape) {
         same = false;
         break;
       }
     }
-    if (same) return;
+    if (same)
+      return;
   }
 
   blocks_.clear();
@@ -37,8 +39,7 @@ void DeviceKfacStats<T>::init(const std::vector<ParamBlockMeta>& blocks) {
     const ParamBlockMeta& m = blocks[bi];
     DeviceKfacBlockStats<T>& st = blocks_[bi];
     st.meta = m;
-    if (m.kfac_type == ParamBlockType::DenseKronecker ||
-        m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+    if (m.kfac_type == ParamBlockType::DenseKronecker || m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
       const std::size_t d_a = m.in_dim + (m.has_bias ? 1 : 0);
       const std::size_t d_g = m.out_dim;
       st.kron.resize(1);
@@ -47,8 +48,7 @@ void DeviceKfacStats<T>::init(const std::vector<ParamBlockMeta>& blocks) {
       st.kron[0].d_A.resize(d_a * d_a);
       st.kron[0].d_G.resize(d_g * d_g);
     } else if (m.kfac_type == ParamBlockType::QmcBlockedDense) {
-      const std::size_t n_atoms =
-          (m.shape.size() >= 3) ? m.shape[2] : std::max<std::size_t>(m.repeat_count, 1);
+      const std::size_t n_atoms = (m.shape.size() >= 3) ? m.shape[2] : std::max<std::size_t>(m.repeat_count, 1);
       const std::size_t d_a = 3;
       const std::size_t d_g = m.out_dim;
       st.kron.resize(n_atoms);
@@ -72,8 +72,10 @@ void DeviceKfacStats<T>::zero_async(CudaContext& ctx) {
       kp.d_A.zero(ctx.stream());
       kp.d_G.zero(ctx.stream());
     }
-    if (!st.d_diag.empty()) st.d_diag.zero(ctx.stream());
-    if (!st.d_diag_sum.empty()) st.d_diag_sum.zero(ctx.stream());
+    if (!st.d_diag.empty())
+      st.d_diag.zero(ctx.stream());
+    if (!st.d_diag_sum.empty())
+      st.d_diag_sum.zero(ctx.stream());
   }
 }
 
@@ -91,7 +93,8 @@ constexpr double kCuspAnti3D = 0.50;
 template <typename T>
 __global__ void add_const_scalar_kernel(T delta, T* vec, std::size_t n) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < n) vec[i] += delta;
+  if (i < n)
+    vec[i] += delta;
 }
 
 template <typename T>
@@ -101,7 +104,8 @@ __global__ void copy_submat_to_O_kernel(const T* src,
                                         DeviceMatrixView<T> spring_dO,
                                         std::size_t col_off) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= B_c * cols) return;
+  if (idx >= B_c * cols)
+    return;
   const std::size_t b = idx / cols;
   const std::size_t c = idx % cols;
   spring_dO(b, col_off + c) = src[idx];
@@ -115,7 +119,8 @@ __global__ void accum_kfac_diag_from_O_small_kernel(ConstDeviceMatrixView<T> O_c
                                                     T* diag_sq_acc,
                                                     T* diag_sum_acc) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x);
-  if (i >= param_size) return;
+  if (i >= param_size)
+    return;
 
   const int tid = static_cast<int>(threadIdx.x);
   const std::size_t B_c = O_c.rows();
@@ -150,11 +155,9 @@ __global__ void accum_kfac_diag_from_O_small_kernel(ConstDeviceMatrixView<T> O_c
       tot_sq += static_cast<double>(s_sq[w]);
       tot_val += static_cast<double>(s_val[w]);
     }
-    diag_sq_acc[i] =
-        static_cast<T>(static_cast<double>(diag_sq_acc[i]) + (2.0 * inv_b_total) * tot_sq);
+    diag_sq_acc[i] = static_cast<T>(static_cast<double>(diag_sq_acc[i]) + (2.0 * inv_b_total) * tot_sq);
     if (diag_sum_acc != nullptr) {
-      diag_sum_acc[i] =
-          static_cast<T>(static_cast<double>(diag_sum_acc[i]) + inv_b_total * tot_val);
+      diag_sum_acc[i] = static_cast<T>(static_cast<double>(diag_sum_acc[i]) + inv_b_total * tot_val);
     }
   }
 }
@@ -200,11 +203,9 @@ __global__ void accum_kfac_diag_from_O_tiled_kernel(ConstDeviceMatrixView<T> O_c
       tot_sq += static_cast<double>(s_sq[w][tx]);
       tot_val += static_cast<double>(s_val[w][tx]);
     }
-    diag_sq_acc[i] =
-        static_cast<T>(static_cast<double>(diag_sq_acc[i]) + (2.0 * inv_b_total) * tot_sq);
+    diag_sq_acc[i] = static_cast<T>(static_cast<double>(diag_sq_acc[i]) + (2.0 * inv_b_total) * tot_sq);
     if (diag_sum_acc != nullptr) {
-      diag_sum_acc[i] =
-          static_cast<T>(static_cast<double>(diag_sum_acc[i]) + inv_b_total * tot_val);
+      diag_sum_acc[i] = static_cast<T>(static_cast<double>(diag_sum_acc[i]) + inv_b_total * tot_val);
     }
   }
 }
@@ -217,14 +218,17 @@ inline void launch_accum_kfac_diag_from_O(cudaStream_t stream,
                                           double inv_b_total,
                                           T* diag_sq_acc,
                                           T* diag_sum_acc) {
-  if (param_size == 0 || O_c.rows() == 0) return;
+  if (param_size == 0 || O_c.rows() == 0)
+    return;
   if (param_size < 32) {
     accum_kfac_diag_from_O_small_kernel<T><<<static_cast<unsigned int>(param_size), 256, 0, stream>>>(
         O_c, param_offset, param_size, inv_b_total, diag_sq_acc, diag_sum_acc);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     const unsigned int n_tiles = static_cast<unsigned int>((param_size + 31) / 32);
-    accum_kfac_diag_from_O_tiled_kernel<T><<<n_tiles, dim3(32, 8), 0, stream>>>(
-        O_c, param_offset, param_size, inv_b_total, diag_sq_acc, diag_sum_acc);
+    accum_kfac_diag_from_O_tiled_kernel<T>
+        <<<n_tiles, dim3(32, 8), 0, stream>>>(O_c, param_offset, param_size, inv_b_total, diag_sq_acc, diag_sum_acc);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -232,18 +236,14 @@ inline void launch_accum_kfac_diag_from_O(cudaStream_t stream,
 // Device Math Helpers for OBC & PBC 5-Plane Feature & Jastrow Jets
 // =============================================================================
 
-__device__ __forceinline__ void rescale_scale_and_derivs_dev(double r,
-                                                             double& s,
-                                                             double& ds,
-                                                             double& d2s) {
+__device__ __forceinline__ void rescale_scale_and_derivs_dev(double r, double& s, double& ds, double& d2s) {
   if (r < 1e-4) {
     const double r2 = r * r;
     const double r3 = r2 * r;
     const double r4 = r2 * r2;
     const double r5 = r4 * r;
     const double r6 = r3 * r3;
-    s = 1.0 - 0.5 * r + (1.0 / 3.0) * r2 - 0.25 * r3 + 0.2 * r4 - (1.0 / 6.0) * r5 +
-        (1.0 / 7.0) * r6;
+    s = 1.0 - 0.5 * r + (1.0 / 3.0) * r2 - 0.25 * r3 + 0.2 * r4 - (1.0 / 6.0) * r5 + (1.0 / 7.0) * r6;
     ds = -0.5 + (2.0 / 3.0) * r - 0.75 * r2 + 0.8 * r3 - (5.0 / 6.0) * r4 + (6.0 / 7.0) * r5;
     d2s = (2.0 / 3.0) - 1.5 * r + 2.4 * r2 - (10.0 / 3.0) * r3 + (30.0 / 7.0) * r4;
   } else {
@@ -256,8 +256,7 @@ __device__ __forceinline__ void rescale_scale_and_derivs_dev(double r,
   }
 }
 
-__device__ __forceinline__ double pbc_periodic_norm_3d_dev(const double metric[9],
-                                                           const double s[3]) {
+__device__ __forceinline__ double pbc_periodic_norm_3d_dev(const double metric[9], const double s[3]) {
   double a[3], b[3];
 #pragma unroll
   for (int m = 0; m < 3; ++m) {
@@ -418,7 +417,8 @@ __device__ __forceinline__ void eval_pbc_pair_5p_dev(const double inv_lattice[9]
     feat[4][off + 3 + m] = -kTwoPi * sin_v[m] * s_lap[m] - k2 * cos_v[m] * sg_norm2;
   }
 
-  if (!include_dist) return;
+  if (!include_dist)
+    return;
 
   double a_val[3], b_val[3], a_grad[3][3], b_grad[3][3], a_lap[3], b_lap[3];
 #pragma unroll
@@ -461,7 +461,8 @@ __device__ __forceinline__ void eval_pbc_pair_5p_dev(const double inv_lattice[9]
   if (sqrt_Q > 1e-30) {
     const double inv_2sqrtQ = 0.5 / sqrt_Q;
 #pragma unroll
-    for (int d = 0; d < 3; ++d) rho_grad[d] = inv_2pi * inv_2sqrtQ * Q_grad[d];
+    for (int d = 0; d < 3; ++d)
+      rho_grad[d] = inv_2pi * inv_2sqrtQ * Q_grad[d];
     const double qg_norm2 = Q_grad[0] * Q_grad[0] + Q_grad[1] * Q_grad[1] + Q_grad[2] * Q_grad[2];
     rho_lap = inv_2pi * (inv_2sqrtQ * Q_lap - (0.25 / (Q_val * sqrt_Q)) * qg_norm2);
   }
@@ -474,8 +475,7 @@ __device__ __forceinline__ void eval_pbc_pair_5p_dev(const double inv_lattice[9]
     feat[4][0] = rho_lap;
   } else {
     const double inv_1pr = 1.0 / (1.0 + rho);
-    const double rg_norm2 =
-        rho_grad[0] * rho_grad[0] + rho_grad[1] * rho_grad[1] + rho_grad[2] * rho_grad[2];
+    const double rg_norm2 = rho_grad[0] * rho_grad[0] + rho_grad[1] * rho_grad[1] + rho_grad[2] * rho_grad[2];
     feat[0][0] = log1p(rho);
     feat[1][0] = inv_1pr * rho_grad[0];
     feat[2][0] = inv_1pr * rho_grad[1];
@@ -484,26 +484,27 @@ __device__ __forceinline__ void eval_pbc_pair_5p_dev(const double inv_lattice[9]
   }
 }
 
-__device__ __forceinline__ bool chol3x3_and_inv_t_dev(const double M[9],
-                                                      double C[9],
-                                                      double C_inv_T[9]) {
+__device__ __forceinline__ bool chol3x3_and_inv_t_dev(const double M[9], double C[9], double C_inv_T[9]) {
 #pragma unroll
   for (int i = 0; i < 9; ++i) {
     C[i] = 0.0;
     C_inv_T[i] = 0.0;
   }
-  if (M[0] <= 1e-28) return false;
+  if (M[0] <= 1e-28)
+    return false;
   const double l00 = sqrt(M[0]);
   const double l10 = M[3] / l00;
   const double l20 = M[6] / l00;
 
   const double d1 = M[4] - l10 * l10;
-  if (d1 <= 1e-28) return false;
+  if (d1 <= 1e-28)
+    return false;
   const double l11 = sqrt(d1);
   const double l21 = (M[7] - l20 * l10) / l11;
 
   const double d2 = M[8] - l20 * l20 - l21 * l21;
-  if (d2 <= 1e-28) return false;
+  if (d2 <= 1e-28)
+    return false;
   const double l22 = sqrt(d2);
 
   C[0] = l00;
@@ -543,7 +544,8 @@ __global__ void build_raw_ae_kernel(std::size_t B_c,
                                     T* r_ae_out) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t total = B_c * nelec * natoms;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
 
   const std::size_t I = idx % natoms;
   const std::size_t bi = idx / natoms;
@@ -572,15 +574,12 @@ __global__ void build_raw_ae_kernel(std::size_t B_c,
 }
 
 template <typename T>
-__global__ void build_raw_ee_kernel(std::size_t B_c,
-                                    std::size_t nelec,
-                                    const T* R,
-                                    T* ee_out,
-                                    T* r_ee_out) {
+__global__ void build_raw_ee_kernel(std::size_t B_c, std::size_t nelec, const T* R, T* ee_out, T* r_ee_out) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t npairs = nelec * nelec;
   const std::size_t total = B_c * npairs;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
 
   const std::size_t p = idx % npairs;
   const std::size_t b = idx / npairs;
@@ -618,16 +617,13 @@ __global__ void build_raw_ee_kernel(std::size_t B_c,
 }
 
 template <typename T>
-__global__ void eval_h1_primal_kernel(std::size_t B_c,
-                                      GpuFeatureParams fp,
-                                      const T* ae,
-                                      const T* r_ae,
-                                      T* h1_out) {
+__global__ void eval_h1_primal_kernel(std::size_t B_c, GpuFeatureParams fp, const T* ae, const T* r_ae, T* h1_out) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t ne = static_cast<std::size_t>(fp.nelec);
   const std::size_t na = static_cast<std::size_t>(fp.natoms);
   const std::size_t total = B_c * ne * na;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
 
   const std::size_t I = idx % na;
   const std::size_t bi = idx / na;
@@ -653,13 +649,15 @@ __global__ void eval_h1_primal_kernel(std::size_t B_c,
       dst[3] = static_cast<T>(uz * s);
     }
     if (fp.zora_features) {
-      const double z = (I < 64) ? fp.z_scale[I] : 1.0;
-      const double zr = z * r;
-      const double g = z / (1.0 + zr);
-      dst[4] = static_cast<T>(log1p(zr));
-      dst[5] = static_cast<T>(ux * g);
-      dst[6] = static_cast<T>(uy * g);
-      dst[7] = static_cast<T>(uz * g);
+      const double z =
+          (I < static_cast<std::size_t>(fp.z_scale_len) && fp.d_z_scale != nullptr) ? fp.d_z_scale[I] : 1.0;
+      const double u_arr[3] = {ux, uy, uz};
+      double z_arr[4];
+      primitives::eval_zora_1e(z, r, u_arr, z_arr);
+      dst[4] = static_cast<T>(z_arr[0]);
+      dst[5] = static_cast<T>(z_arr[1]);
+      dst[6] = static_cast<T>(z_arr[2]);
+      dst[7] = static_cast<T>(z_arr[3]);
     }
   } else {
     const std::size_t stride_a = fp.include_r_ae ? 7 : 6;
@@ -667,8 +665,7 @@ __global__ void eval_h1_primal_kernel(std::size_t B_c,
     double s_frac[3];
 #pragma unroll
     for (int m = 0; m < 3; ++m) {
-      s_frac[m] = fp.inv_lattice[3 * m + 0] * ux + fp.inv_lattice[3 * m + 1] * uy +
-                  fp.inv_lattice[3 * m + 2] * uz;
+      s_frac[m] = fp.inv_lattice[3 * m + 0] * ux + fp.inv_lattice[3 * m + 1] * uy + fp.inv_lattice[3 * m + 2] * uz;
     }
     const std::size_t off = fp.include_r_ae ? 1 : 0;
     if (fp.include_r_ae) {
@@ -686,16 +683,13 @@ __global__ void eval_h1_primal_kernel(std::size_t B_c,
 }
 
 template <typename T>
-__global__ void eval_h2_primal_kernel(std::size_t B_c,
-                                      GpuFeatureParams fp,
-                                      const T* ee,
-                                      const T* r_ee,
-                                      T* h2_out) {
+__global__ void eval_h2_primal_kernel(std::size_t B_c, GpuFeatureParams fp, const T* ee, const T* r_ee, T* h2_out) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t ne = static_cast<std::size_t>(fp.nelec);
   const std::size_t npairs = ne * ne;
   const std::size_t total = B_c * npairs;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
 
   const std::size_t p = idx % npairs;
   const std::size_t i = p / ne;
@@ -744,8 +738,7 @@ __global__ void eval_h2_primal_kernel(std::size_t B_c,
     double s_frac[3];
 #pragma unroll
     for (int m = 0; m < 3; ++m) {
-      s_frac[m] = fp.inv_lattice[3 * m + 0] * vx + fp.inv_lattice[3 * m + 1] * vy +
-                  fp.inv_lattice[3 * m + 2] * vz;
+      s_frac[m] = fp.inv_lattice[3 * m + 0] * vx + fp.inv_lattice[3 * m + 1] * vy + fp.inv_lattice[3 * m + 2] * vz;
     }
     dst[0] = static_cast<T>(pbc_periodic_norm_3d_dev(fp.metric, s_frac));
 #pragma unroll
@@ -768,7 +761,8 @@ __global__ void append_spins_primal_kernel(std::size_t B_c,
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t d_out = d1_in + 1;
   const std::size_t total = B_c * ne * d_out;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
 
   const std::size_t c = idx % d_out;
   const std::size_t bi = idx / d_out;
@@ -793,7 +787,8 @@ __global__ void build_one_electron_feature_jet_kernel(std::size_t B_c,
   const std::size_t ne = static_cast<std::size_t>(fp.nelec);
   const std::size_t na = static_cast<std::size_t>(fp.natoms);
   const std::size_t total = B_c * ne * na;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
 
   const std::size_t I = idx % na;
   const std::size_t bi = idx / na;
@@ -812,11 +807,13 @@ __global__ void build_one_electron_feature_jet_kernel(std::size_t B_c,
     u_val[a] = static_cast<double>(ri[a]) - static_cast<double>(aI[a]);
     if (metric_chol_LT == nullptr) {
 #pragma unroll
-      for (int d = 0; d < 3; ++d) u_grad[d][a] = (d == a) ? 1.0 : 0.0;
+      for (int d = 0; d < 3; ++d)
+        u_grad[d][a] = (d == a) ? 1.0 : 0.0;
     } else {
       const T* Li = metric_chol_LT + bi * 9;
 #pragma unroll
-      for (int d = 0; d < 3; ++d) u_grad[d][a] = static_cast<double>(Li[3 * a + d]);
+      for (int d = 0; d < 3; ++d)
+        u_grad[d][a] = static_cast<double>(Li[3 * a + d]);
     }
   }
 
@@ -843,53 +840,41 @@ __global__ void build_one_electron_feature_jet_kernel(std::size_t B_c,
     rae_loc_5p.lap_ptr(bi)[I] = static_cast<T>(r_lap);
   }
 
-  if (h1_jet.empty() || fp.d1_in == 0) return;
+  if (h1_jet.empty() || fp.d1_in == 0)
+    return;
 
   double feat[5][8];
-  const std::size_t atom_feat_dim =
-      (fp.kind == 0) ? (fp.zora_features ? 8 : 4) : (fp.include_r_ae ? 7 : 6);
+  const std::size_t atom_feat_dim = (fp.kind == 0) ? (fp.zora_features ? 8 : 4) : (fp.include_r_ae ? 7 : 6);
   if (fp.kind == 0) {
     double f4[5][4];
     eval_obc_pair_5p_dev(u_val, u_grad, u_lap, r_val, r_grad, r_lap, fp.rescale_inputs != 0, f4);
 #pragma unroll
     for (int p = 0; p < 5; ++p) {
 #pragma unroll
-      for (int c = 0; c < 4; ++c) feat[p][c] = f4[p][c];
+      for (int c = 0; c < 4; ++c)
+        feat[p][c] = f4[p][c];
     }
     if (fp.zora_features) {
-      const double z = (I < 64) ? fp.z_scale[I] : 1.0;
-      const double zr = z * r_val;
-      const double g = z / (1.0 + zr);
-      const double dg = -g * g;
-      const double d2g = 2.0 * g * g * g;
-      const double gr_norm2 = r_grad[0] * r_grad[0] + r_grad[1] * r_grad[1] + r_grad[2] * r_grad[2];
-      feat[0][4] = log1p(zr);
-      feat[1][4] = g * r_grad[0];
-      feat[2][4] = g * r_grad[1];
-      feat[3][4] = g * r_grad[2];
-      feat[4][4] = g * r_lap + dg * gr_norm2;
-      const double gg0 = dg * r_grad[0];
-      const double gg1 = dg * r_grad[1];
-      const double gg2 = dg * r_grad[2];
-      const double lap_g = dg * r_lap + d2g * gr_norm2;
+      const double z =
+          (I < static_cast<std::size_t>(fp.z_scale_len) && fp.d_z_scale != nullptr) ? fp.d_z_scale[I] : 1.0;
+      double z5[5][4];
+      primitives::eval_zora_1e_5p(z, u_val, u_grad, u_lap, r_val, r_grad, r_lap, z5);
 #pragma unroll
-      for (int a = 0; a < 3; ++a) {
-        feat[0][5 + a] = u_val[a] * g;
-        const double gu0 = u_grad[0][a], gu1 = u_grad[1][a], gu2 = u_grad[2][a];
-        feat[1][5 + a] = gu0 * g + u_val[a] * gg0;
-        feat[2][5 + a] = gu1 * g + u_val[a] * gg1;
-        feat[3][5 + a] = gu2 * g + u_val[a] * gg2;
-        feat[4][5 + a] = u_lap[a] * g + u_val[a] * lap_g + 2.0 * (gu0 * gg0 + gu1 * gg1 + gu2 * gg2);
+      for (int p = 0; p < 5; ++p) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+          feat[p][4 + c] = z5[p][c];
       }
     }
   } else {
     double f7[5][7];
-    eval_pbc_pair_5p_dev(fp.inv_lattice, fp.metric, u_val, u_grad, u_lap, fp.include_r_ae != 0,
-                         fp.rescale_inputs != 0, f7);
+    eval_pbc_pair_5p_dev(fp.inv_lattice, fp.metric, u_val, u_grad, u_lap, fp.include_r_ae != 0, fp.rescale_inputs != 0,
+                         f7);
 #pragma unroll
     for (int p = 0; p < 5; ++p) {
 #pragma unroll
-      for (int c = 0; c < 7; ++c) feat[p][c] = f7[p][c];
+      for (int c = 0; c < 7; ++c)
+        feat[p][c] = f7[p][c];
     }
   }
 
@@ -906,9 +891,7 @@ __global__ void build_one_electron_feature_jet_kernel(std::size_t B_c,
 }
 
 template <typename T>
-__global__ void append_spins_jet_kernel(ConstDeviceJetView<T> ae_jet,
-                                        const T* spins,
-                                        DeviceJetView<T> feat_jet) {
+__global__ void append_spins_jet_kernel(ConstDeviceJetView<T> ae_jet, const T* spins, DeviceJetView<T> feat_jet) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t B = feat_jet.batch_size();
   const std::size_t planes = feat_jet.num_planes();
@@ -916,7 +899,8 @@ __global__ void append_spins_jet_kernel(ConstDeviceJetView<T> ae_jet,
   const std::size_t d_out = feat_jet.channels();
   const std::size_t d_in = d_out - 1;
   const std::size_t total = B * planes * ne * d_out;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
 
   const std::size_t c = idx % d_out;
   std::size_t rem = idx / d_out;
@@ -943,7 +927,8 @@ __global__ void build_two_electron_rel_feature_jet_kernel(std::size_t B_c,
   const std::size_t ne = static_cast<std::size_t>(fp.nelec);
   const std::size_t npairs = ne * ne;
   const std::size_t total = B_c * npairs;
-  if (m >= total) return;
+  if (m >= total)
+    return;
 
   const std::size_t p = m % npairs;
   const std::size_t b = m / npairs;
@@ -954,7 +939,8 @@ __global__ void build_two_electron_rel_feature_jet_kernel(std::size_t B_c,
   if (i == j) {
     for (std::size_t pl = 0; pl < 5; ++pl) {
       T* ptr = ee_rel_5p.walker_ptr(m) + pl * C;
-      for (std::size_t c = 0; c < C; ++c) ptr[c] = T(0);
+      for (std::size_t c = 0; c < C; ++c)
+        ptr[c] = T(0);
     }
     if (fp.kind == 1) {
       ee_rel_5p.val_ptr(m)[4] = T(1);
@@ -1014,12 +1000,14 @@ __global__ void build_two_electron_rel_feature_jet_kernel(std::size_t B_c,
 #pragma unroll
       for (int a = 0; a < 3; ++a) {
 #pragma unroll
-        for (int d = 0; d < 3; ++d) u_grad[d][a] = Cij[3 * a + d];
+        for (int d = 0; d < 3; ++d)
+          u_grad[d][a] = Cij[3 * a + d];
       }
     } else {
       pm.fallback_zero = 1;
     }
-    if (pair_maps_out != nullptr) pair_maps_out[m] = pm;
+    if (pair_maps_out != nullptr)
+      pair_maps_out[m] = pm;
   }
 
   double feat[5][7];
@@ -1031,7 +1019,8 @@ __global__ void build_two_electron_rel_feature_jet_kernel(std::size_t B_c,
 #pragma unroll
     for (int pl = 0; pl < 5; ++pl) {
 #pragma unroll
-      for (int c = 0; c < 4; ++c) feat[pl][c] = f4[pl][c];
+      for (int c = 0; c < 4; ++c)
+        feat[pl][c] = f4[pl][c];
     }
   } else {
     // Note: in JAX PBC feature layer, `rescale_inputs` rescales `r_ae` only, NOT `r_ee`!
@@ -1058,7 +1047,8 @@ __global__ void scatter_rel_5p_to_full_ee_jet_kernel(std::size_t B_c,
   const std::size_t npairs = ne * ne;
   const std::size_t C = ee_rel_5p.channels();
   const std::size_t total = B_c * npairs * C;
-  if (idx >= total) return;
+  if (idx >= total)
+    return;
 
   const std::size_t c = idx % C;
   const std::size_t m = idx / C;
@@ -1068,7 +1058,8 @@ __global__ void scatter_rel_5p_to_full_ee_jet_kernel(std::size_t B_c,
   const std::size_t j = p % ne;
 
   ee_full_out.val_ptr(b)[p * C + c] = ee_rel_5p.val_ptr(m)[c];
-  if (i == j) return;
+  if (i == j)
+    return;
 
   const double gz0 = static_cast<double>(ee_rel_5p.grad_ptr(m, 0)[c]);
   const double gz1 = static_cast<double>(ee_rel_5p.grad_ptr(m, 1)[c]);
@@ -1085,16 +1076,17 @@ __global__ void scatter_rel_5p_to_full_ee_jet_kernel(std::size_t B_c,
     ee_full_out.lap_ptr(b)[p * C + c] = static_cast<T>(2.0 * lp);
   } else {
     const GpuPairMetricMap& pm = pair_maps[m];
-    if (pm.fallback_zero) return;
+    if (pm.fallback_zero)
+      return;
     const double gd0 = pm.C_inv_T[0] * gz0 + pm.C_inv_T[1] * gz1 + pm.C_inv_T[2] * gz2;
     const double gd1 = pm.C_inv_T[4] * gz1 + pm.C_inv_T[5] * gz2;
     const double gd2 = pm.C_inv_T[8] * gz2;
 #pragma unroll
     for (int a = 0; a < 3; ++a) {
-      ee_full_out.grad_ptr(b, 3 * j + a)[p * C + c] = static_cast<T>(
-          pm.Lj_T[3 * a + 0] * gd0 + pm.Lj_T[3 * a + 1] * gd1 + pm.Lj_T[3 * a + 2] * gd2);
-      ee_full_out.grad_ptr(b, 3 * i + a)[p * C + c] = static_cast<T>(
-          -(pm.Li_T[3 * a + 0] * gd0 + pm.Li_T[3 * a + 1] * gd1 + pm.Li_T[3 * a + 2] * gd2));
+      ee_full_out.grad_ptr(b, 3 * j + a)[p * C + c] =
+          static_cast<T>(pm.Lj_T[3 * a + 0] * gd0 + pm.Lj_T[3 * a + 1] * gd1 + pm.Lj_T[3 * a + 2] * gd2);
+      ee_full_out.grad_ptr(b, 3 * i + a)[p * C + c] =
+          static_cast<T>(-(pm.Li_T[3 * a + 0] * gd0 + pm.Li_T[3 * a + 1] * gd1 + pm.Li_T[3 * a + 2] * gd2));
     }
     ee_full_out.lap_ptr(b)[p * C + c] = static_cast<T>(lp);
   }
@@ -1112,10 +1104,12 @@ __global__ void eval_jastrow_primal_kernel(std::size_t B_c,
                                            const T* r_ee,
                                            T* j_val_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x);
-  if (b >= B_c) return;
+  if (b >= B_c)
+    return;
   const int tid = static_cast<int>(threadIdx.x);
   if (!jp.enabled) {
-    if (tid == 0) j_val_out[b] = T(0);
+    if (tid == 0)
+      j_val_out[b] = T(0);
     return;
   }
 
@@ -1132,18 +1126,20 @@ __global__ void eval_jastrow_primal_kernel(std::size_t B_c,
       for (std::size_t p = static_cast<std::size_t>(tid); p < npairs; p += 128) {
         const int i = static_cast<int>(p / static_cast<std::size_t>(ne));
         const int j = static_cast<int>(p % static_cast<std::size_t>(ne));
-        if (j <= i) continue;
+        if (j <= i)
+          continue;
         const float r = r_ee[b * npairs + p];
-        j_loc_f += ((j < na) == (i < na)) ? (num_par_f / (a_par_f + r))
-                                          : (num_anti_f / (a_anti_f + r));
+        j_loc_f += ((j < na) == (i < na)) ? (num_par_f / (a_par_f + r)) : (num_anti_f / (a_anti_f + r));
       }
       for (int off = 16; off > 0; off >>= 1) {
         j_loc_f += __shfl_xor_sync(0xffffffffu, j_loc_f, off);
       }
       __shared__ float s_wf[4];
-      if ((tid & 31) == 0) s_wf[tid >> 5] = j_loc_f;
+      if ((tid & 31) == 0)
+        s_wf[tid >> 5] = j_loc_f;
       __syncthreads();
-      if (tid == 0) j_val_out[b] = s_wf[0] + s_wf[1] + s_wf[2] + s_wf[3];
+      if (tid == 0)
+        j_val_out[b] = s_wf[0] + s_wf[1] + s_wf[2] + s_wf[3];
       return;
     }
   }
@@ -1164,7 +1160,8 @@ __global__ void eval_jastrow_primal_kernel(std::size_t B_c,
   for (std::size_t p = static_cast<std::size_t>(tid); p < npairs; p += 128) {
     const int i = static_cast<int>(p / static_cast<std::size_t>(ne));
     const int j = static_cast<int>(p % static_cast<std::size_t>(ne));
-    if (j <= i) continue;
+    if (j <= i)
+      continue;
     const std::size_t idx = b * npairs + p;
     double r = 0.0;
     if (!jp.pbc_enabled) {
@@ -1176,8 +1173,7 @@ __global__ void eval_jastrow_primal_kernel(std::size_t B_c,
       double s[3];
 #pragma unroll
       for (int m = 0; m < 3; ++m) {
-        s[m] = jp.inv_lattice[3 * m + 0] * vx + jp.inv_lattice[3 * m + 1] * vy +
-               jp.inv_lattice[3 * m + 2] * vz;
+        s[m] = jp.inv_lattice[3 * m + 0] * vx + jp.inv_lattice[3 * m + 1] * vy + jp.inv_lattice[3 * m + 2] * vz;
       }
       r = pbc_periodic_norm_3d_dev(jp.metric, s);
     }
@@ -1191,7 +1187,8 @@ __global__ void eval_jastrow_primal_kernel(std::size_t B_c,
     j_loc += __shfl_xor_sync(0xffffffffu, j_loc, off);
   }
   __shared__ double s_w[4];
-  if ((tid & 31) == 0) s_w[tid >> 5] = j_loc;
+  if ((tid & 31) == 0)
+    s_w[tid >> 5] = j_loc;
   __syncthreads();
   if (tid == 0) {
     j_val_out[b] = static_cast<T>(s_w[0] + s_w[1] + s_w[2] + s_w[3]);
@@ -1210,8 +1207,7 @@ __device__ __forceinline__ void jas_atomic_add(T* addr, T val) {
     unsigned long long int old = *address_as_ull, assumed;
     do {
       assumed = old;
-      old = atomicCAS(address_as_ull, assumed,
-                      __double_as_longlong(val + __longlong_as_double(assumed)));
+      old = atomicCAS(address_as_ull, assumed, __double_as_longlong(val + __longlong_as_double(assumed)));
     } while (assumed != old);
 #endif
   }
@@ -1225,8 +1221,10 @@ __device__ __forceinline__ void unpack_upair_jas_fast_dev(std::size_t p,
   const std::size_t q = n_up - 1 - p;
   const float s = sqrtf(static_cast<float>((q << 3) + 1));
   std::size_t k = static_cast<std::size_t>(fmaxf((s - 1.0f) * 0.5f, 0.0f));
-  while (((k + 1) * (k + 2)) >> 1 <= q) ++k;
-  while ((k * (k + 1)) >> 1 > q) --k;
+  while (((k + 1) * (k + 2)) >> 1 <= q)
+    ++k;
+  while ((k * (k + 1)) >> 1 > q)
+    --k;
   const std::size_t i = ne - 2 - k;
   const std::size_t row_start = (i * (2 * ne - 1 - i)) >> 1;
   i_out = i;
@@ -1245,7 +1243,8 @@ __global__ void eval_jastrow_jet_accum_kernel(std::size_t B_c,
                                               bool use_smem) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.y);
   const int ne = jp.nelec;
-  if (b >= B_c || !jp.enabled || ne < 2) return;
+  if (b >= B_c || !jp.enabled || ne < 2)
+    return;
   const int tid = static_cast<int>(threadIdx.x);
   const std::size_t ne_sz = static_cast<std::size_t>(ne);
   const int na = jp.n_alpha;
@@ -1340,11 +1339,15 @@ __global__ void eval_jastrow_jet_accum_kernel(std::size_t B_c,
         const float tot_val = static_cast<float>(s_val[0] + s_val[1] + s_val[2] + s_val[3]);
         const float tot_lap = static_cast<float>(s_lap[0] + s_lap[1] + s_lap[2] + s_lap[3]);
         if (n_pb == 1) {
-          if (log_abs_inout != nullptr) log_abs_inout[b] += tot_val;
-          if (lap_r_inout != nullptr) lap_r_inout[b] += tot_lap;
+          if (log_abs_inout != nullptr)
+            log_abs_inout[b] += tot_val;
+          if (lap_r_inout != nullptr)
+            lap_r_inout[b] += tot_lap;
         } else {
-          if (log_abs_inout != nullptr && tot_val != 0.0f) atomicAdd(&log_abs_inout[b], tot_val);
-          if (lap_r_inout != nullptr && tot_lap != 0.0f) atomicAdd(&lap_r_inout[b], tot_lap);
+          if (log_abs_inout != nullptr && tot_val != 0.0f)
+            atomicAdd(&log_abs_inout[b], tot_val);
+          if (lap_r_inout != nullptr && tot_lap != 0.0f)
+            atomicAdd(&lap_r_inout[b], tot_lap);
         }
       }
       if (use_buf) {
@@ -1355,7 +1358,8 @@ __global__ void eval_jastrow_jet_accum_kernel(std::size_t B_c,
         } else {
           for (std::size_t d = static_cast<std::size_t>(tid); d < D; d += 128) {
             const float gv = grad_smem[d];
-            if (gv != 0.0f) atomicAdd(&gr_out_f[d], gv);
+            if (gv != 0.0f)
+              atomicAdd(&gr_out_f[d], gv);
           }
         }
       }
@@ -1423,7 +1427,8 @@ __global__ void eval_jastrow_jet_accum_kernel(std::size_t B_c,
 #pragma unroll
         for (int a = 0; a < 3; ++a) {
 #pragma unroll
-          for (int d = 0; d < 3; ++d) u_grad[d][a] = Cij[3 * a + d];
+          for (int d = 0; d < 3; ++d)
+            u_grad[d][a] = Cij[3 * a + d];
         }
       } else {
         pm.fallback_zero = 1;
@@ -1533,7 +1538,8 @@ __global__ void eval_jastrow_jet_accum_kernel(std::size_t B_c,
     } else {
       for (std::size_t d = static_cast<std::size_t>(tid); d < D; d += 128) {
         const T gv = grad_smem[d];
-        if (gv != T(0)) jas_atomic_add(&gr_out[d], gv);
+        if (gv != T(0))
+          jas_atomic_add(&gr_out[d], gv);
       }
     }
   }
@@ -1549,7 +1555,8 @@ __global__ void eval_jastrow_per_walker_vjp_kernel(std::size_t B_c,
                                                    T* dj_par_b,
                                                    DeviceMatrixView<T> spring_dO) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= B_c) return;
+  if (b >= B_c)
+    return;
 
   if constexpr (std::is_same_v<T, float>) {
     if (!jp.pbc_enabled && jp.enabled == 1) {
@@ -1619,8 +1626,7 @@ __global__ void eval_jastrow_per_walker_vjp_kernel(std::size_t B_c,
         double s[3];
 #pragma unroll
         for (int m = 0; m < 3; ++m) {
-          s[m] = jp.inv_lattice[3 * m + 0] * vx + jp.inv_lattice[3 * m + 1] * vy +
-                 jp.inv_lattice[3 * m + 2] * vz;
+          s[m] = jp.inv_lattice[3 * m + 0] * vx + jp.inv_lattice[3 * m + 1] * vy + jp.inv_lattice[3 * m + 2] * vz;
         }
         r = pbc_periodic_norm_3d_dev(jp.metric, s);
       }
@@ -1649,7 +1655,6 @@ __global__ void eval_jastrow_per_walker_vjp_kernel(std::size_t B_c,
   }
 }
 
-
 }  // namespace
 
 // =============================================================================
@@ -1658,40 +1663,41 @@ __global__ void eval_jastrow_per_walker_vjp_kernel(std::size_t B_c,
 
 template <typename T>
 void upload_fp64_array(CudaContext& ctx, const double* h_src, T* d_dst, std::size_t n) {
-  if (n == 0) return;
+  if (n == 0)
+    return;
   if constexpr (std::is_same_v<T, double>) {
-    FERMINET_CUDA_CHECK(
-        cudaMemcpyAsync(d_dst, h_src, n * sizeof(double), cudaMemcpyHostToDevice, ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_dst, h_src, n * sizeof(double), cudaMemcpyHostToDevice, ctx.stream()));
   } else {
     std::vector<T> tmp(n);
-    for (std::size_t i = 0; i < n; ++i) tmp[i] = static_cast<T>(h_src[i]);
-    FERMINET_CUDA_CHECK(
-        cudaMemcpyAsync(d_dst, tmp.data(), n * sizeof(T), cudaMemcpyHostToDevice, ctx.stream()));
+    for (std::size_t i = 0; i < n; ++i)
+      tmp[i] = static_cast<T>(h_src[i]);
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_dst, tmp.data(), n * sizeof(T), cudaMemcpyHostToDevice, ctx.stream()));
   }
   ctx.synchronize();
 }
 
 template <typename T>
 void download_fp64_array(CudaContext& ctx, const T* d_src, double* h_dst, std::size_t n) {
-  if (n == 0) return;
+  if (n == 0)
+    return;
   if constexpr (std::is_same_v<T, double>) {
-    FERMINET_CUDA_CHECK(
-        cudaMemcpyAsync(h_dst, d_src, n * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_dst, d_src, n * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
     ctx.synchronize();
   } else {
     std::vector<T> tmp(n);
-    FERMINET_CUDA_CHECK(
-        cudaMemcpyAsync(tmp.data(), d_src, n * sizeof(T), cudaMemcpyDeviceToHost, ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(tmp.data(), d_src, n * sizeof(T), cudaMemcpyDeviceToHost, ctx.stream()));
     ctx.synchronize();
-    for (std::size_t i = 0; i < n; ++i) h_dst[i] = static_cast<double>(tmp[i]);
+    for (std::size_t i = 0; i < n; ++i)
+      h_dst[i] = static_cast<double>(tmp[i]);
   }
 }
 
 template <typename T>
 void add_constant_scalar_batch(CudaContext& ctx, T delta, T* d_vec, std::size_t n) {
-  if (n == 0 || delta == T(0) || d_vec == nullptr) return;
-  add_const_scalar_kernel<T>
-      <<<static_cast<unsigned int>((n + 255) / 256), 256, 0, ctx.stream()>>>(delta, d_vec, n);
+  if (n == 0 || delta == T(0) || d_vec == nullptr)
+    return;
+  add_const_scalar_kernel<T><<<static_cast<unsigned int>((n + 255) / 256), 256, 0, ctx.stream()>>>(delta, d_vec, n);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -1714,23 +1720,20 @@ void linear_vjp_chunked(CudaContext& ctx,
                         std::size_t off_w,
                         std::size_t off_b,
                         const T* d_walker_weights) {
-  if (B_c == 0 || num_tokens == 0) return;
+  if (B_c == 0 || num_tokens == 0)
+    return;
 
-  if (kfac_stats == nullptr || blk_idx >= kfac_stats->num_blocks() ||
-      !(*kfac_stats)[blk_idx].has_kronecker()) {
-    cuda_linear_vjp_batched<T>(ctx, X, B_c, num_tokens, W, dY, dX, dW, d_db, accumulate_params,
-                               accumulate_dx, {}, {}, false, spring_dO, off_w, has_bias, off_b,
-                               T(1), d_walker_weights);
+  if (kfac_stats == nullptr || blk_idx >= kfac_stats->num_blocks() || !(*kfac_stats)[blk_idx].has_kronecker()) {
+    cuda_linear_vjp_batched<T>(ctx, X, B_c, num_tokens, W, dY, dX, dW, d_db, accumulate_params, accumulate_dx, {}, {},
+                               false, spring_dO, off_w, has_bias, off_b, T(1), d_walker_weights);
     return;
   }
 
   auto& kp = (*kfac_stats)[blk_idx].kron[0];
-  const T kfac_scale =
-      (B_total > 0) ? static_cast<T>(static_cast<double>(B_c) / static_cast<double>(B_total))
-                    : T(1);
-  cuda_linear_vjp_batched<T>(ctx, X, B_c, num_tokens, W, dY, dX, dW, d_db, accumulate_params,
-                             accumulate_dx, kp.A_view(), kp.G_view(), has_bias, spring_dO, off_w,
-                             has_bias, off_b, kfac_scale, d_walker_weights);
+  const T kfac_scale = (B_total > 0) ? static_cast<T>(static_cast<double>(B_c) / static_cast<double>(B_total)) : T(1);
+  cuda_linear_vjp_batched<T>(ctx, X, B_c, num_tokens, W, dY, dX, dW, d_db, accumulate_params, accumulate_dx,
+                             kp.A_view(), kp.G_view(), has_bias, spring_dO, off_w, has_bias, off_b, kfac_scale,
+                             d_walker_weights);
 }
 
 template <typename T>
@@ -1739,13 +1742,15 @@ void accumulate_kfac_diagonals_from_spring_O(CudaContext& ctx,
                                              std::size_t B_total,
                                              ConstDeviceMatrixView<T> spring_O_c,
                                              DeviceKfacStats<T>& kfac_stats) {
-  if (B_c == 0 || B_total == 0 || spring_O_c.empty()) return;
+  if (B_c == 0 || B_total == 0 || spring_O_c.empty())
+    return;
   const double inv_b = 1.0 / static_cast<double>(B_total);
   for (auto& st : kfac_stats.blocks()) {
-    if (!st.has_diagonal() || st.meta.size == 0) continue;
+    if (!st.has_diagonal() || st.meta.size == 0)
+      continue;
     const std::size_t sz = st.meta.size;
-    launch_accum_kfac_diag_from_O<T>(
-        ctx.stream(), spring_O_c, st.meta.offset, sz, inv_b, st.d_diag.data(), st.d_diag_sum.data());
+    launch_accum_kfac_diag_from_O<T>(ctx.stream(), spring_O_c, st.meta.offset, sz, inv_b, st.d_diag.data(),
+                                     st.d_diag_sum.data());
   }
 }
 
@@ -1761,24 +1766,25 @@ void commit_per_walker_param_block(CudaContext& ctx,
                                    DeviceMatrixView<T> spring_dO,
                                    DeviceKfacStats<T>* kfac_stats,
                                    std::size_t blk_idx) {
-  if (B_c == 0 || param_size == 0 || d_per_w == nullptr) return;
+  if (B_c == 0 || param_size == 0 || d_per_w == nullptr)
+    return;
   if (!spring_dO.empty()) {
-    copy_submat_to_O_kernel<T>
-        <<<static_cast<unsigned int>((B_c * param_size + 255) / 256), 256, 0, ctx.stream()>>>(
-            d_per_w, B_c, param_size, spring_dO, param_offset);
+    copy_submat_to_O_kernel<T><<<static_cast<unsigned int>((B_c * param_size + 255) / 256), 256, 0, ctx.stream()>>>(
+        d_per_w, B_c, param_size, spring_dO, param_offset);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
   if (spring_dO.empty() && kfac_stats != nullptr && blk_idx < kfac_stats->num_blocks() &&
       (*kfac_stats)[blk_idx].has_diagonal() && B_total > 0) {
     auto& st = (*kfac_stats)[blk_idx];
     const double inv_b = 1.0 / static_cast<double>(B_total);
     ConstDeviceMatrixView<T> pw_view(d_per_w, B_c, param_size, param_size);
-    launch_accum_kfac_diag_from_O<T>(
-        ctx.stream(), pw_view, 0, param_size, inv_b, st.d_diag.data(), st.d_diag_sum.data());
+    launch_accum_kfac_diag_from_O<T>(ctx.stream(), pw_view, 0, param_size, inv_b, st.d_diag.data(),
+                                     st.d_diag_sum.data());
   }
   if (d_grad_params_acc != nullptr) {
     const T* w_ptr = (d_walker_weights != nullptr) ? d_walker_weights : ctx.ones_ptr<T>(B_c);
-    blas::gemv<T>(ctx, blas::Transpose::kTrans, B_c, param_size, T(1), d_per_w, param_size, w_ptr,
-                  T(1), d_grad_params_acc + param_offset);
+    blas::gemv<T>(ctx, blas::Transpose::kTrans, B_c, param_size, T(1), d_per_w, param_size, w_ptr, T(1),
+                  d_grad_params_acc + param_offset);
   }
 }
 
@@ -1793,18 +1799,19 @@ void cuda_build_raw_coords_batch(CudaContext& ctx,
                                  T* d_r_ae_out,
                                  T* d_ee_out,
                                  T* d_r_ee_out) {
-  if (B_c == 0 || nelec == 0) return;
+  if (B_c == 0 || nelec == 0)
+    return;
   if (natoms > 0 && d_ae_out != nullptr && d_r_ae_out != nullptr) {
     const std::size_t tot_ae = B_c * nelec * natoms;
-    build_raw_ae_kernel<T>
-        <<<static_cast<unsigned int>((tot_ae + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_c, nelec, natoms, d_R_b_x_3ne, d_atoms_na_x_3, d_ae_out, d_r_ae_out);
+    build_raw_ae_kernel<T><<<static_cast<unsigned int>((tot_ae + 255) / 256), 256, 0, ctx.stream()>>>(
+        B_c, nelec, natoms, d_R_b_x_3ne, d_atoms_na_x_3, d_ae_out, d_r_ae_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
   if (d_ee_out != nullptr && d_r_ee_out != nullptr) {
     const std::size_t tot_ee = B_c * nelec * nelec;
-    build_raw_ee_kernel<T>
-        <<<static_cast<unsigned int>((tot_ee + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_c, nelec, d_R_b_x_3ne, d_ee_out, d_r_ee_out);
+    build_raw_ee_kernel<T><<<static_cast<unsigned int>((tot_ee + 255) / 256), 256, 0, ctx.stream()>>>(
+        B_c, nelec, d_R_b_x_3ne, d_ee_out, d_r_ee_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -1818,18 +1825,19 @@ void cuda_eval_input_features_primal_batch(CudaContext& ctx,
                                            const T* d_r_ee,
                                            T* d_h1_bt_out,
                                            T* d_h2_bpair_out) {
-  if (B_c == 0) return;
+  if (B_c == 0)
+    return;
   if (d_h1_bt_out != nullptr && fp.natoms > 0 && fp.d1_in > 0) {
     const std::size_t tot = B_c * static_cast<std::size_t>(fp.nelec * fp.natoms);
     eval_h1_primal_kernel<T>
-        <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_c, fp, d_ae, d_r_ae, d_h1_bt_out);
+        <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(B_c, fp, d_ae, d_r_ae, d_h1_bt_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
   if (d_h2_bpair_out != nullptr && fp.d2_in > 0) {
     const std::size_t tot = B_c * static_cast<std::size_t>(fp.nelec * fp.nelec);
     eval_h2_primal_kernel<T>
-        <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_c, fp, d_ee, d_r_ee, d_h2_bpair_out);
+        <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(B_c, fp, d_ee, d_r_ee, d_h2_bpair_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -1841,11 +1849,12 @@ void cuda_append_spins_primal_batch(CudaContext& ctx,
                                     const T* d_ae_feat_bt,
                                     const T* d_spins_ne,
                                     T* d_feat_bt_out) {
-  if (B_c == 0 || nelec == 0) return;
+  if (B_c == 0 || nelec == 0)
+    return;
   const std::size_t tot = B_c * nelec * (d1_in + 1);
-  append_spins_primal_kernel<T>
-      <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
-          B_c, nelec, d1_in, d_ae_feat_bt, d_spins_ne, d_feat_bt_out);
+  append_spins_primal_kernel<T><<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
+      B_c, nelec, d1_in, d_ae_feat_bt, d_spins_ne, d_feat_bt_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -1858,17 +1867,17 @@ void cuda_build_one_electron_feature_jet_batch(CudaContext& ctx,
                                                DeviceJetView<T> h1_jet_out,
                                                DeviceJetView<T> ae_loc_5p_out,
                                                DeviceJetView<T> rae_loc_5p_out) {
-  if (B_c == 0) return;
+  if (B_c == 0)
+    return;
   if (!h1_jet_out.empty()) {
-    FERMINET_CUDA_CHECK(
-        cudaMemsetAsync(h1_jet_out.data(), 0, h1_jet_out.total_size() * sizeof(T), ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaMemsetAsync(h1_jet_out.data(), 0, h1_jet_out.total_size() * sizeof(T), ctx.stream()));
   }
-  if (fp.natoms == 0) return;
+  if (fp.natoms == 0)
+    return;
   const std::size_t tot = B_c * static_cast<std::size_t>(fp.nelec * fp.natoms);
-  build_one_electron_feature_jet_kernel<T>
-      <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
-          B_c, fp, d_R_b_x_3ne, d_atoms_na_x_3, d_metric_chol_LT, h1_jet_out, ae_loc_5p_out,
-          rae_loc_5p_out);
+  build_one_electron_feature_jet_kernel<T><<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
+      B_c, fp, d_R_b_x_3ne, d_atoms_na_x_3, d_metric_chol_LT, h1_jet_out, ae_loc_5p_out, rae_loc_5p_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -1876,11 +1885,12 @@ void cuda_append_spins_jet_batch(CudaContext& ctx,
                                  ConstDeviceJetView<T> ae_feat_jet,
                                  const T* d_spins_ne,
                                  DeviceJetView<T> feat_jet_out) {
-  if (feat_jet_out.empty()) return;
+  if (feat_jet_out.empty())
+    return;
   const std::size_t tot = feat_jet_out.total_size();
   append_spins_jet_kernel<T>
-      <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
-          ae_feat_jet, d_spins_ne, feat_jet_out);
+      <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(ae_feat_jet, d_spins_ne, feat_jet_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -1891,11 +1901,12 @@ void cuda_build_two_electron_rel_feature_jet_batch(CudaContext& ctx,
                                                    const T* d_metric_chol_LT,
                                                    DeviceJetView<T> ee_rel_5p_out,
                                                    GpuPairMetricMap* d_pair_maps_out) {
-  if (B_c == 0 || ee_rel_5p_out.empty()) return;
+  if (B_c == 0 || ee_rel_5p_out.empty())
+    return;
   const std::size_t tot = B_c * static_cast<std::size_t>(fp.nelec * fp.nelec);
-  build_two_electron_rel_feature_jet_kernel<T>
-      <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
-          B_c, fp, d_R_b_x_3ne, d_metric_chol_LT, ee_rel_5p_out, d_pair_maps_out);
+  build_two_electron_rel_feature_jet_kernel<T><<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
+      B_c, fp, d_R_b_x_3ne, d_metric_chol_LT, ee_rel_5p_out, d_pair_maps_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -1905,7 +1916,8 @@ void cuda_build_two_electron_full_feature_jet_batch(CudaContext& ctx,
                                                     const T* d_R_b_x_3ne,
                                                     const T* d_metric_chol_LT,
                                                     DeviceJetView<T> ee_full_jet_out) {
-  if (B_c == 0 || ee_full_jet_out.empty()) return;
+  if (B_c == 0 || ee_full_jet_out.empty())
+    return;
   DeviceArenaScope scope(ctx.arena());
   const std::size_t ne = static_cast<std::size_t>(fp.nelec);
   const std::size_t npairs = ne * ne;
@@ -1913,15 +1925,14 @@ void cuda_build_two_electron_full_feature_jet_batch(CudaContext& ctx,
       make_device_arena_jet<T>(ctx.arena(), B_c * npairs, 3, 1, static_cast<std::size_t>(fp.d2_in));
   GpuPairMetricMap* d_maps =
       (d_metric_chol_LT != nullptr) ? ctx.arena().alloc<GpuPairMetricMap>(B_c * npairs) : nullptr;
-  cuda_build_two_electron_rel_feature_jet_batch<T>(ctx, B_c, fp, d_R_b_x_3ne, d_metric_chol_LT,
-                                                   ee_rel_5p, d_maps);
+  cuda_build_two_electron_rel_feature_jet_batch<T>(ctx, B_c, fp, d_R_b_x_3ne, d_metric_chol_LT, ee_rel_5p, d_maps);
 
-  FERMINET_CUDA_CHECK(cudaMemsetAsync(ee_full_jet_out.data(), 0,
-                                      ee_full_jet_out.total_size() * sizeof(T), ctx.stream()));
+  FERMINET_CUDA_CHECK(
+      cudaMemsetAsync(ee_full_jet_out.data(), 0, ee_full_jet_out.total_size() * sizeof(T), ctx.stream()));
   const std::size_t tot = B_c * npairs * static_cast<std::size_t>(fp.d2_in);
-  scatter_rel_5p_to_full_ee_jet_kernel<T>
-      <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
-          B_c, ne, ee_rel_5p, d_maps, d_metric_chol_LT != nullptr, ee_full_jet_out);
+  scatter_rel_5p_to_full_ee_jet_kernel<T><<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
+      B_c, ne, ee_rel_5p, d_maps, d_metric_chol_LT != nullptr, ee_full_jet_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -1932,14 +1943,15 @@ void cuda_eval_jastrow_primal_batch(CudaContext& ctx,
                                     const T* d_ee,
                                     const T* d_r_ee,
                                     T* d_j_val_out) {
-  if (B_c == 0 || d_j_val_out == nullptr) return;
+  if (B_c == 0 || d_j_val_out == nullptr)
+    return;
   if (!jp.enabled) {
     FERMINET_CUDA_CHECK(cudaMemsetAsync(d_j_val_out, 0, B_c * sizeof(T), ctx.stream()));
     return;
   }
   eval_jastrow_primal_kernel<T>
-      <<<static_cast<unsigned int>(B_c), 128, 0, ctx.stream()>>>(
-          B_c, jp, d_params, d_ee, d_r_ee, d_j_val_out);
+      <<<static_cast<unsigned int>(B_c), 128, 0, ctx.stream()>>>(B_c, jp, d_params, d_ee, d_r_ee, d_j_val_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -1952,7 +1964,8 @@ void cuda_eval_jastrow_jet_accum_batch(CudaContext& ctx,
                                        T* d_log_abs_inout,
                                        T* d_grad_r_inout,
                                        T* d_lap_r_inout) {
-  if (B_c == 0 || !jp.enabled || jp.nelec < 2) return;
+  if (B_c == 0 || !jp.enabled || jp.nelec < 2)
+    return;
   const std::size_t ne_sz = static_cast<std::size_t>(jp.nelec);
   const std::size_t D = 3 * ne_sz;
   const std::size_t n_upairs = (ne_sz * (ne_sz - 1)) >> 1;
@@ -1960,25 +1973,12 @@ void cuda_eval_jastrow_jet_accum_batch(CudaContext& ctx,
   const std::size_t max_pb = std::max<std::size_t>(1, (n_upairs + 7) / 8);
   const std::size_t target_pb = (432 + B_c - 1) / B_c;
   const std::size_t work_pb = (n_upairs + 1023) / 1024;
-  const std::size_t pair_blocks =
-      std::min(max_pb, std::max(std::size_t{1}, std::max(target_pb, work_pb)));
+  const std::size_t pair_blocks = std::min(max_pb, std::max(std::size_t{1}, std::max(target_pb, work_pb)));
 
   const std::size_t want_smem = (d_grad_r_inout != nullptr) ? (D * sizeof(T)) : 0;
-  const std::size_t max_optin_smem =
-      (ctx.props().shared_mem_per_block_optin > 64)
-          ? (ctx.props().shared_mem_per_block_optin - 64)
-          : (48 * 1024 - 64);
-  const std::size_t default_smem =
-      (ctx.props().shared_mem_per_block > 64)
-          ? (ctx.props().shared_mem_per_block - 64)
-          : (48 * 1024 - 64);
-  const bool use_smem = (d_grad_r_inout != nullptr) && (want_smem <= max_optin_smem);
+  const bool use_smem =
+      (d_grad_r_inout != nullptr) && configure_kernel_smem(ctx, eval_jastrow_jet_accum_kernel<T>, want_smem, false);
   const std::size_t smem_bytes = use_smem ? want_smem : 0;
-  if (use_smem && smem_bytes > default_smem) {
-    FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-        eval_jastrow_jet_accum_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-        static_cast<int>(smem_bytes)));
-  }
 
   constexpr std::size_t kMaxGridY = 32768;
   for (std::size_t b0 = 0; b0 < B_c; b0 += kMaxGridY) {
@@ -1989,8 +1989,8 @@ void cuda_eval_jastrow_jet_accum_batch(CudaContext& ctx,
         (d_metric_chol_LT != nullptr) ? (d_metric_chol_LT + b0 * ne_sz * 9) : nullptr,
         (d_log_abs_inout != nullptr) ? (d_log_abs_inout + b0) : nullptr,
         (d_grad_r_inout != nullptr) ? (d_grad_r_inout + b0 * D) : nullptr,
-        (d_lap_r_inout != nullptr) ? (d_lap_r_inout + b0) : nullptr,
-        use_smem);
+        (d_lap_r_inout != nullptr) ? (d_lap_r_inout + b0) : nullptr, use_smem);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -2006,69 +2006,60 @@ void cuda_eval_jastrow_vjp_batch(CudaContext& ctx,
                                  DeviceMatrixView<T> spring_dO,
                                  std::size_t B_total,
                                  DeviceKfacStats<T>* kfac_stats) {
-  if (B_c == 0 || !jp.enabled) return;
+  if (B_c == 0 || !jp.enabled)
+    return;
   DeviceArenaScope scope(ctx.arena());
   T* d_dj_anti = ctx.arena().alloc<T>(B_c);
   T* d_dj_par = ctx.arena().alloc<T>(B_c);
-  eval_jastrow_per_walker_vjp_kernel<T>
-      <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
-          B_c, jp, d_params, d_ee, d_r_ee, d_dj_anti, d_dj_par, spring_dO);
+  eval_jastrow_per_walker_vjp_kernel<T><<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
+      B_c, jp, d_params, d_ee, d_r_ee, d_dj_anti, d_dj_par, spring_dO);
+  FERMINET_CUDA_LAUNCH_CHECK();
   const std::size_t b_tot = (B_total > 0) ? B_total : B_c;
   if (jp.enabled == 2) {
-    commit_per_walker_param_block<T>(ctx, B_c, b_tot, d_dj_anti, jp.off_ee_iso, 1, d_upstream_dlog,
-                                     d_grad_params_acc, {}, kfac_stats,
-                                     static_cast<std::size_t>(-1));
+    commit_per_walker_param_block<T>(ctx, B_c, b_tot, d_dj_anti, jp.off_ee_iso, 1, d_upstream_dlog, d_grad_params_acc,
+                                     {}, kfac_stats, static_cast<std::size_t>(-1));
   } else {
-    commit_per_walker_param_block<T>(ctx, B_c, b_tot, d_dj_anti, jp.off_ee_anti, 1,
-                                     d_upstream_dlog, d_grad_params_acc, {}, kfac_stats,
-                                     spring_dO.empty() ? jp.blk_ee_anti
-                                                       : static_cast<std::size_t>(-1));
-    commit_per_walker_param_block<T>(ctx, B_c, b_tot, d_dj_par, jp.off_ee_par, 1, d_upstream_dlog,
-                                     d_grad_params_acc, {}, kfac_stats,
-                                     spring_dO.empty() ? jp.blk_ee_par
-                                                       : static_cast<std::size_t>(-1));
+    commit_per_walker_param_block<T>(ctx, B_c, b_tot, d_dj_anti, jp.off_ee_anti, 1, d_upstream_dlog, d_grad_params_acc,
+                                     {}, kfac_stats, spring_dO.empty() ? jp.blk_ee_anti : static_cast<std::size_t>(-1));
+    commit_per_walker_param_block<T>(ctx, B_c, b_tot, d_dj_par, jp.off_ee_par, 1, d_upstream_dlog, d_grad_params_acc,
+                                     {}, kfac_stats, spring_dO.empty() ? jp.blk_ee_par : static_cast<std::size_t>(-1));
   }
 }
 
-#define FERMINET_INSTANTIATE_NET_FEAT_JAS(T)                                                       \
-  template void upload_fp64_array<T>(CudaContext&, const double*, T*, std::size_t);                \
-  template void download_fp64_array<T>(CudaContext&, const T*, double*, std::size_t);              \
-  template void add_constant_scalar_batch<T>(CudaContext&, T, T*, std::size_t);                    \
-  template void linear_vjp_chunked<T>(                                                             \
-      CudaContext&, std::size_t, std::size_t, std::size_t, ConstDeviceMatrixView<T>,               \
-      ConstDeviceMatrixView<T>, ConstDeviceMatrixView<T>, DeviceMatrixView<T>,                     \
-      DeviceMatrixView<T>, T*, bool, bool, DeviceKfacStats<T>*, std::size_t, bool,                 \
-      DeviceMatrixView<T>, std::size_t, std::size_t, const T*);                                    \
-  template void accumulate_kfac_diagonals_from_spring_O<T>(                                        \
-      CudaContext&, std::size_t, std::size_t, ConstDeviceMatrixView<T>, DeviceKfacStats<T>&);      \
-  template void commit_per_walker_param_block<T>(                                                  \
-      CudaContext&, std::size_t, std::size_t, const T*, std::size_t, std::size_t, const T*, T*,    \
-      DeviceMatrixView<T>, DeviceKfacStats<T>*, std::size_t);                                      \
-  template void cuda_build_raw_coords_batch<T>(CudaContext&, std::size_t, std::size_t,             \
-                                               std::size_t, const T*, const T*, T*, T*, T*, T*);   \
-  template void cuda_eval_input_features_primal_batch<T>(                                          \
-      CudaContext&, std::size_t, const GpuFeatureParams&, const T*, const T*, const T*, const T*,  \
-      T*, T*);                                                                                     \
-  template void cuda_append_spins_primal_batch<T>(CudaContext&, std::size_t, std::size_t,          \
-                                                  std::size_t, const T*, const T*, T*);            \
-  template void cuda_build_one_electron_feature_jet_batch<T>(                                      \
-      CudaContext&, std::size_t, const GpuFeatureParams&, const T*, const T*, const T*,            \
-      DeviceJetView<T>, DeviceJetView<T>, DeviceJetView<T>);                                       \
-  template void cuda_append_spins_jet_batch<T>(CudaContext&, ConstDeviceJetView<T>, const T*,      \
-                                               DeviceJetView<T>);                                  \
-  template void cuda_build_two_electron_rel_feature_jet_batch<T>(                                  \
-      CudaContext&, std::size_t, const GpuFeatureParams&, const T*, const T*, DeviceJetView<T>,    \
-      GpuPairMetricMap*);                                                                          \
-  template void cuda_build_two_electron_full_feature_jet_batch<T>(                                 \
-      CudaContext&, std::size_t, const GpuFeatureParams&, const T*, const T*, DeviceJetView<T>);   \
-  template void cuda_eval_jastrow_primal_batch<T>(                                                 \
-      CudaContext&, std::size_t, const GpuJastrowParams&, const T*, const T*, const T*, T*);       \
-  template void cuda_eval_jastrow_jet_accum_batch<T>(                                              \
-      CudaContext&, std::size_t, const GpuJastrowParams&, const T*, const T*, const T*, T*, T*,    \
-      T*);                                                                                         \
-  template void cuda_eval_jastrow_vjp_batch<T>(                                                    \
-      CudaContext&, std::size_t, const GpuJastrowParams&, const T*, const T*, const T*, const T*,  \
-      T*, DeviceMatrixView<T>, std::size_t, DeviceKfacStats<T>*);
+#define FERMINET_INSTANTIATE_NET_FEAT_JAS(T)                                                                           \
+  template void upload_fp64_array<T>(CudaContext&, const double*, T*, std::size_t);                                    \
+  template void download_fp64_array<T>(CudaContext&, const T*, double*, std::size_t);                                  \
+  template void add_constant_scalar_batch<T>(CudaContext&, T, T*, std::size_t);                                        \
+  template void linear_vjp_chunked<T>(CudaContext&, std::size_t, std::size_t, std::size_t, ConstDeviceMatrixView<T>,   \
+                                      ConstDeviceMatrixView<T>, ConstDeviceMatrixView<T>, DeviceMatrixView<T>,         \
+                                      DeviceMatrixView<T>, T*, bool, bool, DeviceKfacStats<T>*, std::size_t, bool,     \
+                                      DeviceMatrixView<T>, std::size_t, std::size_t, const T*);                        \
+  template void accumulate_kfac_diagonals_from_spring_O<T>(CudaContext&, std::size_t, std::size_t,                     \
+                                                           ConstDeviceMatrixView<T>, DeviceKfacStats<T>&);             \
+  template void commit_per_walker_param_block<T>(CudaContext&, std::size_t, std::size_t, const T*, std::size_t,        \
+                                                 std::size_t, const T*, T*, DeviceMatrixView<T>, DeviceKfacStats<T>*,  \
+                                                 std::size_t);                                                         \
+  template void cuda_build_raw_coords_batch<T>(CudaContext&, std::size_t, std::size_t, std::size_t, const T*,          \
+                                               const T*, T*, T*, T*, T*);                                              \
+  template void cuda_eval_input_features_primal_batch<T>(CudaContext&, std::size_t, const GpuFeatureParams&, const T*, \
+                                                         const T*, const T*, const T*, T*, T*);                        \
+  template void cuda_append_spins_primal_batch<T>(CudaContext&, std::size_t, std::size_t, std::size_t, const T*,       \
+                                                  const T*, T*);                                                       \
+  template void cuda_build_one_electron_feature_jet_batch<T>(CudaContext&, std::size_t, const GpuFeatureParams&,       \
+                                                             const T*, const T*, const T*, DeviceJetView<T>,           \
+                                                             DeviceJetView<T>, DeviceJetView<T>);                      \
+  template void cuda_append_spins_jet_batch<T>(CudaContext&, ConstDeviceJetView<T>, const T*, DeviceJetView<T>);       \
+  template void cuda_build_two_electron_rel_feature_jet_batch<T>(                                                      \
+      CudaContext&, std::size_t, const GpuFeatureParams&, const T*, const T*, DeviceJetView<T>, GpuPairMetricMap*);    \
+  template void cuda_build_two_electron_full_feature_jet_batch<T>(CudaContext&, std::size_t, const GpuFeatureParams&,  \
+                                                                  const T*, const T*, DeviceJetView<T>);               \
+  template void cuda_eval_jastrow_primal_batch<T>(CudaContext&, std::size_t, const GpuJastrowParams&, const T*,        \
+                                                  const T*, const T*, T*);                                             \
+  template void cuda_eval_jastrow_jet_accum_batch<T>(CudaContext&, std::size_t, const GpuJastrowParams&, const T*,     \
+                                                     const T*, const T*, T*, T*, T*);                                  \
+  template void cuda_eval_jastrow_vjp_batch<T>(CudaContext&, std::size_t, const GpuJastrowParams&, const T*, const T*, \
+                                               const T*, const T*, T*, DeviceMatrixView<T>, std::size_t,               \
+                                               DeviceKfacStats<T>*);
 
 FERMINET_INSTANTIATE_NET_FEAT_JAS(float)
 FERMINET_INSTANTIATE_NET_FEAT_JAS(double)

@@ -16,12 +16,31 @@ extern "C" {
 enum CBLAS_ORDER { CblasRowMajor = 101, CblasColMajor = 102 };
 enum CBLAS_TRANSPOSE { CblasNoTrans = 111, CblasTrans = 112, CblasConjTrans = 113 };
 enum CBLAS_UPLO { CblasUpper = 121, CblasLower = 122 };
-void cblas_dsyrk(CBLAS_ORDER order, CBLAS_UPLO uplo, CBLAS_TRANSPOSE trans,
-                 int n, int k, double alpha, const double* a, int lda,
-                 double beta, double* c, int ldc);
-void cblas_dgemm(CBLAS_ORDER order, CBLAS_TRANSPOSE transa, CBLAS_TRANSPOSE transb,
-                 int m, int n, int k, double alpha, const double* a, int lda,
-                 const double* b, int ldb, double beta, double* c, int ldc);
+void cblas_dsyrk(CBLAS_ORDER order,
+                 CBLAS_UPLO uplo,
+                 CBLAS_TRANSPOSE trans,
+                 int n,
+                 int k,
+                 double alpha,
+                 const double* a,
+                 int lda,
+                 double beta,
+                 double* c,
+                 int ldc);
+void cblas_dgemm(CBLAS_ORDER order,
+                 CBLAS_TRANSPOSE transa,
+                 CBLAS_TRANSPOSE transb,
+                 int m,
+                 int n,
+                 int k,
+                 double alpha,
+                 const double* a,
+                 int lda,
+                 const double* b,
+                 int ldb,
+                 double beta,
+                 double* c,
+                 int ldc);
 }
 #endif
 
@@ -36,10 +55,9 @@ GramMode resolve_gram_mode(GramMode requested,
   if (requested != GramMode::Auto) {
     return requested;
   }
-  const std::size_t m_dev = (num_walkers / std::max<std::size_t>(num_devices, 1)) *
-                            (is_complex ? 2 : 1);
-  const double bytes = static_cast<double>(m_dev) * static_cast<double>(num_params) *
-                       static_cast<double>(sizeof(double));
+  const std::size_t m_dev = (num_walkers / std::max<std::size_t>(num_devices, 1)) * (is_complex ? 2 : 1);
+  const double bytes =
+      static_cast<double>(m_dev) * static_cast<double>(num_params) * static_cast<double>(sizeof(double));
   if (bytes > static_cast<double>(streaming_max_bytes)) {
     return GramMode::Streaming;
   }
@@ -57,7 +75,8 @@ void WalkerScoreProvider::weighted_backproject(const double* alpha_re,
   const std::size_t B = num_walkers();
   const std::size_t P = num_params();
   std::memset(param_out, 0, P * sizeof(double));
-  if (B == 0 || P == 0) return;
+  if (B == 0 || P == 0)
+    return;
 
   const std::size_t cs = chunk_size > 0 ? std::min(chunk_size, B) : std::min<std::size_t>(B, 64);
   core::Tensor<double> chunk_re({cs, P}, false);
@@ -69,15 +88,12 @@ void WalkerScoreProvider::weighted_backproject(const double* alpha_re,
   for (std::size_t w0 = 0; w0 < B; w0 += cs) {
     const std::size_t nw = std::min(cs, B - w0);
     core::MatrixView<double> v_re(chunk_re.data(), nw, P);
-    core::MatrixView<double> v_im = is_complex()
-                                        ? core::MatrixView<double>(chunk_im.data(), nw, P)
-                                        : core::MatrixView<double>{};
+    core::MatrixView<double> v_im =
+        is_complex() ? core::MatrixView<double>(chunk_im.data(), nw, P) : core::MatrixView<double>{};
     eval_chunk(w0, nw, v_re, v_im);
-    core::linalg::gemv(core::linalg::Transpose::kTrans, v_re,
-                       alpha_re + w0, param_out, 1.0, 1.0);
+    core::linalg::gemv(core::linalg::Transpose::kTrans, v_re, alpha_re + w0, param_out, 1.0, 1.0);
     if (is_complex() && alpha_im != nullptr) {
-      core::linalg::gemv(core::linalg::Transpose::kTrans, v_im,
-                         alpha_im + w0, param_out, 1.0, 1.0);
+      core::linalg::gemv(core::linalg::Transpose::kTrans, v_im, alpha_im + w0, param_out, 1.0, 1.0);
     }
   }
 }
@@ -103,12 +119,11 @@ void MatrixScoreProvider::weighted_backproject(const double* alpha_re,
                                                std::size_t chunk_size) const {
   (void)chunk_size;
   const std::size_t P = O_re_.cols();
-  if (P == 0) return;
-  core::linalg::gemv(core::linalg::Transpose::kTrans, O_re_,
-                     alpha_re, param_out, 1.0, 0.0);
+  if (P == 0)
+    return;
+  core::linalg::gemv(core::linalg::Transpose::kTrans, O_re_, alpha_re, param_out, 1.0, 0.0);
   if (complex_ && alpha_im != nullptr) {
-    core::linalg::gemv(core::linalg::Transpose::kTrans, O_im_,
-                       alpha_im, param_out, 1.0, 1.0);
+    core::linalg::gemv(core::linalg::Transpose::kTrans, O_im_, alpha_im, param_out, 1.0, 1.0);
   }
 }
 
@@ -150,7 +165,8 @@ void compute_batch_mean_and_m2_into(core::ConstMatrixView X,
   if (!accumulate_m2) {
     m2_out.assign(P, 0.0);
   }
-  if (B == 0 || P == 0 || w_b <= 0.0) return;
+  if (B == 0 || P == 0 || w_b <= 0.0)
+    return;
 
   const double inv_wb = 1.0 / w_b;
 #ifdef FERMINET_HAS_OPENMP
@@ -167,7 +183,8 @@ void compute_batch_mean_and_m2_into(core::ConstMatrixView X,
       double* m2_t = m2_out.data() + c0;
       for (std::size_t i = 0; i < B; ++i) {
         const double wi = weights[i] * inv_wb;
-        if (wi <= 0.0) continue;
+        if (wi <= 0.0)
+          continue;
         const double* row = X.row_ptr(i) + c0;
 #pragma omp simd
         for (std::size_t j = 0; j < nc; ++j) {
@@ -176,7 +193,8 @@ void compute_batch_mean_and_m2_into(core::ConstMatrixView X,
       }
       for (std::size_t i = 0; i < B; ++i) {
         const double wi = weights[i];
-        if (wi <= 0.0) continue;
+        if (wi <= 0.0)
+          continue;
         const double* row = X.row_ptr(i) + c0;
 #pragma omp simd
         for (std::size_t j = 0; j < nc; ++j) {
@@ -198,7 +216,8 @@ void compute_batch_mean_and_m2_into(core::ConstMatrixView X,
     }
     for (std::size_t i = 0; i < B; ++i) {
       const double wi = weights[i];
-      if (wi <= 0.0) continue;
+      if (wi <= 0.0)
+        continue;
       const double* row = X.row_ptr(i);
 #pragma omp simd
       for (std::size_t j = 0; j < P; ++j) {
@@ -214,7 +233,8 @@ void compute_batch_mean_and_m2_into(core::ConstMatrixView X,
 void ChanAccumulator::update_batch(core::ConstMatrixView X, const double* weights) {
   const std::size_t B = X.rows();
   const std::size_t P = X.cols();
-  if (B == 0 || P == 0) return;
+  if (B == 0 || P == 0)
+    return;
   if (mean.size() != P) {
     mean.assign(P, 0.0);
     m2.assign(P, 0.0);
@@ -225,7 +245,8 @@ void ChanAccumulator::update_batch(core::ConstMatrixView X, const double* weight
   for (std::size_t i = 0; i < B; ++i) {
     w_b += weights[i];
   }
-  if (w_b <= 0.0) return;
+  if (w_b <= 0.0)
+    return;
 
   if (weight_sum <= 0.0) {
     compute_batch_mean_and_m2_into(X, weights, w_b, mean, m2, false);
@@ -249,7 +270,8 @@ void ChanAccumulator::update_batch(core::ConstMatrixView X, const double* weight
 }
 
 void ChanAccumulator::merge(const ChanAccumulator& other) {
-  if (other.weight_sum <= 0.0) return;
+  if (other.weight_sum <= 0.0)
+    return;
   if (weight_sum <= 0.0) {
     *this = other;
     return;
@@ -277,22 +299,21 @@ void nystrom_apply_operator(const GramWorkspace& ws, const double* x, double* ax
   const std::size_t r = ws.nys_eigs.size();
   if (r == 0) {
     const double scale = (ws.nys_reg == NystromDiagReg::Projected) ? ws.damping : ws.nys_lam_perp;
-    for (std::size_t i = 0; i < M; ++i) ax_out[i] = scale * x[i];
+    for (std::size_t i = 0; i < M; ++i)
+      ax_out[i] = scale * x[i];
     return;
   }
 
   // ut_x = U^T * x ([r])
   std::vector<double> ut_x(r, 0.0);
-  core::linalg::gemv(core::linalg::Transpose::kTrans, ws.nys_U.matrix_view(),
-                     x, ut_x.data(), 1.0, 0.0);
+  core::linalg::gemv(core::linalg::Transpose::kTrans, ws.nys_U.matrix_view(), x, ut_x.data(), 1.0, 0.0);
 
   if (ws.nys_reg == NystromDiagReg::Projected) {
     std::vector<double> scaled(r, 0.0);
     for (std::size_t k = 0; k < r; ++k) {
       scaled[k] = (ws.nys_eigs[k] + ws.damping) * ut_x[k];
     }
-    core::linalg::gemv(core::linalg::Transpose::kNoTrans, ws.nys_U.matrix_view(),
-                       scaled.data(), ax_out, 1.0, 0.0);
+    core::linalg::gemv(core::linalg::Transpose::kNoTrans, ws.nys_U.matrix_view(), scaled.data(), ax_out, 1.0, 0.0);
   } else {
     // A_nys x = lam_perp * x + U * diag(lam_k + lam - lam_perp) * U^T x
     std::vector<double> diff(r, 0.0);
@@ -302,8 +323,7 @@ void nystrom_apply_operator(const GramWorkspace& ws, const double* x, double* ax
     for (std::size_t i = 0; i < M; ++i) {
       ax_out[i] = ws.nys_lam_perp * x[i];
     }
-    core::linalg::gemv(core::linalg::Transpose::kNoTrans, ws.nys_U.matrix_view(),
-                       diff.data(), ax_out, 1.0, 1.0);
+    core::linalg::gemv(core::linalg::Transpose::kNoTrans, ws.nys_U.matrix_view(), diff.data(), ax_out, 1.0, 1.0);
   }
 }
 
@@ -311,23 +331,20 @@ void nystrom_direct_solve(const GramWorkspace& ws, const double* rhs, double* c_
   const std::size_t M = ws.m_total;
   const std::size_t r = ws.nys_eigs.size();
   if (r == 0) {
-    const double inv_l = (ws.nys_reg == NystromDiagReg::Projected)
-                             ? 0.0
-                             : (1.0 / std::max(ws.nys_lam_perp, 1.0e-30));
-    for (std::size_t i = 0; i < M; ++i) c_out[i] = inv_l * rhs[i];
+    const double inv_l = (ws.nys_reg == NystromDiagReg::Projected) ? 0.0 : (1.0 / std::max(ws.nys_lam_perp, 1.0e-30));
+    for (std::size_t i = 0; i < M; ++i)
+      c_out[i] = inv_l * rhs[i];
     return;
   }
 
   std::vector<double> ut_r(r, 0.0);
-  core::linalg::gemv(core::linalg::Transpose::kTrans, ws.nys_U.matrix_view(),
-                     rhs, ut_r.data(), 1.0, 0.0);
+  core::linalg::gemv(core::linalg::Transpose::kTrans, ws.nys_U.matrix_view(), rhs, ut_r.data(), 1.0, 0.0);
 
   if (ws.nys_reg == NystromDiagReg::Projected) {
     for (std::size_t k = 0; k < r; ++k) {
       ut_r[k] /= std::max(ws.nys_eigs[k] + ws.damping, 1.0e-30);
     }
-    core::linalg::gemv(core::linalg::Transpose::kNoTrans, ws.nys_U.matrix_view(),
-                       ut_r.data(), c_out, 1.0, 0.0);
+    core::linalg::gemv(core::linalg::Transpose::kNoTrans, ws.nys_U.matrix_view(), ut_r.data(), c_out, 1.0, 0.0);
     return;
   }
 
@@ -341,14 +358,14 @@ void nystrom_direct_solve(const GramWorkspace& ws, const double* rhs, double* c_
   for (std::size_t i = 0; i < M; ++i) {
     c_out[i] = inv_perp * rhs[i];
   }
-  core::linalg::gemv(core::linalg::Transpose::kNoTrans, ws.nys_U.matrix_view(),
-                     coeff.data(), c_out, 1.0, 1.0);
+  core::linalg::gemv(core::linalg::Transpose::kNoTrans, ws.nys_U.matrix_view(), coeff.data(), c_out, 1.0, 1.0);
 }
 
 }  // namespace
 
 void GramWorkspace::multiply_o_bar(const double* v, double* out_m) const {
-  if (m_total == 0 || num_params == 0) return;
+  if (m_total == 0 || num_params == 0)
+    return;
 
   if (!O_tilde.empty()) {
     std::vector<double> d_sqrt_v(num_params, 0.0);
@@ -366,8 +383,7 @@ void GramWorkspace::multiply_o_bar(const double* v, double* out_m) const {
     }
 #endif
     core::linalg::ScopedBlasSingleThread guard;
-    core::linalg::gemv(core::linalg::Transpose::kNoTrans, O_tilde.matrix_view(),
-                       d_sqrt_v.data(), out_m, 1.0, 0.0);
+    core::linalg::gemv(core::linalg::Transpose::kNoTrans, O_tilde.matrix_view(), d_sqrt_v.data(), out_m, 1.0, 0.0);
     return;
   }
 
@@ -381,15 +397,15 @@ void GramWorkspace::multiply_o_bar(const double* v, double* out_m) const {
 
   core::Tensor<double> ch_re({cs, P}, false);
   core::Tensor<double> ch_im;
-  if (is_complex) ch_im.resize({cs, P}, false);
+  if (is_complex)
+    ch_im.resize({cs, P}, false);
 
   std::vector<double> tmp(cs, 0.0);
   for (std::size_t w0 = 0; w0 < B; w0 += cs) {
     const std::size_t nw = std::min(cs, B - w0);
     core::MatrixView<double> v_re(ch_re.data(), nw, P);
-    core::MatrixView<double> v_im = is_complex
-                                        ? core::MatrixView<double>(ch_im.data(), nw, P)
-                                        : core::MatrixView<double>{};
+    core::MatrixView<double> v_im =
+        is_complex ? core::MatrixView<double>(ch_im.data(), nw, P) : core::MatrixView<double>{};
     provider->eval_chunk(w0, nw, v_re, v_im);
     core::linalg::gemv(core::linalg::Transpose::kNoTrans, v_re, v, tmp.data(), 1.0, 0.0);
     for (std::size_t i = 0; i < nw; ++i) {
@@ -405,7 +421,8 @@ void GramWorkspace::multiply_o_bar(const double* v, double* out_m) const {
 }
 
 void GramWorkspace::multiply_o_tilde_transpose(const double* c_m, double* out_p) const {
-  if (num_params == 0) return;
+  if (num_params == 0)
+    return;
   if (!O_tilde.empty()) {
 #ifdef FERMINET_HAS_OPENMP
     if (m_total * num_params >= 65536) {
@@ -417,15 +434,13 @@ void GramWorkspace::multiply_o_tilde_transpose(const double* c_m, double* out_p)
         const std::size_t c0 = t * kColTile;
         const std::size_t nc = std::min(kColTile, num_params - c0);
         core::ConstMatrixView sub = O_tilde.matrix_view().submatrix(0, c0, m_total, nc);
-        core::linalg::gemv(core::linalg::Transpose::kTrans, sub,
-                           c_m, out_p + c0, 1.0, 0.0);
+        core::linalg::gemv(core::linalg::Transpose::kTrans, sub, c_m, out_p + c0, 1.0, 0.0);
       }
       return;
     }
 #endif
     core::linalg::ScopedBlasSingleThread guard;
-    core::linalg::gemv(core::linalg::Transpose::kTrans, O_tilde.matrix_view(),
-                       c_m, out_p, 1.0, 0.0);
+    core::linalg::gemv(core::linalg::Transpose::kTrans, O_tilde.matrix_view(), c_m, out_p, 1.0, 0.0);
     return;
   }
 
@@ -456,9 +471,7 @@ void GramWorkspace::multiply_o_tilde_transpose(const double* c_m, double* out_p)
     }
   }
 
-  provider->weighted_backproject(alpha_re.data(),
-                                 is_complex ? alpha_im.data() : nullptr,
-                                 out_p, chunk_size);
+  provider->weighted_backproject(alpha_re.data(), is_complex ? alpha_im.data() : nullptr, out_p, chunk_size);
   for (std::size_t j = 0; j < P; ++j) {
     out_p[j] *= precond.d_inv_sqrt[j];
   }
@@ -499,8 +512,7 @@ GaugeLockResult GramWorkspace::solve_rnc_rhs(const double* F_bar_m,
 
   if (o_bar_x_out != nullptr) {
     if (!G_c.empty()) {
-      core::linalg::gemv(core::linalg::Transpose::kNoTrans, G_c.matrix_view(),
-                         u.data(), o_bar_x_out, -1.0, 0.0);
+      core::linalg::gemv(core::linalg::Transpose::kNoTrans, G_c.matrix_view(), u.data(), o_bar_x_out, -1.0, 0.0);
     } else {
       multiply_o_bar(x_out, o_bar_x_out);
     }
@@ -537,16 +549,17 @@ void GramWorkspace::solve_row_projected(const double* rhs_p, double* delta_out) 
   // On a singular mode `(sigma^2, v)` of `A D^{-1/2}` with `sigma > 0`:
   //   `(A^T A + lam D)^{-1} P_row(rhs_p)` acts as `1 / (sigma^2 + lam)` on `Row(A)` and `0` on `Null(A)`!
   // Let's check what `u_rot = (G_c + lam I)^{-1} (O_bar (D^{-1} rhs_p))`, `v_c = D^{-1/2} O_tilde^T u_rot` gives:
-  // `O_bar (D^{-1} rhs_p) = O_tilde (D^{-1/2} rhs_p)`, so `v_c = D^{-1/2} O_tilde^T (O_tilde O_tilde^T + lam I)^{-1} O_tilde (D^{-1/2} rhs_p)`!
-  // Look at eigenvalues of `v_c`: on mode `sigma`, `sigma^2 / (sigma^2 + lam) * (D^{-1} rhs_p)` — WAIT:
+  // `O_bar (D^{-1} rhs_p) = O_tilde (D^{-1/2} rhs_p)`, so `v_c = D^{-1/2} O_tilde^T (O_tilde O_tilde^T + lam I)^{-1}
+  // O_tilde (D^{-1/2} rhs_p)`! Look at eigenvalues of `v_c`: on mode `sigma`, `sigma^2 / (sigma^2 + lam) * (D^{-1}
+  // rhs_p)` — WAIT:
   // `(A^T A + lam D)^{-1} rhs_p` on `Row(A)` has eigenvalue `1 / (sigma^2 + lam)`, NOT `sigma^2 / (sigma^2 + lam)`!
   // Let's check `rnc.py`! In `rnc.py`, first `w_proj` is the `D`-orthogonal projection of `D^{-1} rhs_p` onto `Row(A)`
-  // (using minimal ridge `eps_proj ~ 1e-12`, OR notice in `G_c` via SVD/Cholesky: if `rhs_p` is projected onto `Row(O_tilde)`
-  // via `O_tilde^T G_c^+ O_tilde`), AND THEN `(A^T A + lam D)^{-1}` is applied!
-  // Let's compute exact `D`-orthogonal projection onto `Row([O_tilde; sqrt(gamma) M_tilde^T])` via QR/SVD of `[O_tilde; M_tilde^T]^T`?
-  // Even better and $O(M^2 P)$: `G_raw = O_tilde O_tilde^T` (`M x M`)! Eigendecompose `G_c = V diag(sigma_k) V^T` (`M x M`!).
-  // For every `sigma_k > 1e-12 * max(sigma)`, the orthonormal `D`-unit parameter basis vector is `q_k = (1 / sqrt(sigma_k)) D^{-1/2} O_tilde^T v_k`,
-  // and `(O_bar^T O_bar + lam D)^{-1}` on `Row(O_bar)` is **EXACTLY**:
+  // (using minimal ridge `eps_proj ~ 1e-12`, OR notice in `G_c` via SVD/Cholesky: if `rhs_p` is projected onto
+  // `Row(O_tilde)` via `O_tilde^T G_c^+ O_tilde`), AND THEN `(A^T A + lam D)^{-1}` is applied! Let's compute exact
+  // `D`-orthogonal projection onto `Row([O_tilde; sqrt(gamma) M_tilde^T])` via QR/SVD of `[O_tilde; M_tilde^T]^T`? Even
+  // better and $O(M^2 P)$: `G_raw = O_tilde O_tilde^T` (`M x M`)! Eigendecompose `G_c = V diag(sigma_k) V^T` (`M x
+  // M`!). For every `sigma_k > 1e-12 * max(sigma)`, the orthonormal `D`-unit parameter basis vector is `q_k = (1 /
+  // sqrt(sigma_k)) D^{-1/2} O_tilde^T v_k`, and `(O_bar^T O_bar + lam D)^{-1}` on `Row(O_bar)` is **EXACTLY**:
   //   `delta_c = D^{-1/2} O_tilde^T (V diag(1 / (sigma_k * (sigma_k + lam))) V^T) (O_tilde D^{-1/2} rhs_p)`!!
   // Verify that identity:
   // Substitute `O_tilde = sum_k sqrt(sigma_k) v_k w_k^T`:
@@ -571,8 +584,7 @@ void GramWorkspace::solve_row_projected(const double* rhs_p, double* delta_out) 
       const double max_eig = eigs.empty() ? 0.0 : std::max(eigs.back(), 0.0);
       const double tol = std::max(1.0e-12 * max_eig, 1.0e-24);
       std::vector<double> vt_p(m_total, 0.0);
-      core::linalg::gemv(core::linalg::Transpose::kTrans, V.matrix_view(),
-                         proj_m.data(), vt_p.data(), 1.0, 0.0);
+      core::linalg::gemv(core::linalg::Transpose::kTrans, V.matrix_view(), proj_m.data(), vt_p.data(), 1.0, 0.0);
       for (std::size_t k = 0; k < m_total; ++k) {
         if (eigs[k] > tol) {
           vt_p[k] /= (eigs[k] * (eigs[k] + damping));
@@ -580,21 +592,18 @@ void GramWorkspace::solve_row_projected(const double* rhs_p, double* delta_out) 
           vt_p[k] = 0.0;
         }
       }
-      core::linalg::gemv(core::linalg::Transpose::kNoTrans, V.matrix_view(),
-                         vt_p.data(), u_m.data(), 1.0, 0.0);
+      core::linalg::gemv(core::linalg::Transpose::kNoTrans, V.matrix_view(), vt_p.data(), u_m.data(), 1.0, 0.0);
     }
   } else if (resolved_mode == GramMode::Nystrom && !nys_eigs.empty()) {
     const std::size_t r = nys_eigs.size();
     const double max_eig = *std::max_element(nys_eigs.begin(), nys_eigs.end());
     const double tol = std::max(1.0e-12 * max_eig, 1.0e-24);
     std::vector<double> ut_p(r, 0.0);
-    core::linalg::gemv(core::linalg::Transpose::kTrans, nys_U.matrix_view(),
-                       proj_m.data(), ut_p.data(), 1.0, 0.0);
+    core::linalg::gemv(core::linalg::Transpose::kTrans, nys_U.matrix_view(), proj_m.data(), ut_p.data(), 1.0, 0.0);
     for (std::size_t k = 0; k < r; ++k) {
       ut_p[k] = (nys_eigs[k] > tol) ? (ut_p[k] / (nys_eigs[k] * (nys_eigs[k] + damping))) : 0.0;
     }
-    core::linalg::gemv(core::linalg::Transpose::kNoTrans, nys_U.matrix_view(),
-                       ut_p.data(), u_m.data(), 1.0, 0.0);
+    core::linalg::gemv(core::linalg::Transpose::kNoTrans, nys_U.matrix_view(), ut_p.data(), u_m.data(), 1.0, 0.0);
   }
 
   std::vector<double> ot_u(num_params, 0.0);
@@ -605,7 +614,8 @@ void GramWorkspace::solve_row_projected(const double* rhs_p, double* delta_out) 
 
   // Also include the gauge-mode component in `Row(A)` when `gauge_cache.active`:
   if (gauge_cache.active) {
-    // Component of `rhs_p` along `M` orthogonal to `Row(O_bar)` is captured by `z = M_tilde - O_tilde^T G^+ O_tilde M_tilde`
+    // Component of `rhs_p` along `M` orthogonal to `Row(O_bar)` is captured by `z = M_tilde - O_tilde^T G^+ O_tilde
+    // M_tilde`
     apply_gauge_lock(gauge_cache, delta_out, nullptr, 0.0, 0.0);
   }
 }
@@ -628,7 +638,8 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
                             GramWorkspace& ws,
                             const std::vector<ParamBlockMeta>* blocks,
                             core::PCG64* rng,
-                            core::Arena* scratch) {
+                            core::Arena* scratch,
+                            AdaptiveVarState* adaptive_state) {
   ws.provider = &provider;
   ws.is_complex = provider.is_complex();
   ws.num_walkers = provider.num_walkers();
@@ -645,13 +656,10 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
   const std::size_t M = ws.m_total;
   const std::size_t P = ws.num_params;
 
-  ws.resolved_mode = resolve_gram_mode(gram_cfg.mode, B, ws.is_complex, P,
-                                       gram_cfg.streaming_max_bytes, 1);
+  ws.resolved_mode = resolve_gram_mode(gram_cfg.mode, B, ws.is_complex, P, gram_cfg.streaming_max_bytes, 1);
   ws.chunk_size = gram_cfg.jacobian_chunk_size > 0
                       ? std::min(gram_cfg.jacobian_chunk_size, B)
-                      : (ws.resolved_mode == GramMode::Streaming
-                             ? std::min<std::size_t>(B, 64)
-                             : B);
+                      : (ws.resolved_mode == GramMode::Streaming ? std::min<std::size_t>(B, 64) : B);
 
   ws.weights.assign(B, B > 0 ? (1.0 / static_cast<double>(B)) : 0.0);
   if (walker_weights != nullptr && B > 0) {
@@ -678,7 +686,8 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
     if (has_direct) {
       // Zero-copy, zero-alloc L2-tiled weighted mean & variance directly into `ws.mu_re` / `ws.batch_diag`!
       double w_sum = 0.0;
-      for (std::size_t i = 0; i < B; ++i) w_sum += ws.weights[i];
+      for (std::size_t i = 0; i < B; ++i)
+        w_sum += ws.weights[i];
       compute_batch_mean_and_m2_into(direct_re, ws.weights.data(), w_sum, ws.mu_re, ws.batch_diag, false);
       if (ws.is_complex) {
         compute_batch_mean_and_m2_into(direct_im, ws.weights.data(), w_sum, ws.mu_im, ws.batch_diag, true);
@@ -690,9 +699,8 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
       for (std::size_t w0 = 0; w0 < B; w0 += cs) {
         const std::size_t nw = std::min(cs, B - w0);
         core::MatrixView<double> sub_re = ws.O_tilde.matrix_view().row_slice(w0, nw);
-        core::MatrixView<double> sub_im = ws.is_complex
-                                              ? ws.O_tilde.matrix_view().row_slice(B + w0, nw)
-                                              : core::MatrixView<double>{};
+        core::MatrixView<double> sub_im =
+            ws.is_complex ? ws.O_tilde.matrix_view().row_slice(B + w0, nw) : core::MatrixView<double>{};
         provider.eval_chunk(w0, nw, sub_re, sub_im);
         chan_re.update_batch(sub_re, ws.weights.data() + w0);
         if (ws.is_complex) {
@@ -709,15 +717,15 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
       }
     }
 
-    update_and_compute_diag_preconditioner_into(
-        precond_cfg, step, ws.batch_diag.data(), diag_fisher_ema_inout, P, ws.precond, blocks);
+    update_and_compute_diag_preconditioner_into(precond_cfg, step, ws.batch_diag.data(), diag_fisher_ema_inout, P,
+                                                ws.precond, blocks);
 
     {
       core::linalg::ScopedBlasSingleThread guard;
       ws.gram_trace = core::linalg::dot(P, ws.batch_diag.data(), ws.precond.d_inv.data());
     }
     ws.gram_trace_mean = compute_intensive_gram_trace_mean(ws.gram_trace, M, ws.is_complex);
-    ws.damping = compute_damping(damping_cfg, step, ws.gram_trace_mean, energy_variance, nullptr);
+    ws.damping = compute_damping(damping_cfg, step, ws.gram_trace_mean, energy_variance, adaptive_state);
 
     const bool need_o_prev = (phi_prev != nullptr && mu_t != 0.0);
     const bool use_gauge = (gram_cfg.mean_score_weight > 0.0);
@@ -800,7 +808,8 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
           const double v = sp * (src_re[j] - mu_re_ptr[j]) * dis_ptr[j];
           dst_re[j] = v;
           dot_h_rr += v * mtr_ptr[j];
-          if (mti_ptr != nullptr) dot_h_ri += v * mti_ptr[j];
+          if (mti_ptr != nullptr)
+            dot_h_ri += v * mti_ptr[j];
         }
       } else {
 #pragma omp simd
@@ -808,10 +817,12 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
           dst_re[j] = sp * (src_re[j] - mu_re_ptr[j]) * dis_ptr[j];
         }
       }
-      if (need_o_prev) ws.o_prev_buf[i] = dot_prev_re;
+      if (need_o_prev)
+        ws.o_prev_buf[i] = dot_prev_re;
       if (use_gauge) {
         ws.h_re_buf[i] = dot_h_rr;
-        if (ws.is_complex) ws.h_im_buf[i] = dot_h_ri;
+        if (ws.is_complex)
+          ws.h_im_buf[i] = dot_h_ri;
       }
 
       if (ws.is_complex) {
@@ -824,11 +835,15 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
         for (std::size_t j = 0; j < P; ++j) {
           const double v = sp * (src_im[j] - mu_im_ptr[j]) * dis_ptr[j];
           dst_im[j] = v;
-          if (dsp_ptr != nullptr) dot_prev_im += v * dsp_ptr[j];
-          if (mtr_ptr != nullptr) dot_h_ir += v * mtr_ptr[j];
-          if (mti_ptr != nullptr) dot_h_ii += v * mti_ptr[j];
+          if (dsp_ptr != nullptr)
+            dot_prev_im += v * dsp_ptr[j];
+          if (mtr_ptr != nullptr)
+            dot_h_ir += v * mtr_ptr[j];
+          if (mti_ptr != nullptr)
+            dot_h_ii += v * mti_ptr[j];
         }
-        if (need_o_prev) ws.o_prev_buf[B + i] = dot_prev_im;
+        if (need_o_prev)
+          ws.o_prev_buf[B + i] = dot_prev_im;
         if (use_gauge) {
           ws.h_re_buf[B + i] = dot_h_ir;
           ws.h_im_buf[B + i] = dot_h_ii;
@@ -842,10 +857,8 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
 #if defined(FERMINET_HAS_MKL_H)
       if (M * M * P >= (1ULL << 20) && mkl_get_max_threads() > 1) {
         // Native multi-threaded MKL AVX-512 `cblas_dsyrk` (shared panel packing across all cores!):
-        cblas_dsyrk(CblasRowMajor, CblasUpper, CblasNoTrans,
-                    static_cast<int>(M), static_cast<int>(P),
-                    1.0, ws.O_tilde.data(), static_cast<int>(P),
-                    0.0, ws.G_c.data(), static_cast<int>(M));
+        cblas_dsyrk(CblasRowMajor, CblasUpper, CblasNoTrans, static_cast<int>(M), static_cast<int>(P), 1.0,
+                    ws.O_tilde.data(), static_cast<int>(P), 0.0, ws.G_c.data(), static_cast<int>(M));
         double* g_base = ws.G_c.data();
 #ifdef FERMINET_HAS_OPENMP
 #pragma omp parallel for schedule(static) if (M >= 256)
@@ -866,8 +879,7 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
         const std::size_t nt = (M + b_tile - 1) / b_tile;
         const std::size_t num_pairs = (nt * (nt + 1)) / 2;
         const std::size_t max_slab_cols =
-            std::max<std::size_t>(512, (32ULL * 1024ULL * 1024ULL) /
-                                           std::max<std::size_t>(M * sizeof(double), 1));
+            std::max<std::size_t>(512, (32ULL * 1024ULL * 1024ULL) / std::max<std::size_t>(M * sizeof(double), 1));
         const std::size_t k_slab = std::min(P, max_slab_cols);
 
         const double* o_base = ws.O_tilde.data();
@@ -903,12 +915,11 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
               const double* a_ptr = o_base + r_i * P + c0;
               double* c_ptr = g_base + r_i * M + r_j;
               if (bi == bj) {
-                cblas_dsyrk(CblasRowMajor, CblasUpper, CblasNoTrans,
-                            static_cast<int>(nr_i), ki, 1.0, a_ptr, lda, beta, c_ptr, ldc);
+                cblas_dsyrk(CblasRowMajor, CblasUpper, CblasNoTrans, static_cast<int>(nr_i), ki, 1.0, a_ptr, lda, beta,
+                            c_ptr, ldc);
               } else {
                 const double* b_ptr = o_base + r_j * P + c0;
-                cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                            static_cast<int>(nr_i), static_cast<int>(nr_j), ki,
+                cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasTrans, static_cast<int>(nr_i), static_cast<int>(nr_j), ki,
                             1.0, a_ptr, lda, b_ptr, lda, beta, c_ptr, ldc);
               }
             }
@@ -924,12 +935,10 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
         }
       } else
 #endif
-      if (!used_threaded_mkl) {
+          if (!used_threaded_mkl) {
         core::linalg::ScopedBlasSingleThread guard;
-        cblas_dsyrk(CblasRowMajor, CblasUpper, CblasNoTrans,
-                    static_cast<int>(M), static_cast<int>(P),
-                    1.0, ws.O_tilde.data(), static_cast<int>(P),
-                    0.0, ws.G_c.data(), static_cast<int>(M));
+        cblas_dsyrk(CblasRowMajor, CblasUpper, CblasNoTrans, static_cast<int>(M), static_cast<int>(P), 1.0,
+                    ws.O_tilde.data(), static_cast<int>(P), 0.0, ws.G_c.data(), static_cast<int>(M));
         double* g_base = ws.G_c.data();
         for (std::size_t i = 0; i < M; ++i) {
           for (std::size_t j = i + 1; j < M; ++j) {
@@ -939,22 +948,19 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
       }
     } else {
       // Sharded / column-tiled Gram accumulation (`gram.py` `_compute_sharded_gram`):
-      const std::size_t max_cols_by_bytes = std::max<std::size_t>(
-          1, gram_cfg.sharded_tile_bytes / std::max<std::size_t>(M * sizeof(double), 1));
+      const std::size_t max_cols_by_bytes =
+          std::max<std::size_t>(1, gram_cfg.sharded_tile_bytes / std::max<std::size_t>(M * sizeof(double), 1));
       const std::size_t shard_cols = std::min(
-          max_cols_by_bytes,
-          std::max<std::size_t>(1, (P + gram_cfg.sharded_num_shards - 1) /
-                                       std::max<std::size_t>(gram_cfg.sharded_num_shards, 1)));
+          max_cols_by_bytes, std::max<std::size_t>(1, (P + gram_cfg.sharded_num_shards - 1) /
+                                                          std::max<std::size_t>(gram_cfg.sharded_num_shards, 1)));
       bool used_mt_sharded = false;
 #if defined(FERMINET_HAS_MKL_H)
       if (M * M * P >= (1ULL << 20) && mkl_get_max_threads() > 1) {
         for (std::size_t c0 = 0; c0 < P; c0 += shard_cols) {
           const std::size_t nc = std::min(shard_cols, P - c0);
           const double beta = (c0 == 0) ? 0.0 : 1.0;
-          cblas_dsyrk(CblasRowMajor, CblasUpper, CblasNoTrans,
-                      static_cast<int>(M), static_cast<int>(nc),
-                      1.0, ws.O_tilde.data() + c0, static_cast<int>(P),
-                      beta, ws.G_c.data(), static_cast<int>(M));
+          cblas_dsyrk(CblasRowMajor, CblasUpper, CblasNoTrans, static_cast<int>(M), static_cast<int>(nc), 1.0,
+                      ws.O_tilde.data() + c0, static_cast<int>(P), beta, ws.G_c.data(), static_cast<int>(M));
         }
         used_mt_sharded = true;
       }
@@ -964,10 +970,8 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
         for (std::size_t c0 = 0; c0 < P; c0 += shard_cols) {
           const std::size_t nc = std::min(shard_cols, P - c0);
           const double beta = (c0 == 0) ? 0.0 : 1.0;
-          cblas_dsyrk(CblasRowMajor, CblasUpper, CblasNoTrans,
-                      static_cast<int>(M), static_cast<int>(nc),
-                      1.0, ws.O_tilde.data() + c0, static_cast<int>(P),
-                      beta, ws.G_c.data(), static_cast<int>(M));
+          cblas_dsyrk(CblasRowMajor, CblasUpper, CblasNoTrans, static_cast<int>(M), static_cast<int>(nc), 1.0,
+                      ws.O_tilde.data() + c0, static_cast<int>(P), beta, ws.G_c.data(), static_cast<int>(M));
         }
       }
       double* g_base = ws.G_c.data();
@@ -1008,7 +1012,8 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
     ws.ot_c_buf.assign(P, 0.0);
     if (use_gauge) {
       ws.ot_u_re_buf.assign(P, 0.0);
-      if (ws.is_complex) ws.ot_u_im_buf.assign(P, 0.0);
+      if (ws.is_complex)
+        ws.ot_u_im_buf.assign(P, 0.0);
     }
 
     const double* c_ptr = ws.dual_c.data();
@@ -1083,14 +1088,14 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
 #endif
     {
       core::linalg::ScopedBlasSingleThread guard;
-      core::linalg::gemv(core::linalg::Transpose::kTrans, ws.O_tilde.matrix_view(),
-                         c_ptr, ws.ot_c_buf.data(), 1.0, 0.0);
+      core::linalg::gemv(core::linalg::Transpose::kTrans, ws.O_tilde.matrix_view(), c_ptr, ws.ot_c_buf.data(), 1.0,
+                         0.0);
       if (use_gauge) {
-        core::linalg::gemv(core::linalg::Transpose::kTrans, ws.O_tilde.matrix_view(),
-                           ur_ptr, ws.ot_u_re_buf.data(), 1.0, 0.0);
+        core::linalg::gemv(core::linalg::Transpose::kTrans, ws.O_tilde.matrix_view(), ur_ptr, ws.ot_u_re_buf.data(),
+                           1.0, 0.0);
         if (ws.is_complex) {
-          core::linalg::gemv(core::linalg::Transpose::kTrans, ws.O_tilde.matrix_view(),
-                             ui_ptr, ws.ot_u_im_buf.data(), 1.0, 0.0);
+          core::linalg::gemv(core::linalg::Transpose::kTrans, ws.O_tilde.matrix_view(), ui_ptr, ws.ot_u_im_buf.data(),
+                             1.0, 0.0);
         }
       }
       for (std::size_t j = 0; j < P; ++j) {
@@ -1102,19 +1107,19 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
     // Exact `O_bar * phi_c = mu_t * o_prev + G_c * c` (zero extra JVP!):
     {
       core::linalg::ScopedBlasSingleThread guard;
-      core::linalg::gemv(core::linalg::Transpose::kNoTrans, ws.G_c.matrix_view(),
-                         ws.dual_c.data(), ws.o_bar_phi.data(), 1.0, 0.0);
+      core::linalg::gemv(core::linalg::Transpose::kNoTrans, ws.G_c.matrix_view(), ws.dual_c.data(), ws.o_bar_phi.data(),
+                         1.0, 0.0);
       if (need_o_prev) {
         core::linalg::axpy(M, mu_t, ws.o_prev_buf.data(), ws.o_bar_phi.data());
       }
     }
 
     if (use_gauge) {
-      build_gauge_lock_cache_from_projections_into(
-          M, P, dis_ptr, ws.mu_re.data(), ws.is_complex ? ws.mu_im.data() : nullptr,
-          ws.u_re_buf.data(), ws.is_complex ? ws.u_im_buf.data() : nullptr,
-          ws.ot_u_re_buf.data(), ws.is_complex ? ws.ot_u_im_buf.data() : nullptr,
-          ws.is_complex, ws.damping, gram_cfg.mean_score_weight, ws.gauge_cache);
+      build_gauge_lock_cache_from_projections_into(M, P, dis_ptr, ws.mu_re.data(),
+                                                   ws.is_complex ? ws.mu_im.data() : nullptr, ws.u_re_buf.data(),
+                                                   ws.is_complex ? ws.u_im_buf.data() : nullptr, ws.ot_u_re_buf.data(),
+                                                   ws.is_complex ? ws.ot_u_im_buf.data() : nullptr, ws.is_complex,
+                                                   ws.damping, gram_cfg.mean_score_weight, ws.gauge_cache);
       if (ws.gauge_cache.active) {
         const GaugeLockResult gr = apply_gauge_lock(ws.gauge_cache, ws.phi.data(), ws.o_bar_phi.data());
         ws.gauge_alpha_norm_sq = gr.alpha_norm_sq;
@@ -1132,27 +1137,25 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
 
     core::Tensor<double> ch_a_re({cs, P}, false);
     core::Tensor<double> ch_a_im;
-    if (ws.is_complex) ch_a_im.resize({cs, P}, false);
+    if (ws.is_complex)
+      ch_a_im.resize({cs, P}, false);
 
     std::vector<double> o_raw_phi(M, 0.0);
     // Pass 1: Online Chan stats + raw `O * phi_prev`
     for (std::size_t w0 = 0; w0 < B; w0 += cs) {
       const std::size_t nw = std::min(cs, B - w0);
       core::MatrixView<double> sub_re(ch_a_re.data(), nw, P);
-      core::MatrixView<double> sub_im = ws.is_complex
-                                            ? core::MatrixView<double>(ch_a_im.data(), nw, P)
-                                            : core::MatrixView<double>{};
+      core::MatrixView<double> sub_im =
+          ws.is_complex ? core::MatrixView<double>(ch_a_im.data(), nw, P) : core::MatrixView<double>{};
       provider.eval_chunk(w0, nw, sub_re, sub_im);
       chan_re.update_batch(sub_re, ws.weights.data() + w0);
       if (phi_prev != nullptr && mu_t != 0.0) {
-        core::linalg::gemv(core::linalg::Transpose::kNoTrans, sub_re,
-                           phi_prev, o_raw_phi.data() + w0, 1.0, 0.0);
+        core::linalg::gemv(core::linalg::Transpose::kNoTrans, sub_re, phi_prev, o_raw_phi.data() + w0, 1.0, 0.0);
       }
       if (ws.is_complex) {
         chan_im.update_batch(sub_im, ws.weights.data() + w0);
         if (phi_prev != nullptr && mu_t != 0.0) {
-          core::linalg::gemv(core::linalg::Transpose::kNoTrans, sub_im,
-                             phi_prev, o_raw_phi.data() + B + w0, 1.0, 0.0);
+          core::linalg::gemv(core::linalg::Transpose::kNoTrans, sub_im, phi_prev, o_raw_phi.data() + B + w0, 1.0, 0.0);
         }
       }
     }
@@ -1161,14 +1164,15 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
     ws.batch_diag = std::move(chan_re.m2);
     if (ws.is_complex) {
       ws.mu_im = std::move(chan_im.mean);
-      for (std::size_t j = 0; j < P; ++j) ws.batch_diag[j] += chan_im.m2[j];
+      for (std::size_t j = 0; j < P; ++j)
+        ws.batch_diag[j] += chan_im.m2[j];
     }
 
-    ws.precond = update_and_compute_diag_preconditioner(
-        precond_cfg, step, ws.batch_diag.data(), diag_fisher_ema_inout, P, blocks);
+    ws.precond = update_and_compute_diag_preconditioner(precond_cfg, step, ws.batch_diag.data(), diag_fisher_ema_inout,
+                                                        P, blocks);
     ws.gram_trace = core::linalg::dot(P, ws.batch_diag.data(), ws.precond.d_inv.data());
     ws.gram_trace_mean = compute_intensive_gram_trace_mean(ws.gram_trace, M, ws.is_complex);
-    ws.damping = compute_damping(damping_cfg, step, ws.gram_trace_mean, energy_variance, nullptr);
+    ws.damping = compute_damping(damping_cfg, step, ws.gram_trace_mean, energy_variance, adaptive_state);
 
     std::vector<double> o_prev(M, 0.0);
     if (phi_prev != nullptr && mu_t != 0.0) {
@@ -1182,31 +1186,33 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
       }
     }
 
-    // Pass 2: Symmetric block outer-products `G_ab = O_tilde_a * O_tilde_b^T` + gauge projections `H = O_tilde * M_tilde`
+    // Pass 2: Symmetric block outer-products `G_ab = O_tilde_a * O_tilde_b^T` + gauge projections `H = O_tilde *
+    // M_tilde`
     ws.G_c.resize({M, M}, true);
     const std::size_t rows_mul = ws.is_complex ? 2 : 1;
     core::Tensor<double> tilde_a({rows_mul * cs, P}, false);
     core::Tensor<double> tilde_b({rows_mul * cs, P}, false);
     core::Tensor<double> ch_b_re({cs, P}, false);
     core::Tensor<double> ch_b_im;
-    if (ws.is_complex) ch_b_im.resize({cs, P}, false);
+    if (ws.is_complex)
+      ch_b_im.resize({cs, P}, false);
 
     std::vector<double> m_tilde_re(P, 0.0), m_tilde_im;
     std::vector<double> h_re(M, 0.0), h_im;
     const bool use_gauge = (gram_cfg.mean_score_weight > 0.0);
     if (use_gauge) {
-      for (std::size_t j = 0; j < P; ++j) m_tilde_re[j] = ws.precond.d_inv_sqrt[j] * ws.mu_re[j];
+      for (std::size_t j = 0; j < P; ++j)
+        m_tilde_re[j] = ws.precond.d_inv_sqrt[j] * ws.mu_re[j];
       if (ws.is_complex) {
         m_tilde_im.resize(P, 0.0);
         h_im.resize(M, 0.0);
-        for (std::size_t j = 0; j < P; ++j) m_tilde_im[j] = ws.precond.d_inv_sqrt[j] * ws.mu_im[j];
+        for (std::size_t j = 0; j < P; ++j)
+          m_tilde_im[j] = ws.precond.d_inv_sqrt[j] * ws.mu_im[j];
       }
     }
 
-    auto make_tilde_chunk = [&](std::size_t w0, std::size_t nw,
-                                core::MatrixView<double> raw_re,
-                                core::MatrixView<double> raw_im,
-                                core::Tensor<double>& dst_buf) {
+    auto make_tilde_chunk = [&](std::size_t w0, std::size_t nw, core::MatrixView<double> raw_re,
+                                core::MatrixView<double> raw_im, core::Tensor<double>& dst_buf) {
       provider.eval_chunk(w0, nw, raw_re, raw_im);
       const double* mu_r = ws.mu_re.data();
       const double* mu_i = ws.is_complex ? ws.mu_im.data() : nullptr;
@@ -1237,21 +1243,20 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
     for (std::size_t a0 = 0; a0 < B; a0 += cs) {
       const std::size_t na = std::min(cs, B - a0);
       core::MatrixView<double> ra_re(ch_a_re.data(), na, P);
-      core::MatrixView<double> ra_im = ws.is_complex
-                                           ? core::MatrixView<double>(ch_a_im.data(), na, P)
-                                           : core::MatrixView<double>{};
+      core::MatrixView<double> ra_im =
+          ws.is_complex ? core::MatrixView<double>(ch_a_im.data(), na, P) : core::MatrixView<double>{};
       make_tilde_chunk(a0, na, ra_re, ra_im, tilde_a);
       core::ConstMatrixView ta(tilde_a.data(), rows_mul * na, P);
 
       if (use_gauge) {
         std::vector<double> tmp_h(rows_mul * na, 0.0);
-        core::linalg::gemv(core::linalg::Transpose::kNoTrans, ta,
-                           m_tilde_re.data(), tmp_h.data(), 1.0, 0.0);
-        for (std::size_t i = 0; i < na; ++i) h_re[a0 + i] = tmp_h[i];
+        core::linalg::gemv(core::linalg::Transpose::kNoTrans, ta, m_tilde_re.data(), tmp_h.data(), 1.0, 0.0);
+        for (std::size_t i = 0; i < na; ++i)
+          h_re[a0 + i] = tmp_h[i];
         if (ws.is_complex) {
-          for (std::size_t i = 0; i < na; ++i) h_re[B + a0 + i] = tmp_h[na + i];
-          core::linalg::gemv(core::linalg::Transpose::kNoTrans, ta,
-                             m_tilde_im.data(), tmp_h.data(), 1.0, 0.0);
+          for (std::size_t i = 0; i < na; ++i)
+            h_re[B + a0 + i] = tmp_h[na + i];
+          core::linalg::gemv(core::linalg::Transpose::kNoTrans, ta, m_tilde_im.data(), tmp_h.data(), 1.0, 0.0);
           for (std::size_t i = 0; i < na; ++i) {
             h_im[a0 + i] = tmp_h[i];
             h_im[B + a0 + i] = tmp_h[na + i];
@@ -1264,20 +1269,17 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
         core::ConstMatrixView tb = ta;
         if (b0 != a0) {
           core::MatrixView<double> rb_re(ch_b_re.data(), nb, P);
-          core::MatrixView<double> rb_im = ws.is_complex
-                                               ? core::MatrixView<double>(ch_b_im.data(), nb, P)
-                                               : core::MatrixView<double>{};
+          core::MatrixView<double> rb_im =
+              ws.is_complex ? core::MatrixView<double>(ch_b_im.data(), nb, P) : core::MatrixView<double>{};
           make_tilde_chunk(b0, nb, rb_re, rb_im, tilde_b);
           tb = core::ConstMatrixView(tilde_b.data(), rows_mul * nb, P);
         }
 
         core::Tensor<double> blk({rows_mul * na, rows_mul * nb}, false);
-        core::linalg::gemm(ta, tb, blk.matrix_view(), 1.0, 0.0,
-                           core::linalg::Transpose::kNoTrans,
+        core::linalg::gemm(ta, tb, blk.matrix_view(), 1.0, 0.0, core::linalg::Transpose::kNoTrans,
                            core::linalg::Transpose::kTrans);
 
-        auto scatter_sub = [&](std::size_t r_off_a, std::size_t r_off_b,
-                               std::size_t sub_a, std::size_t sub_b) {
+        auto scatter_sub = [&](std::size_t r_off_a, std::size_t r_off_b, std::size_t sub_a, std::size_t sub_b) {
           for (std::size_t ia = 0; ia < na; ++ia) {
             for (std::size_t ib = 0; ib < nb; ++ib) {
               const double v = blk(sub_a + ia, sub_b + ib);
@@ -1298,7 +1300,8 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
     ws.spd_factor = factor_spd_system(ws.G_c.matrix_view(), ws.damping, gram_cfg.solver, scratch);
 
     std::vector<double> rhs(M, 0.0);
-    for (std::size_t i = 0; i < M; ++i) rhs[i] = eps_bar[i] - mu_t * o_prev[i];
+    for (std::size_t i = 0; i < M; ++i)
+      rhs[i] = eps_bar[i] - mu_t * o_prev[i];
     solve_from_factor(ws.spd_factor, rhs.data(), ws.dual_c.data());
 
     // Pass 3: Single-VJP back-projection (`multiply_o_tilde_transpose`)
@@ -1309,8 +1312,8 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
       ws.phi[j] = carry + ws.precond.d_inv_sqrt[j] * ot_c[j];
     }
 
-    core::linalg::gemv(core::linalg::Transpose::kNoTrans, ws.G_c.matrix_view(),
-                       ws.dual_c.data(), ws.o_bar_phi.data(), 1.0, 0.0);
+    core::linalg::gemv(core::linalg::Transpose::kNoTrans, ws.G_c.matrix_view(), ws.dual_c.data(), ws.o_bar_phi.data(),
+                       1.0, 0.0);
     if (phi_prev != nullptr && mu_t != 0.0) {
       core::linalg::axpy(M, mu_t, o_prev.data(), ws.o_bar_phi.data());
     }
@@ -1321,18 +1324,16 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
       ws.multiply_o_tilde_transpose(u_re.data(), ot_u_re.data());
 
       if (!ws.is_complex) {
-        ws.gauge_cache = build_gauge_lock_cache_from_projections(
-            M, P, ws.precond.d_inv_sqrt.data(), ws.mu_re.data(), nullptr,
-            u_re.data(), nullptr, ot_u_re.data(), nullptr,
-            false, ws.damping, gram_cfg.mean_score_weight);
+        ws.gauge_cache = build_gauge_lock_cache_from_projections(M, P, ws.precond.d_inv_sqrt.data(), ws.mu_re.data(),
+                                                                 nullptr, u_re.data(), nullptr, ot_u_re.data(), nullptr,
+                                                                 false, ws.damping, gram_cfg.mean_score_weight);
       } else {
         std::vector<double> u_im(M, 0.0), ot_u_im(P, 0.0);
         solve_from_factor(ws.spd_factor, h_im.data(), u_im.data());
         ws.multiply_o_tilde_transpose(u_im.data(), ot_u_im.data());
         ws.gauge_cache = build_gauge_lock_cache_from_projections(
-            M, P, ws.precond.d_inv_sqrt.data(), ws.mu_re.data(), ws.mu_im.data(),
-            u_re.data(), u_im.data(), ot_u_re.data(), ot_u_im.data(),
-            true, ws.damping, gram_cfg.mean_score_weight);
+            M, P, ws.precond.d_inv_sqrt.data(), ws.mu_re.data(), ws.mu_im.data(), u_re.data(), u_im.data(),
+            ot_u_re.data(), ot_u_im.data(), true, ws.damping, gram_cfg.mean_score_weight);
       }
       const GaugeLockResult gr = apply_gauge_lock(ws.gauge_cache, ws.phi.data(), ws.o_bar_phi.data());
       ws.gauge_alpha_norm_sq = gr.alpha_norm_sq;
@@ -1350,26 +1351,24 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
 
     core::Tensor<double> ch_re({cs, P}, false);
     core::Tensor<double> ch_im;
-    if (ws.is_complex) ch_im.resize({cs, P}, false);
+    if (ws.is_complex)
+      ch_im.resize({cs, P}, false);
 
     std::vector<double> o_raw_phi(M, 0.0);
     for (std::size_t w0 = 0; w0 < B; w0 += cs) {
       const std::size_t nw = std::min(cs, B - w0);
       core::MatrixView<double> sub_re(ch_re.data(), nw, P);
-      core::MatrixView<double> sub_im = ws.is_complex
-                                            ? core::MatrixView<double>(ch_im.data(), nw, P)
-                                            : core::MatrixView<double>{};
+      core::MatrixView<double> sub_im =
+          ws.is_complex ? core::MatrixView<double>(ch_im.data(), nw, P) : core::MatrixView<double>{};
       provider.eval_chunk(w0, nw, sub_re, sub_im);
       chan_re.update_batch(sub_re, ws.weights.data() + w0);
       if (phi_prev != nullptr && mu_t != 0.0) {
-        core::linalg::gemv(core::linalg::Transpose::kNoTrans, sub_re,
-                           phi_prev, o_raw_phi.data() + w0, 1.0, 0.0);
+        core::linalg::gemv(core::linalg::Transpose::kNoTrans, sub_re, phi_prev, o_raw_phi.data() + w0, 1.0, 0.0);
       }
       if (ws.is_complex) {
         chan_im.update_batch(sub_im, ws.weights.data() + w0);
         if (phi_prev != nullptr && mu_t != 0.0) {
-          core::linalg::gemv(core::linalg::Transpose::kNoTrans, sub_im,
-                             phi_prev, o_raw_phi.data() + B + w0, 1.0, 0.0);
+          core::linalg::gemv(core::linalg::Transpose::kNoTrans, sub_im, phi_prev, o_raw_phi.data() + B + w0, 1.0, 0.0);
         }
       }
     }
@@ -1378,14 +1377,15 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
     ws.batch_diag = std::move(chan_re.m2);
     if (ws.is_complex) {
       ws.mu_im = std::move(chan_im.mean);
-      for (std::size_t j = 0; j < P; ++j) ws.batch_diag[j] += chan_im.m2[j];
+      for (std::size_t j = 0; j < P; ++j)
+        ws.batch_diag[j] += chan_im.m2[j];
     }
 
-    ws.precond = update_and_compute_diag_preconditioner(
-        precond_cfg, step, ws.batch_diag.data(), diag_fisher_ema_inout, P, blocks);
+    ws.precond = update_and_compute_diag_preconditioner(precond_cfg, step, ws.batch_diag.data(), diag_fisher_ema_inout,
+                                                        P, blocks);
     ws.gram_trace = core::linalg::dot(P, ws.batch_diag.data(), ws.precond.d_inv.data());
     ws.gram_trace_mean = compute_intensive_gram_trace_mean(ws.gram_trace, M, ws.is_complex);
-    ws.damping = compute_damping(damping_cfg, step, ws.gram_trace_mean, energy_variance, nullptr);
+    ws.damping = compute_damping(damping_cfg, step, ws.gram_trace_mean, energy_variance, adaptive_state);
 
     // Sample `R = min(nystrom_rank, B)` landmark walkers without replacement (Fisher-Yates):
     const std::size_t R = std::min(std::max<std::size_t>(gram_cfg.nystrom_rank, 1), B);
@@ -1404,7 +1404,8 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
     const std::size_t R_tot = R * (ws.is_complex ? 2 : 1);
     core::Tensor<double> L_re({R, P}, false);
     core::Tensor<double> L_im;
-    if (ws.is_complex) L_im.resize({R, P}, false);
+    if (ws.is_complex)
+      L_im.resize({R, P}, false);
     provider.eval_indexed(perm.data(), R, L_re.matrix_view(),
                           ws.is_complex ? L_im.matrix_view() : core::MatrixView<double>{});
 
@@ -1431,11 +1432,13 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
     std::vector<double> m_tilde_re(P, 0.0), m_tilde_im;
     std::vector<double> h_re(M, 0.0), h_im;
     if (use_gauge) {
-      for (std::size_t j = 0; j < P; ++j) m_tilde_re[j] = ws.precond.d_inv_sqrt[j] * ws.mu_re[j];
+      for (std::size_t j = 0; j < P; ++j)
+        m_tilde_re[j] = ws.precond.d_inv_sqrt[j] * ws.mu_re[j];
       if (ws.is_complex) {
         m_tilde_im.resize(P, 0.0);
         h_im.resize(M, 0.0);
-        for (std::size_t j = 0; j < P; ++j) m_tilde_im[j] = ws.precond.d_inv_sqrt[j] * ws.mu_im[j];
+        for (std::size_t j = 0; j < P; ++j)
+          m_tilde_im[j] = ws.precond.d_inv_sqrt[j] * ws.mu_im[j];
       }
     }
 
@@ -1443,9 +1446,8 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
     for (std::size_t w0 = 0; w0 < B; w0 += cs) {
       const std::size_t nw = std::min(cs, B - w0);
       core::MatrixView<double> sub_re(ch_re.data(), nw, P);
-      core::MatrixView<double> sub_im = ws.is_complex
-                                            ? core::MatrixView<double>(ch_im.data(), nw, P)
-                                            : core::MatrixView<double>{};
+      core::MatrixView<double> sub_im =
+          ws.is_complex ? core::MatrixView<double>(ch_im.data(), nw, P) : core::MatrixView<double>{};
       provider.eval_chunk(w0, nw, sub_re, sub_im);
 
       for (std::size_t i = 0; i < nw; ++i) {
@@ -1457,16 +1459,12 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
         }
       }
       core::ConstMatrixView tc_re(tilde_ch.data(), nw, P);
-      core::linalg::gemm(tc_re, O_tilde_L.matrix_view(),
-                         ws.nys_C.matrix_view().row_slice(w0, nw), 1.0, 0.0,
-                         core::linalg::Transpose::kNoTrans,
-                         core::linalg::Transpose::kTrans);
+      core::linalg::gemm(tc_re, O_tilde_L.matrix_view(), ws.nys_C.matrix_view().row_slice(w0, nw), 1.0, 0.0,
+                         core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kTrans);
       if (use_gauge) {
-        core::linalg::gemv(core::linalg::Transpose::kNoTrans, tc_re,
-                           m_tilde_re.data(), h_re.data() + w0, 1.0, 0.0);
+        core::linalg::gemv(core::linalg::Transpose::kNoTrans, tc_re, m_tilde_re.data(), h_re.data() + w0, 1.0, 0.0);
         if (ws.is_complex) {
-          core::linalg::gemv(core::linalg::Transpose::kNoTrans, tc_re,
-                             m_tilde_im.data(), h_im.data() + w0, 1.0, 0.0);
+          core::linalg::gemv(core::linalg::Transpose::kNoTrans, tc_re, m_tilde_im.data(), h_im.data() + w0, 1.0, 0.0);
         }
       }
 
@@ -1480,15 +1478,13 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
           }
         }
         core::ConstMatrixView tc_im(tilde_ch.data(), nw, P);
-        core::linalg::gemm(tc_im, O_tilde_L.matrix_view(),
-                           ws.nys_C.matrix_view().row_slice(B + w0, nw), 1.0, 0.0,
-                           core::linalg::Transpose::kNoTrans,
-                           core::linalg::Transpose::kTrans);
+        core::linalg::gemm(tc_im, O_tilde_L.matrix_view(), ws.nys_C.matrix_view().row_slice(B + w0, nw), 1.0, 0.0,
+                           core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kTrans);
         if (use_gauge) {
-          core::linalg::gemv(core::linalg::Transpose::kNoTrans, tc_im,
-                             m_tilde_re.data(), h_re.data() + B + w0, 1.0, 0.0);
-          core::linalg::gemv(core::linalg::Transpose::kNoTrans, tc_im,
-                             m_tilde_im.data(), h_im.data() + B + w0, 1.0, 0.0);
+          core::linalg::gemv(core::linalg::Transpose::kNoTrans, tc_im, m_tilde_re.data(), h_re.data() + B + w0, 1.0,
+                             0.0);
+          core::linalg::gemv(core::linalg::Transpose::kNoTrans, tc_im, m_tilde_im.data(), h_im.data() + B + w0, 1.0,
+                             0.0);
         }
       }
     }
@@ -1496,11 +1492,10 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
     // Extract landmark block `W` (`[R_tot, R_tot]`) from rows of `C`:
     core::Tensor<double> W({R_tot, R_tot}, false);
     for (std::size_t i = 0; i < R; ++i) {
-      std::memcpy(W.matrix_view().row_ptr(i),
-                  ws.nys_C.matrix_view().row_ptr(perm[i]), R_tot * sizeof(double));
+      std::memcpy(W.matrix_view().row_ptr(i), ws.nys_C.matrix_view().row_ptr(perm[i]), R_tot * sizeof(double));
       if (ws.is_complex) {
-        std::memcpy(W.matrix_view().row_ptr(R + i),
-                    ws.nys_C.matrix_view().row_ptr(B + perm[i]), R_tot * sizeof(double));
+        std::memcpy(W.matrix_view().row_ptr(R + i), ws.nys_C.matrix_view().row_ptr(B + perm[i]),
+                    R_tot * sizeof(double));
       }
     }
     for (std::size_t i = 0; i < R_tot; ++i) {
@@ -1519,7 +1514,8 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
     const double tol_w = std::max(1.0e-6 * max_sw, 1.0e-30);
     std::vector<std::size_t> kept;
     for (std::size_t k = 0; k < R_tot; ++k) {
-      if (sig_w[k] > tol_w) kept.push_back(k);
+      if (sig_w[k] > tol_w)
+        kept.push_back(k);
     }
 
     ws.nys_reg = gram_cfg.nystrom_diagonal_reg;
@@ -1535,15 +1531,13 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
 
       // `B_fac = C * V_scaled` (`[M, r_kept]`), thin SVD `B_fac = U_k * diag(S_k) * Vt`:
       core::Tensor<double> B_fac({M, r_kept}, false);
-      core::linalg::gemm(ws.nys_C.matrix_view(), V_scaled.matrix_view(),
-                         B_fac.matrix_view(), 1.0, 0.0);
+      core::linalg::gemm(ws.nys_C.matrix_view(), V_scaled.matrix_view(), B_fac.matrix_view(), 1.0, 0.0);
 
       const std::size_t k_svd = std::min(M, r_kept);
       ws.nys_U.resize({M, k_svd}, false);
       std::vector<double> s_vals(k_svd, 0.0);
       core::Tensor<double> Vt({k_svd, r_kept}, false);
-      core::linalg::svd_thin(B_fac.matrix_view(), ws.nys_U.matrix_view(),
-                             s_vals.data(), Vt.matrix_view(), scratch);
+      core::linalg::svd_thin(B_fac.matrix_view(), ws.nys_U.matrix_view(), s_vals.data(), Vt.matrix_view(), scratch);
 
       ws.nys_eigs.resize(k_svd, 0.0);
       double eig_sum = 0.0;
@@ -1555,8 +1549,7 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
       if (ws.nys_reg == NystromDiagReg::TailMean) {
         const std::size_t n_zero = ws.is_complex ? 2 : 1;
         const std::size_t tail_dof = (M > n_zero + k_svd) ? (M - n_zero - k_svd) : 1;
-        const double tail_mean = std::max(ws.gram_trace - eig_sum, 0.0) /
-                                 static_cast<double>(tail_dof);
+        const double tail_mean = std::max(ws.gram_trace - eig_sum, 0.0) / static_cast<double>(tail_dof);
         ws.nys_lam_perp = ws.damping + tail_mean;
       } else {
         ws.nys_lam_perp = ws.damping;
@@ -1578,7 +1571,8 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
     }
 
     std::vector<double> rhs(M, 0.0);
-    for (std::size_t i = 0; i < M; ++i) rhs[i] = eps_bar[i] - mu_t * o_prev[i];
+    for (std::size_t i = 0; i < M; ++i)
+      rhs[i] = eps_bar[i] - mu_t * o_prev[i];
     ws.solve_dual(rhs.data(), ws.dual_c.data());
 
     std::vector<double> ot_c(P, 0.0);
@@ -1593,18 +1587,16 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
       ws.solve_dual(h_re.data(), u_re.data());
       ws.multiply_o_tilde_transpose(u_re.data(), ot_u_re.data());
       if (!ws.is_complex) {
-        ws.gauge_cache = build_gauge_lock_cache_from_projections(
-            M, P, ws.precond.d_inv_sqrt.data(), ws.mu_re.data(), nullptr,
-            u_re.data(), nullptr, ot_u_re.data(), nullptr,
-            false, ws.damping, gram_cfg.mean_score_weight);
+        ws.gauge_cache = build_gauge_lock_cache_from_projections(M, P, ws.precond.d_inv_sqrt.data(), ws.mu_re.data(),
+                                                                 nullptr, u_re.data(), nullptr, ot_u_re.data(), nullptr,
+                                                                 false, ws.damping, gram_cfg.mean_score_weight);
       } else {
         std::vector<double> u_im(M, 0.0), ot_u_im(P, 0.0);
         ws.solve_dual(h_im.data(), u_im.data());
         ws.multiply_o_tilde_transpose(u_im.data(), ot_u_im.data());
         ws.gauge_cache = build_gauge_lock_cache_from_projections(
-            M, P, ws.precond.d_inv_sqrt.data(), ws.mu_re.data(), ws.mu_im.data(),
-            u_re.data(), u_im.data(), ot_u_re.data(), ot_u_im.data(),
-            true, ws.damping, gram_cfg.mean_score_weight);
+            M, P, ws.precond.d_inv_sqrt.data(), ws.mu_re.data(), ws.mu_im.data(), u_re.data(), u_im.data(),
+            ot_u_re.data(), ot_u_im.data(), true, ws.damping, gram_cfg.mean_score_weight);
       }
       const GaugeLockResult gr = apply_gauge_lock(ws.gauge_cache, ws.phi.data(), nullptr);
       ws.gauge_alpha_norm_sq = gr.alpha_norm_sq;
@@ -1649,11 +1641,11 @@ GramWorkspace solve_spring_gram(const WalkerScoreProvider& provider,
                                 const GramConfig& gram_cfg,
                                 const std::vector<ParamBlockMeta>* blocks,
                                 core::PCG64* rng,
-                                core::Arena* scratch) {
+                                core::Arena* scratch,
+                                AdaptiveVarState* adaptive_state) {
   GramWorkspace ws;
-  solve_spring_gram_into(provider, eps_bar, walker_weights, phi_prev, diag_fisher_ema_inout,
-                         step, mu_t, precond_cfg, damping_cfg, energy_variance, gram_cfg,
-                         ws, blocks, rng, scratch);
+  solve_spring_gram_into(provider, eps_bar, walker_weights, phi_prev, diag_fisher_ema_inout, step, mu_t, precond_cfg,
+                         damping_cfg, energy_variance, gram_cfg, ws, blocks, rng, scratch, adaptive_state);
   return ws;
 }
 

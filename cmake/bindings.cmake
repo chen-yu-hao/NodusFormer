@@ -43,73 +43,68 @@ if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_core_
 endif()
 
 # ------------------------------------------------------------------------------
-# pybind11 extension (header-only pybind11 + target Python's headers)
+# pybind11 extension (Python3 + pybind11 CONFIG)
 # ------------------------------------------------------------------------------
 option(FERMINET_BUILD_PYTHON "Build the ferminet_cpp pybind11 Python extension" ON)
-if(NOT DEFINED FERMINET_PYTHON_EXECUTABLE)
-  find_program(_default_py3 NAMES python3 python
-               PATHS "$ENV{VIRTUAL_ENV}/bin" "$ENV{CONDA_PREFIX}/bin")
-  set(FERMINET_PYTHON_EXECUTABLE "${_default_py3}"
-      CACHE FILEPATH "Python interpreter whose ABI the extension targets")
-endif()
 
-if(FERMINET_BUILD_PYTHON AND FERMINET_PYTHON_EXECUTABLE AND EXISTS "${FERMINET_PYTHON_EXECUTABLE}")
-  execute_process(
-    COMMAND "${FERMINET_PYTHON_EXECUTABLE}" -c
-            "import sysconfig;print(sysconfig.get_paths()['include']);print(sysconfig.get_config_var('EXT_SUFFIX'))"
-    OUTPUT_VARIABLE _py_info OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _py_rc)
-  execute_process(
-    COMMAND "${FERMINET_PYTHON_EXECUTABLE}" -c "import pybind11;print(pybind11.get_include())"
-    OUTPUT_VARIABLE _py_pb11_inc OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-  find_path(FERMINET_PYBIND11_DIR NAMES pybind11/pybind11.h
-    PATHS "${_py_pb11_inc}"
-          "$ENV{VIRTUAL_ENV}/include"
-          "$ENV{CONDA_PREFIX}/include"
-          "${FERMINET_PYBIND11_INCLUDE_DIR}"
-          "/usr/local/include"
-          "/usr/include"
-    NO_DEFAULT_PATH)
-  if(_py_rc EQUAL 0 AND FERMINET_PYBIND11_DIR)
-    string(REPLACE "\n" ";" _py_info "${_py_info}")
-    list(GET _py_info 0 _py_inc)
-    list(GET _py_info 1 _py_suffix)
+if(FERMINET_BUILD_PYTHON)
+  if(DEFINED FERMINET_PYTHON_EXECUTABLE AND NOT DEFINED Python3_EXECUTABLE)
+    set(Python3_EXECUTABLE "${FERMINET_PYTHON_EXECUTABLE}" CACHE FILEPATH "Python3 executable")
+  endif()
+  find_package(Python3 COMPONENTS Interpreter Development.Module REQUIRED)
+  set(FERMINET_PYTHON_EXECUTABLE "${Python3_EXECUTABLE}")
+
+  find_package(pybind11 CONFIG QUIET)
+  if(NOT pybind11_FOUND)
     execute_process(
-      COMMAND "${FERMINET_PYTHON_EXECUTABLE}" -c
-              "import numpy as np; print(int(str(np.__version__).split('.')[0]))"
-      OUTPUT_VARIABLE _np_major OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-    if(_np_major GREATER_EQUAL 2 AND EXISTS "${FERMINET_PYBIND11_DIR}/pybind11/detail/common.h")
-      file(READ "${FERMINET_PYBIND11_DIR}/pybind11/detail/common.h" _pb11_common)
-      string(REGEX MATCH "#define PYBIND11_VERSION_MAJOR ([0-9]+)" _ "${_pb11_common}")
-      set(_pb_maj "${CMAKE_MATCH_1}")
-      string(REGEX MATCH "#define PYBIND11_VERSION_MINOR ([0-9]+)" _ "${_pb11_common}")
-      set(_pb_min "${CMAKE_MATCH_1}")
-      if(_pb_maj EQUAL 2 AND _pb_min LESS 12)
-        set(_bad_pb11_dir "${FERMINET_PYBIND11_DIR}")
-        unset(FERMINET_PYBIND11_DIR CACHE)
-        unset(FERMINET_PYBIND11_INCLUDE_DIR CACHE)
-        message(FATAL_ERROR
-          "NumPy ${_np_major}.x requires pybind11 >= 2.12 (found ${_pb_maj}.${_pb_min} in ${_bad_pb11_dir}). "
-          "Install a compatible pybind11 in Python (`${FERMINET_PYTHON_EXECUTABLE} -m pip install 'pybind11>=2.12'`) "
-          "or pass -DFERMINET_PYBIND11_DIR=/path/to/pybind11/include.")
-      endif()
+      COMMAND "${Python3_EXECUTABLE}" -m pybind11 --cmakedir
+      OUTPUT_VARIABLE _pybind11_cmakedir
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      RESULT_VARIABLE _pybind11_rc
+      ERROR_QUIET
+    )
+    if(_pybind11_rc EQUAL 0 AND EXISTS "${_pybind11_cmakedir}")
+      list(APPEND CMAKE_PREFIX_PATH "${_pybind11_cmakedir}")
     endif()
-    message(STATUS "pybind11 extension: python=${FERMINET_PYTHON_EXECUTABLE} include=${_py_inc} pybind11=${FERMINET_PYBIND11_DIR} suffix=${_py_suffix}")
-    add_library(ferminet_cpp_py MODULE src/bindings/pybind_module.cpp)
-    target_include_directories(ferminet_cpp_py SYSTEM PRIVATE "${FERMINET_PYBIND11_DIR}" "${_py_inc}")
-    target_link_libraries(ferminet_cpp_py PRIVATE ferminet_train)
-    target_compile_options(ferminet_cpp_py PRIVATE -fvisibility=hidden)
-    set_target_properties(ferminet_cpp_py PROPERTIES
-      OUTPUT_NAME "ferminet_cpp" PREFIX "" SUFFIX "${_py_suffix}"
-      LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python")
-    if(FERMINET_BUILD_TESTS)
-      add_test(NAME test_lapnet_jaqmc COMMAND "${FERMINET_PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lapnet.py")
-      set_tests_properties(test_lapnet_jaqmc PROPERTIES ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python;OMP_NUM_THREADS=1;MKL_NUM_THREADS=1")
-      add_test(NAME test_python_import
-        COMMAND "${FERMINET_PYTHON_EXECUTABLE}" -c
-                "import ferminet_cpp as f; c=f.FermiNetConfig.preset('he'); print('ferminet_cpp OK', f.max_threads(), c.batch_size)")
-      set_tests_properties(test_python_import PROPERTIES ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python")
-    endif()
-  else()
-    message(WARNING "pybind11 headers or Python not found; skipping ferminet_cpp Python extension")
+    find_package(pybind11 CONFIG REQUIRED)
+  endif()
+
+  execute_process(
+    COMMAND "${Python3_EXECUTABLE}" -c
+            "import numpy as np; print(int(str(np.__version__).split('.')[0]))"
+    OUTPUT_VARIABLE _np_major OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  if(_np_major GREATER_EQUAL 2 AND pybind11_VERSION VERSION_LESS 2.12)
+    message(FATAL_ERROR
+      "NumPy ${_np_major}.x requires pybind11 >= 2.12 (found ${pybind11_VERSION}). "
+      "Install a compatible pybind11 (`${Python3_EXECUTABLE} -m pip install 'pybind11>=2.12'`) "
+      "or pass -Dpybind11_DIR=/path/to/pybind11/cmake.")
+  endif()
+
+  message(STATUS "pybind11 extension: python=${Python3_EXECUTABLE} pybind11=${pybind11_VERSION} (${pybind11_DIR})")
+  pybind11_add_module(ferminet_cpp_py MODULE
+    src/bindings/pybind_module.cpp
+    src/bindings/bind_system_config.cpp
+    src/bindings/bind_wavefunctions.cpp
+    src/bindings/bind_hamiltonian_fde.cpp
+    src/bindings/bind_excited_relativistic.cpp
+    src/bindings/bind_opt_train_cpu.cpp
+    src/bindings/bind_cuda_wf.cpp
+    src/bindings/bind_cuda_ham_opt.cpp
+    src/bindings/bind_cuda_trainer.cpp
+  )
+  target_link_libraries(ferminet_cpp_py PRIVATE ferminet_train)
+  set_target_properties(ferminet_cpp_py PROPERTIES
+    OUTPUT_NAME "ferminet_cpp"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python"
+    INSTALL_RPATH_USE_LINK_PATH ON)
+  install(TARGETS ferminet_cpp_py LIBRARY DESTINATION .)
+
+  if(FERMINET_BUILD_TESTS)
+    add_test(NAME test_lapnet_jaqmc COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lapnet.py")
+    set_tests_properties(test_lapnet_jaqmc PROPERTIES ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python;OMP_NUM_THREADS=1;MKL_NUM_THREADS=1")
+    add_test(NAME test_python_import
+      COMMAND "${Python3_EXECUTABLE}" -c
+              "import ferminet_cpp as f; c=f.FermiNetConfig.preset('he'); print('ferminet_cpp OK', f.max_threads(), c.batch_size)")
+    set_tests_properties(test_python_import PROPERTIES ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python")
   endif()
 endif()

@@ -74,18 +74,16 @@ struct CoreOrbitalSpec {
   void validate(bool check_norm = false) const;
 
   /// Evaluate `\chi(r)` at a single 3D point `r[0..2]` (Bohr).
-  double eval_point(const double r[3]) const noexcept;
+  double eval_point(const double r[3]) const;
 
   /// Evaluate `\chi(r_n)` across `N_pts = pts_n_x_3.rows()` points (`cols == 3`).
-  void eval_batch(core::ConstMatrixView pts_n_x_3, double* chi_out) const noexcept;
+  void eval_batch(core::ConstMatrixView pts_n_x_3, double* chi_out) const;
 
   /// Smallest Gaussian exponent among shells with significant weight (`> rel_threshold * max|c|`).
   double min_exponent(double rel_threshold = 1e-3) const noexcept;
 
   /// Spherical average of `|\chi|^power` on the given radii using a Fibonacci sphere.
-  std::vector<double> radial_profile(double power,
-                                     const std::vector<double>& radii,
-                                     int num_directions = 302) const;
+  std::vector<double> radial_profile(double power, const std::vector<double>& radii, int num_directions = 302) const;
 
   /// Compute `(<r>, <r^2>)` of `|\chi|^2` about `center` (exact parity with `core_hole.py`).
   std::pair<double, double> compute_radial_moments() const;
@@ -99,20 +97,20 @@ struct CoreOrbitalSpec {
 
 /// Runtime options for `CoreHoleProjector` and `GpuCoreHoleProjector<T>`.
 struct CoreHoleOptions {
-  int hole_spin = 1;                       ///< Spin channel of core hole (`0 = alpha`, `1 = beta`)
-  int num_electrons = 3;                   ///< Top-`k` hole-channel electrons closest to atom `A`
+  int hole_spin = 1;      ///< Spin channel of core hole (`0 = alpha`, `1 = beta`)
+  int num_electrons = 3;  ///< Top-`k` hole-channel electrons closest to atom `A`
   CoreHoleEstimatorKind estimator = CoreHoleEstimatorKind::kQuadrature;
-  int num_samples = 16;                    ///< `M` r' samples per evaluated electron (`importance`)
-  bool antithetic = true;                  ///< Symmetric pairs `(A + u, A - u)` (`importance`, even `M`)
-  int num_radial = 4;                      ///< Radial nodes / strata (`quadrature`, `stratified`)
-  int num_angular = 6;                     ///< Spherical design size (`6` octahedral or `12` icosahedral)
-  double quadrature_scale = 2.0;           ///< `\beta = quadrature_scale * 1.5 / <r>_\chi`
-  int sample_electrons = 1;                ///< `0` (sum top-`k`) or `1` (unbiased Horvitz-Thompson 1-electron)
-  double ht_eps = 0.01;                    ///< Defensive uniform mixture floor in `[0, 1]` for HT sampling
-  double proposal_power = 2.0;             ///< Proposal fit exponent `q ~ <|\chi|^p>`
-  int proposal_components = 6;             ///< Number of NNLS components (excluding broad safety tail)
-  double proposal_broad_weight = 0.05;     ///< Weight of broad tail component
-  double log_ratio_clip = 50.0;            ///< Clamp `ln|Psi(R')| - ln|Psi(R)|` (`<= 0` disables)
+  int num_samples = 16;                 ///< `M` r' samples per evaluated electron (`importance`)
+  bool antithetic = true;               ///< Symmetric pairs `(A + u, A - u)` (`importance`, even `M`)
+  int num_radial = 4;                   ///< Radial nodes / strata (`quadrature`, `stratified`)
+  int num_angular = 6;                  ///< Spherical design size (`6` octahedral or `12` icosahedral)
+  double quadrature_scale = 2.0;        ///< `\beta = quadrature_scale * 1.5 / <r>_\chi`
+  int sample_electrons = 1;             ///< `0` (sum top-`k`) or `1` (unbiased Horvitz-Thompson 1-electron)
+  double ht_eps = 0.01;                 ///< Defensive uniform mixture floor in `[0, 1]` for HT sampling
+  double proposal_power = 2.0;          ///< Proposal fit exponent `q ~ <|\chi|^p>`
+  int proposal_components = 6;          ///< Number of NNLS components (excluding broad safety tail)
+  double proposal_broad_weight = 0.05;  ///< Weight of broad tail component
+  double log_ratio_clip = 50.0;         ///< Clamp `ln|Psi(R')| - ln|Psi(R)|` (`<= 0` disables)
 
   void validate() const;
 };
@@ -123,9 +121,7 @@ struct CoreHoleOptions {
 class LambdaSchedule {
  public:
   LambdaSchedule(double lam = 0.0, int ramp_steps = 0, double lam_init = 0.0) noexcept
-      : lam_(lam),
-        lam_init_(lam_init < lam ? lam_init : lam),
-        ramp_steps_(ramp_steps > 0 ? ramp_steps : 0) {}
+      : lam_(lam), lam_init_(lam_init < lam ? lam_init : lam), ramp_steps_(ramp_steps > 0 ? ramp_steps : 0) {}
 
   bool dynamic() const noexcept { return ramp_steps_ > 0; }
   double lam() const noexcept { return lam_; }
@@ -133,9 +129,12 @@ class LambdaSchedule {
   int ramp_steps() const noexcept { return ramp_steps_; }
 
   double value(std::int64_t step) const noexcept {
-    if (ramp_steps_ <= 0) return lam_;
-    if (step <= 0) return lam_init_;
-    if (step >= static_cast<std::int64_t>(ramp_steps_)) return lam_;
+    if (ramp_steps_ <= 0)
+      return lam_;
+    if (step <= 0)
+      return lam_init_;
+    if (step >= static_cast<std::int64_t>(ramp_steps_))
+      return lam_;
     const double frac = static_cast<double>(step) / static_cast<double>(ramp_steps_);
     return lam_init_ + (lam_ - lam_init_) * frac;
   }
@@ -185,19 +184,11 @@ void spherical_design_points(int num_angular, std::vector<double>& pts_xyz_out);
 
 /// Horvitz-Thompson single-electron selection probabilities:
 ///   `p_j = (1 - ht_eps) * |chi_j| / Z + ht_eps / k`, with uniform `1/k` fallback when `Z == 0`.
-void ht_electron_probs(const double* chi_sel,
-                       int k,
-                       double ht_eps,
-                       double* probs_out,
-                       double& z_sum_out) noexcept;
+void ht_electron_probs(const double* chi_sel, int k, double ht_eps, double* probs_out, double& z_sum_out) noexcept;
 
 /// Horvitz-Thompson single-electron weight `chi_J / p_J` with exact algebraic cancellation
 /// (`sign(chi_J) * Z`) when `ht_eps == 0` and zero-division guards.
-double ht_electron_weight(const double* chi_sel,
-                          const double* probs,
-                          double z_sum,
-                          int j_idx,
-                          double ht_eps) noexcept;
+double ht_electron_weight(const double* chi_sel, const double* probs, double z_sum, int j_idx, double ht_eps) noexcept;
 
 /// Reduce per-walker `(e_h, n_chi, max_chi_excl)` arrays into summary statistics.
 CoreHoleBatchSummary summarize_core_hole_diagnostics(const double* e_h,
@@ -208,9 +199,7 @@ CoreHoleBatchSummary summarize_core_hole_diagnostics(const double* e_h,
 
 /// Build a standalone C++ STO-3G localized 1s core orbital on `atom_index` via the built-in
 /// UHF solver (useful for pure C++ CLI runs and unit tests without Python/PySCF).
-CoreOrbitalSpec build_sto3g_core_orbital(const SystemSpec& sys,
-                                         std::size_t atom_index,
-                                         int hole_spin = 1);
+CoreOrbitalSpec build_sto3g_core_orbital(const SystemSpec& sys, std::size_t atom_index, int hole_spin = 1);
 
 /// Exact analytical `N_L(R) = s^T A^{-1} chi(R)` for a single-determinant `ScfSpec`
 /// (`s_i = <chi | phi_i>` computed analytically via `compute_ao_overlap` unless `overlap_s_vec` is supplied).
@@ -283,9 +272,9 @@ class CoreHoleProjector {
   int n_pts_ = 0;
   double quad_beta_ = 0.0;
 
-  std::vector<double> rad_r_;   ///< `[num_radial]` (quadrature)
-  std::vector<double> rad_w_;   ///< `[num_radial]` (quadrature: `w_x * exp(x) / beta^3 * 4*pi / n_ang`)
-  std::vector<double> ang_pts_; ///< `[3 * num_angular]` (quadrature / stratified)
+  std::vector<double> rad_r_;    ///< `[num_radial]` (quadrature)
+  std::vector<double> rad_w_;    ///< `[num_radial]` (quadrature: `w_x * exp(x) / beta^3 * 4*pi / n_ang`)
+  std::vector<double> ang_pts_;  ///< `[3 * num_angular]` (quadrature / stratified)
   GaussianMixtureProposalSpec proposal_{};
 };
 

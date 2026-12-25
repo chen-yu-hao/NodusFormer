@@ -2,9 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 
 option(FERMINET_ENABLE_CUDA "Enable CUDA GPU backend" OFF)
 
-# Toolchain selection before project():
-# - CUDA 11.8 requires host GCC <= 11 (/usr/bin/g++ is GCC 11.3.1 on Rocky 9).
-# - Pure CPU builds prefer Red Hat GCC Toolset 12 (GCC 12.2.1) when available.
+# CUDA compiler discovery and architecture defaults before project():
 if(FERMINET_ENABLE_CUDA)
   if(NOT DEFINED CMAKE_CUDA_COMPILER)
     if(DEFINED ENV{CUDACXX} AND EXISTS "$ENV{CUDACXX}")
@@ -20,23 +18,30 @@ if(FERMINET_ENABLE_CUDA)
       endif()
     endif()
   endif()
-  if(NOT DEFINED CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
-    if(CMAKE_CUDA_COMPILER MATCHES "cuda-11" AND EXISTS "/usr/bin/g++")
-      set(CMAKE_CXX_COMPILER "/usr/bin/g++" CACHE FILEPATH "C++ compiler (GCC <= 11 for CUDA 11.x)" FORCE)
-      set(CMAKE_C_COMPILER "/usr/bin/gcc" CACHE FILEPATH "C compiler (GCC <= 11 for CUDA 11.x)" FORCE)
-    endif()
-  endif()
   if(NOT DEFINED CMAKE_CUDA_HOST_COMPILER AND DEFINED CMAKE_CXX_COMPILER)
     set(CMAKE_CUDA_HOST_COMPILER "${CMAKE_CXX_COMPILER}" CACHE FILEPATH "CUDA host compiler")
   endif()
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set(CMAKE_CUDA_ARCHITECTURES "89" CACHE STRING "Target NVIDIA GPU architecture (89 = RTX 4090 Ada)")
-  endif()
-else()
-  if(NOT DEFINED CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
-    if(EXISTS "/opt/rh/gcc-toolset-12/root/usr/bin/g++")
-      set(CMAKE_CXX_COMPILER "/opt/rh/gcc-toolset-12/root/usr/bin/g++" CACHE FILEPATH "C++ compiler")
-      set(CMAKE_C_COMPILER "/opt/rh/gcc-toolset-12/root/usr/bin/gcc" CACHE FILEPATH "C compiler")
+    set(_ferminet_has_local_gpu FALSE)
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
+      find_program(_ferminet_nvidia_smi NAMES nvidia-smi)
+      if(_ferminet_nvidia_smi)
+        execute_process(
+          COMMAND "${_ferminet_nvidia_smi}" -L
+          RESULT_VARIABLE _ferminet_smi_rc
+          OUTPUT_VARIABLE _ferminet_smi_out
+          ERROR_QUIET
+          TIMEOUT 5
+        )
+        if(_ferminet_smi_rc EQUAL 0 AND _ferminet_smi_out MATCHES "GPU ")
+          set(_ferminet_has_local_gpu TRUE)
+        endif()
+      endif()
+    endif()
+    if(_ferminet_has_local_gpu)
+      set(CMAKE_CUDA_ARCHITECTURES "native" CACHE STRING "Target NVIDIA GPU architectures")
+    else()
+      set(CMAKE_CUDA_ARCHITECTURES "80;86;89;90" CACHE STRING "Target NVIDIA GPU architectures")
     endif()
   endif()
 endif()
@@ -84,24 +89,14 @@ endif()
 # ------------------------------------------------------------------------------
 # Intel MKL (preferred) or OpenBLAS / reference BLAS+LAPACK fallback
 # ------------------------------------------------------------------------------
-set(MKL_SEARCH_LIB_DIRS
-  "$ENV{MKLROOT}/lib/intel64"
-  "$ENV{MKLROOT}/lib"
-  "$ENV{VIRTUAL_ENV}/lib"
-  "$ENV{CONDA_PREFIX}/lib"
-  "/opt/intel/oneapi/mkl/latest/lib/intel64"
-  "/usr/lib/x86_64-linux-gnu"
-  "/usr/lib64"
-)
-
-set(MKL_SEARCH_INC_DIRS
-  "$ENV{MKLROOT}/include"
-  "$ENV{VIRTUAL_ENV}/include"
-  "$ENV{CONDA_PREFIX}/include"
-  "/opt/intel/oneapi/mkl/latest/include"
-  "/usr/include/mkl"
-  "/usr/include"
-)
+set(MKL_SEARCH_LIB_DIRS)
+set(MKL_SEARCH_INC_DIRS)
+foreach(_env_prefix MKLROOT VIRTUAL_ENV CONDA_PREFIX)
+  if(DEFINED ENV{${_env_prefix}} AND NOT "$ENV{${_env_prefix}}" STREQUAL "")
+    list(APPEND MKL_SEARCH_LIB_DIRS "$ENV{${_env_prefix}}/lib/intel64" "$ENV{${_env_prefix}}/lib")
+    list(APPEND MKL_SEARCH_INC_DIRS "$ENV{${_env_prefix}}/include")
+  endif()
+endforeach()
 
 find_library(MKL_LP64_LIB NAMES mkl_intel_lp64 PATHS ${MKL_SEARCH_LIB_DIRS} NO_DEFAULT_PATH)
 find_library(MKL_CORE_LIB NAMES mkl_core PATHS ${MKL_SEARCH_LIB_DIRS} NO_DEFAULT_PATH)
@@ -129,52 +124,25 @@ if(MKL_LP64_LIB AND MKL_CORE_LIB AND MKL_THREAD_LIB)
     target_compile_definitions(ferminet_blas_lapack INTERFACE FERMINET_HAS_MKL_H=1)
   endif()
 
-  # Link MKL by name (-L/-l) so CMake does not inject the conda lib dir into the computed RPATH
-  # (which would shadow the toolchain libgomp). An explicit RUNPATH keeps system libs first.
-  get_filename_component(_mkl_thread_name "${MKL_THREAD_LIB}" NAME_WE)
-  string(REGEX REPLACE "^lib" "" _mkl_thread_name "${_mkl_thread_name}")
   target_link_libraries(ferminet_blas_lapack INTERFACE
-    "-L${MKL_LIB_DIR}"
     "-Wl,--no-as-needed"
-    "-Wl,--disable-new-dtags"
-    "-Wl,-rpath,/usr/lib64:${MKL_LIB_DIR}"
-    "-lmkl_intel_lp64"
-    "-l${_mkl_thread_name}"
-    "-lmkl_core"
+    "${MKL_LP64_LIB}"
+    "${MKL_THREAD_LIB}"
+    "${MKL_CORE_LIB}"
     pthread
     m
     dl
   )
 else()
-  message(STATUS "Intel MKL not found; falling back to system BLAS/LAPACK")
+  message(STATUS "Intel MKL not found; falling back to system/env BLAS/LAPACK")
+  foreach(_env_prefix VIRTUAL_ENV CONDA_PREFIX)
+    if(DEFINED ENV{${_env_prefix}} AND EXISTS "$ENV{${_env_prefix}}")
+      list(APPEND CMAKE_PREFIX_PATH "$ENV{${_env_prefix}}")
+    endif()
+  endforeach()
   find_package(BLAS REQUIRED)
   find_package(LAPACK REQUIRED)
   target_link_libraries(ferminet_blas_lapack INTERFACE ${BLAS_LIBRARIES} ${LAPACK_LIBRARIES} m pthread dl)
-endif()
-
-# Optional header discovery for downstream modules (Eigen3, pybind11)
-find_path(FERMINET_EIGEN3_INCLUDE_DIR
-  NAMES Eigen/Dense
-  PATHS
-    "$ENV{VIRTUAL_ENV}/include/eigen3"
-    "$ENV{CONDA_PREFIX}/include/eigen3"
-    "/usr/local/include/eigen3"
-    "/usr/include/eigen3"
-)
-if(FERMINET_EIGEN3_INCLUDE_DIR)
-  message(STATUS "Found optional Eigen3 headers: ${FERMINET_EIGEN3_INCLUDE_DIR}")
-endif()
-
-find_path(FERMINET_PYBIND11_INCLUDE_DIR
-  NAMES pybind11/pybind11.h
-  PATHS
-    "$ENV{VIRTUAL_ENV}/include"
-    "$ENV{CONDA_PREFIX}/include"
-    "/usr/local/include"
-    "/usr/include"
-)
-if(FERMINET_PYBIND11_INCLUDE_DIR)
-  message(STATUS "Found optional pybind11 headers: ${FERMINET_PYBIND11_INCLUDE_DIR}")
 endif()
 
 # ------------------------------------------------------------------------------

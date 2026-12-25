@@ -53,12 +53,15 @@ from __future__ import annotations
 import math
 
 import numpy as np
+import pytest
+
+pytest.importorskip("pyscf.gto")
+pytest.importorskip("scipy")
 from pyscf import cc
 from pyscf import dft
 from pyscf import gto
 from pyscf import scf
 from pyscf.dft import numint
-import pytest
 
 import nodusformer_fde as nfde
 

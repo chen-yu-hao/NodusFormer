@@ -84,9 +84,7 @@ void update_snr_trust_region_host(double cos_t,
 template <typename T = float>
 class GpuAdamOptimizer {
  public:
-  explicit GpuAdamOptimizer(ferminet::opt::AdamConfig cfg = {},
-                            std::size_t num_params = 0,
-                            double max_grad_norm = 0.0);
+  explicit GpuAdamOptimizer(ferminet::opt::AdamConfig cfg = {}, std::size_t num_params = 0, double max_grad_norm = 0.0);
   explicit GpuAdamOptimizer(const ferminet::opt::FermiNetConfig& full_cfg,
                             std::size_t num_params = 0,
                             double max_grad_norm = 0.0);
@@ -195,13 +193,9 @@ template <typename T = float>
 class GpuKfacStats {
  public:
   GpuKfacStats() = default;
-  GpuKfacStats(CudaContext& ctx,
-               const std::vector<ParamBlockMeta>& blocks,
-               std::size_t num_params);
+  GpuKfacStats(CudaContext& ctx, const std::vector<ParamBlockMeta>& blocks, std::size_t num_params);
 
-  void init(CudaContext& ctx,
-            const std::vector<ParamBlockMeta>& blocks,
-            std::size_t num_params);
+  void init(CudaContext& ctx, const std::vector<ParamBlockMeta>& blocks, std::size_t num_params);
 
   /// Zero all batch `(d_A, d_G, d_diag)` buffers asynchronously on `ctx.stream()`.
   void zero_batch(CudaContext& ctx);
@@ -259,9 +253,7 @@ class GpuKfacOptimizer {
                    std::size_t num_params,
                    CudaContext* init_ctx = nullptr);
 
-  void init(CudaContext& ctx,
-            const std::vector<ParamBlockMeta>& blocks,
-            std::size_t num_params);
+  void init(CudaContext& ctx, const std::vector<ParamBlockMeta>& blocks, std::size_t num_params);
 
   /// Update EMA curvature from `block_inputs` (when `!block_inputs.empty()` and `cov_update_every`
   /// triggers), refresh damped Kronecker inverses when `invert_every` triggers, precondition `d_grad`,
@@ -275,9 +267,7 @@ class GpuKfacOptimizer {
                                          double variance = 0.0);
 
   /// Update curvature EMA from `block_inputs` (`ema_old = cov_ema_decay, ema_new = 1.0`).
-  void update_ema(CudaContext& ctx,
-                  const std::vector<GpuKfacBlockInput<T>>& block_inputs,
-                  double cov_ema_decay);
+  void update_ema(CudaContext& ctx, const std::vector<GpuKfacBlockInput<T>>& block_inputs, double cov_ema_decay);
 
   /// Toggle exact Centered Kronecker-Marginal EKFAC (`CK-EKFAC`) mode on GPU:
   /// sets descriptor `scale = 1.0`, extracts `(s_a * s_g) / tr(C_A)`, and computes centered
@@ -287,9 +277,7 @@ class GpuKfacOptimizer {
 
   /// Update `(d_ema_a, d_ema_g, d_ema_diag)` directly from raw subsample scores `d_O_sub_r_x_p`
   /// using exact Bessel-corrected centering `A_{m,j} = (O_{m,j} - O_mean_j) / sqrt(max(r - 1, 1))`.
-  void update_ema_from_centered_scores(CudaContext& ctx,
-                                       ConstDeviceMatrixView<T> d_O_sub_r_x_p,
-                                       double cov_ema_decay);
+  void update_ema_from_centered_scores(CudaContext& ctx, ConstDeviceMatrixView<T> d_O_sub_r_x_p, double cov_ema_decay);
 
   /// Update curvature inverses explicitly (useful for inspection / testing).
   void update_inverses(CudaContext& ctx, double identity_weight);
@@ -298,15 +286,10 @@ class GpuKfacOptimizer {
   void apply_inverse(CudaContext& ctx, const T* d_grad_in, T* d_precond_out);
 
   /// Batched inverse apply across `M` rows on GPU: `d_Z_out[i] = K_t^{-1} d_O_in[i]` (`[M, P]`).
-  void apply_inverse_batch(CudaContext& ctx,
-                           ConstDeviceMatrixView<T> d_O_in,
-                           DeviceMatrixView<T> d_Z_out);
+  void apply_inverse_batch(CudaContext& ctx, ConstDeviceMatrixView<T> d_O_in, DeviceMatrixView<T> d_Z_out);
 
   /// Exact damped forward operator `(F_KFAC + identity_weight * I) * d_vec_in -> d_fv_out` (`[P]`).
-  void apply_damped_forward(CudaContext& ctx,
-                            const T* d_vec_in,
-                            T* d_fv_out,
-                            double identity_weight) const;
+  void apply_damped_forward(CudaContext& ctx, const T* d_vec_in, T* d_fv_out, double identity_weight) const;
 
   // --- EKFAC Kronecker Eigenbasis Operations on GPU (`EK-SPRING v2` Traps A & B) ---
 
@@ -368,6 +351,8 @@ class GpuKfacOptimizer {
 
   bool eigenbases_ready() const noexcept { return eigenbases_ready_; }
   bool inverses_ready() const noexcept { return inverses_ready_; }
+  bool has_curvature() const noexcept;
+  double last_identity_weight() const noexcept { return last_identity_weight_; }
   void invalidate_eigenbases() noexcept {
     eigenbases_ready_ = false;
     inverses_ready_ = false;
@@ -392,19 +377,36 @@ class GpuKfacOptimizer {
                                  const double* h_det_inv_c);
 
   /// Uniformly rescale `SubKroneckerGpu` `(d_ema_a, d_ema_g)` of block `block_idx` by `(scale_a, scale_g)`.
-  void rescale_kron_block_scalars(CudaContext& ctx,
-                                  std::size_t block_idx,
-                                  double scale_a,
-                                  double scale_g);
+  void rescale_kron_block_scalars(CudaContext& ctx, std::size_t block_idx, double scale_a, double scale_g);
+
+  /// Copy determinant `kp` column slice into `kd` inside `Diagonal`/`ScaleShiftDiagonal` block `block_idx`
+  /// (`d_ema_diag` of shape `[rows, K * cols_per_det]`), invalidating cached inverses.
+  void copy_diag_block_det_cols(CudaContext& ctx,
+                                std::size_t block_idx,
+                                std::size_t rows,
+                                std::size_t K,
+                                std::size_t cols_per_det,
+                                std::size_t kp,
+                                std::size_t kd);
+
+  /// PSD-preserving congruent parent->child determinant clone `G' = T_{kp->kd} G T_{kp->kd}^T`
+  /// (`G[kd, j] <- G[kp, j]` for `j != kd`, `G[j, kd] <- G[j, kp]` for `j != kd`, `G[kd, kd] <- G[kp, kp]`)
+  /// across all sub-blocks of `DenseKronecker`/`RepeatedDenseKronecker`/`QmcBlockedDense` block `block_idx`.
+  void copy_kron_g_det_cols(CudaContext& ctx,
+                            std::size_t block_idx,
+                            std::size_t K,
+                            std::size_t cols_per_det,
+                            std::size_t kp,
+                            std::size_t kd);
+
+  /// Copy all Kronecker `(d_ema_a, d_ema_g)` factors and WMA weights from `src_block_idx` to `dst_block_idx`
+  /// (used for per-det `lowrank_v_kron[kd] <- lowrank_v_kron[kp]` on determinant mitosis).
+  void copy_kron_block_factors(CudaContext& ctx, std::size_t src_block_idx, std::size_t dst_block_idx);
 
   /// Download helpers for curvature factor inspection & gauge-transport unit tests.
   std::vector<double> download_block_ema_diag(CudaContext& ctx, std::size_t block_idx) const;
-  std::vector<double> download_block_ema_a(CudaContext& ctx,
-                                           std::size_t block_idx,
-                                           std::size_t sub_idx = 0) const;
-  std::vector<double> download_block_ema_g(CudaContext& ctx,
-                                           std::size_t block_idx,
-                                           std::size_t sub_idx = 0) const;
+  std::vector<double> download_block_ema_a(CudaContext& ctx, std::size_t block_idx, std::size_t sub_idx = 0) const;
+  std::vector<double> download_block_ema_g(CudaContext& ctx, std::size_t block_idx, std::size_t sub_idx = 0) const;
 
   std::int64_t step_count() const noexcept { return step_; }
   void set_step_count(std::int64_t s) noexcept { step_ = s; }
@@ -437,9 +439,9 @@ class GpuKfacOptimizer {
     std::size_t n_atoms = 0;
     std::size_t atom_j = 0;
     std::size_t n_orb = 0;
-    std::size_t packed_off = 0;   ///< Offset in packed `[P_kron]` vector/slab layout
-    std::size_t block_idx = 0;    ///< Parent block index in `states_`
-    std::size_t cal_idx = 0;      ///< Parent block index in `host_cal_blocks_`
+    std::size_t packed_off = 0;  ///< Offset in packed `[P_kron]` vector/slab layout
+    std::size_t block_idx = 0;   ///< Parent block index in `states_`
+    std::size_t cal_idx = 0;     ///< Parent block index in `host_cal_blocks_`
     double scale = 1.0;
     const T* d_eig_q_a = nullptr;
     const T* d_eig_q_g = nullptr;
@@ -481,22 +483,22 @@ class GpuKfacOptimizer {
     std::size_t d_g = 0;
     double weight_a = 0.0;
     double weight_g = 0.0;
-    DeviceBuffer<double> d_ema_a;      ///< `[d_a, d_a]` FP64 EMA
-    DeviceBuffer<double> d_ema_g;      ///< `[d_g, d_g]` FP64 EMA
-    DeviceBuffer<T> d_inv_a_scaled;    ///< `[d_a, d_a]` `s^{-1/2} * A_hat^{-1}`
-    DeviceBuffer<T> d_inv_g_scaled;    ///< `[d_g, d_g]` `s^{-1/2} * G_hat^{-1}`
-    DeviceBuffer<T> d_eig_q_a;         ///< `[d_a, d_a]` orthonormal columns
-    DeviceBuffer<T> d_eig_q_g;         ///< `[d_g, d_g]` orthonormal columns
-    DeviceBuffer<double> d_eig_s_a;    ///< `[d_a]` non-negative FP64 factor eigenvalues
-    DeviceBuffer<double> d_eig_s_g;    ///< `[d_g]` non-negative FP64 factor eigenvalues
+    DeviceBuffer<double> d_ema_a;    ///< `[d_a, d_a]` FP64 EMA
+    DeviceBuffer<double> d_ema_g;    ///< `[d_g, d_g]` FP64 EMA
+    DeviceBuffer<T> d_inv_a_scaled;  ///< `[d_a, d_a]` `s^{-1/2} * A_hat^{-1}`
+    DeviceBuffer<T> d_inv_g_scaled;  ///< `[d_g, d_g]` `s^{-1/2} * G_hat^{-1}`
+    DeviceBuffer<T> d_eig_q_a;       ///< `[d_a, d_a]` orthonormal columns
+    DeviceBuffer<T> d_eig_q_g;       ///< `[d_g, d_g]` orthonormal columns
+    DeviceBuffer<double> d_eig_s_a;  ///< `[d_a]` non-negative FP64 factor eigenvalues
+    DeviceBuffer<double> d_eig_s_g;  ///< `[d_g]` non-negative FP64 factor eigenvalues
   };
 
   struct BlockStateGpu {
     ParamBlockMeta meta;
     std::vector<SubKroneckerGpu> kron;
     double weight_diag = 0.0;
-    DeviceBuffer<double> d_ema_diag;   ///< `[meta.size]` FP64 EMA
-    DeviceBuffer<T> d_inv_diag;        ///< `[meta.size]` `1 / (s * D + id_weight)`
+    DeviceBuffer<double> d_ema_diag;  ///< `[meta.size]` FP64 EMA
+    DeviceBuffer<T> d_inv_diag;       ///< `[meta.size]` `1 / (s * D + id_weight)`
   };
 
   /// Pre-grouped Kronecker sub-blocks sharing identical `(d_a, d_g)` for batched cuBLAS GEMMs.
@@ -518,9 +520,7 @@ class GpuKfacOptimizer {
                                           const T* d_v2_in,
                                           T* d_u1_packed_out,
                                           T* d_u2_packed_out) const;
-  void lift_from_packed_eigenbasis(CudaContext& ctx,
-                                   const T* d_u_kron_packed,
-                                   T* d_v_global_out) const;
+  void lift_from_packed_eigenbasis(CudaContext& ctx, const T* d_u_kron_packed, T* d_v_global_out) const;
 
   ferminet::opt::KfacConfig cfg_;
   std::vector<ParamBlockMeta> blocks_;
@@ -562,11 +562,11 @@ class GpuKfacOptimizer {
   DeviceBuffer<BlockTileDesc> d_param_tiles_;
   DeviceBuffer<BlockTileDesc> d_cal_tiles_;
   DeviceBuffer<std::uint32_t> d_nonkron_indices_;
-  DeviceBuffer<double> d_kron_eig_means_;       ///< `[2 * num_kron]` precomputed `(n_a, n_g)`
-  mutable DeviceBuffer<double> d_kron_pi_coeffs_; ///< `[4 * num_kron]` `(scale_a, add_a, scale_g, add_g)`
-  mutable DeviceBuffer<double> d_cal_traces_;   ///< `[2 * num_cal_blocks]` `(tr_k, tr_e)`
-  mutable DeviceBuffer<double> d_cal_ratios_;   ///< `[num_cal_blocks]` trace ratios (`< 0` = fallback)
-  mutable DeviceBuffer<T*> d_batched_qa_ptrs_;  ///< Persistent pointer arrays for `cublasGemmBatched`
+  DeviceBuffer<double> d_kron_eig_means_;          ///< `[2 * num_kron]` precomputed `(n_a, n_g)`
+  mutable DeviceBuffer<double> d_kron_pi_coeffs_;  ///< `[4 * num_kron]` `(scale_a, add_a, scale_g, add_g)`
+  mutable DeviceBuffer<double> d_cal_traces_;      ///< `[2 * num_cal_blocks]` `(tr_k, tr_e)`
+  mutable DeviceBuffer<double> d_cal_ratios_;      ///< `[num_cal_blocks]` trace ratios (`< 0` = fallback)
+  mutable DeviceBuffer<T*> d_batched_qa_ptrs_;     ///< Persistent pointer arrays for `cublasGemmBatched`
   mutable DeviceBuffer<T*> d_batched_qg_ptrs_;
 };
 
@@ -578,9 +578,8 @@ class GpuKfacOptimizer {
 /// scores into `d_shard_out` (`[B, nc]` in VRAM), enabling out-of-core GPU P-SPRING when full
 /// `[B, P]` exceeds 24 GB VRAM (e.g. `B = 4096, P = 1.70M` where `4096 * 1.70M * 4 = 27.9 GB`)!
 template <typename T = float>
-using GpuScoreColumnShardFn =
-    std::function<void(CudaContext& ctx, std::size_t col_offset, std::size_t num_cols,
-                       DeviceMatrixView<T> d_shard_out)>;
+using GpuScoreColumnShardFn = std::function<
+    void(CudaContext& ctx, std::size_t col_offset, std::size_t num_cols, DeviceMatrixView<T> d_shard_out)>;
 
 /// 100% VRAM-resident GPU Preconditioned SPRING / minSR optimizer (`T = float` & `double`):
 ///   - Fused coalesced CUDA kernels for Welford walker-centering, FP64 diagonal Fisher EMA `d_D`,
@@ -595,11 +594,9 @@ using GpuScoreColumnShardFn =
 template <typename T = float>
 class GpuSpringOptimizer {
  public:
-  explicit GpuSpringOptimizer(ferminet::opt::SpringConfig cfg = {},
-                              std::vector<ParamBlockMeta> blocks = {});
+  explicit GpuSpringOptimizer(ferminet::opt::SpringConfig cfg = {}, std::vector<ParamBlockMeta> blocks = {});
 
-  GpuSpringOptimizer(const ferminet::opt::FermiNetConfig& full_cfg,
-                     std::vector<ParamBlockMeta> blocks = {});
+  GpuSpringOptimizer(const ferminet::opt::FermiNetConfig& full_cfg, std::vector<ParamBlockMeta> blocks = {});
 
   /// Initialize persistent VRAM state `(d_phi, d_diag_fisher_ema, d_wd_mask, d_anchor_params)`.
   /// `d_init_params` (`[P]` on device) is copied to `d_anchor_params` when `NullspaceAnchor` is used.
@@ -616,15 +613,14 @@ class GpuSpringOptimizer {
 
   /// In-place step from already-clipped/centered `d_eps_bar` (`[B]`, `sqrt(p_i) * (E_clip_i - E_ref)`),
   /// scalar `(loss_re, variance)` (e.g. from `GpuLossClipper<T>`), and optional `d_walker_weights` (`[B]`).
-  ferminet::opt::OptimizerStepStats step_from_centered_energy_inplace(
-      CudaContext& ctx,
-      T* d_params_inout,
-      DeviceMatrixView<T> d_O_inout,
-      const T* d_eps_bar,
-      double loss_re,
-      double variance,
-      const T* d_walker_weights = nullptr,
-      const T* d_raw_local_energy = nullptr);
+  ferminet::opt::OptimizerStepStats step_from_centered_energy_inplace(CudaContext& ctx,
+                                                                      T* d_params_inout,
+                                                                      DeviceMatrixView<T> d_O_inout,
+                                                                      const T* d_eps_bar,
+                                                                      double loss_re,
+                                                                      double variance,
+                                                                      const T* d_walker_weights = nullptr,
+                                                                      const T* d_raw_local_energy = nullptr);
 
   /// Non-destructive step preserving `d_O` (`[B, P]`): uses a scratch `[B, P]` buffer when
   /// `B * P * sizeof(T) <= max_dense_scratch_bytes` (`4 GiB` default), or automatically tiles over
@@ -673,12 +669,8 @@ class GpuSpringOptimizer {
 
   std::int64_t step_count() const noexcept { return step_; }
   void set_step_count(std::int64_t s) noexcept { step_ = s; }
-  void set_total_iterations(std::int64_t total_iters) noexcept {
-    cfg_.robust.total_iterations = total_iters;
-  }
-  void set_round2_total_iterations(std::int64_t total_iters) noexcept {
-    cfg_.round2.total_iterations = total_iters;
-  }
+  void set_total_iterations(std::int64_t total_iters) noexcept { cfg_.robust.total_iterations = total_iters; }
+  void set_round2_total_iterations(std::int64_t total_iters) noexcept { cfg_.round2.total_iterations = total_iters; }
   void reanchor_two_way_damping() noexcept {
     if (r2_state_.initialized) {
       r2_state_.v_0 = std::max(r2_state_.v_slow, 1.0e-30);
@@ -709,18 +701,16 @@ class GpuSpringOptimizer {
   T* d_anchor_params() noexcept { return d_anchor_params_.empty() ? nullptr : d_anchor_params_.data(); }
   double* d_diag_fisher_ema() noexcept { return d_diag_ema_.empty() ? nullptr : d_diag_ema_.data(); }
   double current_effective_lr() const noexcept {
-    const auto sgdr =
-        ferminet::opt::eval_sgdr_schedule(step_, cfg_.robust.total_iterations, cfg_.robust);
+    const auto sgdr = ferminet::opt::eval_sgdr_schedule(step_, cfg_.robust.total_iterations, cfg_.robust);
     return cfg_.lr.eval(step_) * cfg_.step_scale * sgdr.lr_mult;
   }
   double current_base_nc() const noexcept { return cfg_.norm_constraint; }
   double current_base_damping(double gram_trace_mean = 0.0, double variance = 0.0) const noexcept {
     auto av = adaptive_var_;
     const bool bypass_ratchet =
-        cfg_.round2.two_way_damping &&
-        (cfg_.damping.mode == ferminet::opt::DampingMode::Adaptive);
-    const double base = ferminet::opt::compute_damping(
-        cfg_.damping, step_, gram_trace_mean, variance, bypass_ratchet ? nullptr : &av);
+        cfg_.round2.two_way_damping && (cfg_.damping.mode == ferminet::opt::DampingMode::Adaptive);
+    const double base =
+        ferminet::opt::compute_damping(cfg_.damping, step_, gram_trace_mean, variance, bypass_ratchet ? nullptr : &av);
     if (cfg_.round2.two_way_damping && variance > 0.0) {
       auto r2s = r2_state_;
       return eval_two_way_damping_host(base, variance, cfg_.round2, r2s);
@@ -785,8 +775,7 @@ class GpuSpringOptimizer {
       bool need_o_prev,
       bool use_gauge,
       std::function<void(const T* d_vec_p, T* d_out_b)> multiply_o_bar_fn,
-      std::function<void(ConstDeviceMatrixView<T> d_vecs_b_x_k, DeviceMatrixView<T> d_out_p_x_k)>
-          multiply_o_tilde_T_fn,
+      std::function<void(ConstDeviceMatrixView<T> d_vecs_b_x_k, DeviceMatrixView<T> d_out_p_x_k)> multiply_o_tilde_T_fn,
       const T* d_raw_local_energy = nullptr,
       ConstDeviceMatrixView<T> d_O_tilde_opt = {},
       std::function<void(const double* d_ps_q, const double* d_ps_wshift)> recompute_ema_fn = {});
@@ -806,37 +795,37 @@ class GpuSpringOptimizer {
   std::uint64_t rng_seed_ = 0;
 
   // Persistent `[P]` state & scratch in VRAM:
-  DeviceBuffer<T> d_phi_;                  ///< `[P]` carried Kaczmarz velocity `phi_{t-1}`
-  DeviceBuffer<double> d_diag_ema_;        ///< `[P]` running FP64 diagonal Fisher EMA
-  DeviceBuffer<double> d_ema_backup_;      ///< `[P]` NaN rollback backup
-  DeviceBuffer<T> d_wd_mask_;              ///< `[P]` `{0, 1}` structural WD mask
-  DeviceBuffer<T> d_anchor_params_;        ///< `[P]` initial `theta_0` (`NullspaceAnchor`)
+  DeviceBuffer<T> d_phi_;              ///< `[P]` carried Kaczmarz velocity `phi_{t-1}`
+  DeviceBuffer<double> d_diag_ema_;    ///< `[P]` running FP64 diagonal Fisher EMA
+  DeviceBuffer<double> d_ema_backup_;  ///< `[P]` NaN rollback backup
+  DeviceBuffer<T> d_wd_mask_;          ///< `[P]` `{0, 1}` structural WD mask
+  DeviceBuffer<T> d_anchor_params_;    ///< `[P]` initial `theta_0` (`NullspaceAnchor`)
   DeviceBuffer<GpuLeafSpan> d_precond_leaves_;
 
-  DeviceBuffer<T> d_mu_;                   ///< `[P]` weighted mean score
-  DeviceBuffer<double> d_batch_diag_;      ///< `[P]` batch diagonal Fisher `m2`
-  DeviceBuffer<double> d_f_eff_;           ///< `[P]` bias-corrected Fisher
-  DeviceBuffer<T> d_D_;                    ///< `[P]` diagonal preconditioner `D_t`
-  DeviceBuffer<T> d_D_inv_sqrt_;           ///< `[P]` `D_t^{-1/2}`
-  DeviceBuffer<T> d_work_p1_;              ///< `[P]` scratch (`d_sqrt_prev` / `phi_new` / `w_wd`)
-  DeviceBuffer<T> d_work_p2_;              ///< `[P]` scratch (`m_tilde` / `vg_re` / `v_wd`)
-  DeviceBuffer<T> d_backproj_pk_;          ///< `[P, 2]` `[ot_c, ot_u]`
+  DeviceBuffer<T> d_mu_;               ///< `[P]` weighted mean score
+  DeviceBuffer<double> d_batch_diag_;  ///< `[P]` batch diagonal Fisher `m2`
+  DeviceBuffer<double> d_f_eff_;       ///< `[P]` bias-corrected Fisher
+  DeviceBuffer<T> d_D_;                ///< `[P]` diagonal preconditioner `D_t`
+  DeviceBuffer<T> d_D_inv_sqrt_;       ///< `[P]` `D_t^{-1/2}`
+  DeviceBuffer<T> d_work_p1_;          ///< `[P]` scratch (`d_sqrt_prev` / `phi_new` / `w_wd`)
+  DeviceBuffer<T> d_work_p2_;          ///< `[P]` scratch (`m_tilde` / `vg_re` / `v_wd`)
+  DeviceBuffer<T> d_backproj_pk_;      ///< `[P, 2]` `[ot_c, ot_u]`
 
   // Persistent `[B]` & `[B, B]` Gram buffers in VRAM (`B <= 4096` -> `[B, B]` FP64 is `<= 134 MB`):
-  DeviceBuffer<T> d_weights_b_;            ///< `[B]` normalized walker weights `p_i`
-  DeviceBuffer<T> d_sqrt_weights_b_;       ///< `[B]` precomputed `sqrt(p_i)` (zero `B*P` `dsqrt`!)
-  DeviceBuffer<double> d_w_ratio_b_;       ///< `[B]` precomputed `p_i / sum_{k<=i} p_k` (zero `B*P` `ddiv`!)
-  DeviceBuffer<T> d_eps_bar_b_;            ///< `[B]` centered/clipped `sqrt(p_i)*(E_clip - E_ref)`
-  DeviceBuffer<T> d_proj_bk_;              ///< `[B, 2]` `[o_prev, h_re]`
-  DeviceBuffer<T> d_dual_bk_;              ///< `[B, 2]` `[dual_c, u_re]` in `T`
-  DeviceBuffer<T> d_G_t_;                  ///< `[B, B]` `O_tilde * O_tilde^T` in `T`
-  DeviceBuffer<double> d_G_f64_;           ///< `[B, B]` exact symmetrized FP64 Gram
-  DeviceBuffer<double> d_G_chol_f64_;      ///< `[B, B]` FP64 Cholesky factor `L` (or `eigvecs`)
-  DeviceBuffer<double> d_eigvals_f64_;     ///< `[B]` FP64 fallback eigenvalues
-  DeviceBuffer<double> d_rhs_f64_;         ///< `[B, 2]` FP64 dual RHS / solution
-  DeviceBuffer<double> d_o_bar_phi_f64_;   ///< `[B]` exact FP64 `O_bar * phi`
-  DeviceBuffer<double> d_scalars_;         ///< Small reduction buffer (`<= 16` doubles)
-  DeviceBuffer<int> d_info_;               ///< cuSolver `devInfo` + pivot check flag
+  DeviceBuffer<T> d_weights_b_;           ///< `[B]` normalized walker weights `p_i`
+  DeviceBuffer<T> d_sqrt_weights_b_;      ///< `[B]` precomputed `sqrt(p_i)` (zero `B*P` `dsqrt`!)
+  DeviceBuffer<double> d_w_ratio_b_;      ///< `[B]` precomputed `p_i / sum_{k<=i} p_k` (zero `B*P` `ddiv`!)
+  DeviceBuffer<T> d_eps_bar_b_;           ///< `[B]` centered/clipped `sqrt(p_i)*(E_clip - E_ref)`
+  DeviceBuffer<T> d_proj_bk_;             ///< `[B, 2]` `[o_prev, h_re]`
+  DeviceBuffer<T> d_dual_bk_;             ///< `[B, 2]` `[dual_c, u_re]` in `T`
+  DeviceBuffer<T> d_G_t_;                 ///< `[B, B]` `O_tilde * O_tilde^T` in `T`
+  DeviceBuffer<double> d_G_f64_;          ///< `[B, B]` exact symmetrized FP64 Gram
+  DeviceBuffer<double> d_G_chol_f64_;     ///< `[B, B]` FP64 Cholesky factor `L` (or `eigvecs`)
+  DeviceBuffer<double> d_eigvals_f64_;    ///< `[B]` FP64 fallback eigenvalues
+  DeviceBuffer<double> d_rhs_f64_;        ///< `[B, 2]` FP64 dual RHS / solution
+  DeviceBuffer<double> d_o_bar_phi_f64_;  ///< `[B]` exact FP64 `O_bar * phi`
+  DeviceBuffer<double> d_scalars_;        ///< Small reduction buffer (`<= 16` doubles)
+  DeviceBuffer<int> d_info_;              ///< cuSolver `devInfo` + pivot check flag
 
   // Optional non-destructive `[B, P]` scratch (only allocated when `step(const d_O)` is called):
   DeviceBuffer<T> d_O_tilde_scratch_;
@@ -884,15 +873,14 @@ class GpuKSpringOptimizer {
 
   void init(CudaContext& ctx, std::size_t num_params, const T* d_init_params = nullptr);
 
-  ferminet::opt::OptimizerStepStats step_from_subsample(
-      CudaContext& ctx,
-      T* d_params_inout,
-      const T* d_grad_all,
-      ConstDeviceMatrixView<T> d_O_sub_r_x_p,
-      const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
-      std::size_t full_batch_walkers,
-      double loss_re = 0.0,
-      double variance = 0.0);
+  ferminet::opt::OptimizerStepStats step_from_subsample(CudaContext& ctx,
+                                                        T* d_params_inout,
+                                                        const T* d_grad_all,
+                                                        ConstDeviceMatrixView<T> d_O_sub_r_x_p,
+                                                        const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
+                                                        std::size_t full_batch_walkers,
+                                                        double loss_re = 0.0,
+                                                        double variance = 0.0);
 
   std::int64_t step_count() const noexcept { return step_; }
   void set_step_count(std::int64_t s) noexcept { step_ = s; }
@@ -931,36 +919,34 @@ class GpuKSpringOptimizer {
 /// Used by `GpuEkSpringOptimizer<T>` for zero-`[B,P]`-VRAM out-of-sample FS trust region and
 /// cross-step polarized bilinear geodesic guard!
 template <typename T = float>
-using GpuLogPsiAtParamsFn =
-    std::function<void(CudaContext& ctx, const T* d_params_eval, T* d_log_abs_out)>;
+using GpuLogPsiAtParamsFn = std::function<void(CudaContext& ctx, const T* d_params_eval, T* d_log_abs_out)>;
 
 /// Optional batched perturbed-parameter callback evaluating `log|psi|` at `num_pts` parameter
 /// vectors `d_params_list[0..num_pts-1]` -> `d_log_abs_list[0..num_pts-1]` with a single
 /// wavefunction parameter save/restore (eliminates repeated full-P D2D copies in `GpuTrainer`).
 template <typename T = float>
-using GpuLogPsiMultiParamsFn = std::function<void(
-    CudaContext& ctx, std::size_t num_pts, const T* const* d_params_list, T* const* d_log_abs_list)>;
+using GpuLogPsiMultiParamsFn =
+    std::function<void(CudaContext& ctx, std::size_t num_pts, const T* const* d_params_list, T* const* d_log_abs_list)>;
 
 /// Optional weighted reverse-mode VJP callback computing `d_grad_out = sum_b d_weights[b] * nabla log|psi(R_b)|`
 /// at current parameters `theta_t` over `geo_vjp_walkers` walkers (zero `[B, P]` allocation).
 template <typename T = float>
-using GpuWeightedGradFn =
-    std::function<void(CudaContext& ctx, const T* d_weights, T* d_grad_out)>;
+using GpuWeightedGradFn = std::function<void(CudaContext& ctx, const T* d_weights, T* d_grad_out)>;
 
 /// Optional performance hooks for `GpuEkSpringOptimizer<T>::step_from_subsample` (all optional;
 /// default-constructed struct reproduces exact standard behavior).
 template <typename T = float>
 struct EkSpringStepHooks {
   DeviceMatrixView<T> reusable_subsample_scores{};
-  const T* d_log_abs_sub0 = nullptr;        ///< Precomputed `log|psi|(theta_t)` on `r` subsample walkers
-  const T* d_log_abs_oos0 = nullptr;        ///< Precomputed `log|psi|(theta_t)` on `r_oos` disjoint OOS walkers
-  const T* d_sub_local_energy = nullptr;    ///< Optional raw local energies `[r]` for subsample PS-Clip
-  GpuLogPsiMultiParamsFn<T> oos_multi_fn{}; ///< Optional 2-pt batched OOS FD callback
-  GpuLogPsiMultiParamsFn<T> sub_multi_fn{}; ///< Optional batched subsample `log|psi|` callback
-  std::size_t geo_vjp_walkers = 0;          ///< Number of walkers `B_geo` for full-batch VJP geodesic force
-  const T* d_log_abs_geo0 = nullptr;        ///< Precomputed `log|psi|(theta_t)` on `B_geo` walkers (2-pt self FD)
-  GpuLogPsiMultiParamsFn<T> geo_vjp_multi_fn{}; ///< Batched `B_geo`-walker FD forward callback
-  GpuWeightedGradFn<T> geo_vjp_grad_fn{};       ///< `B_geo`-walker weighted VJP callback (`g_geo`)
+  const T* d_log_abs_sub0 = nullptr;             ///< Precomputed `log|psi|(theta_t)` on `r` subsample walkers
+  const T* d_log_abs_oos0 = nullptr;             ///< Precomputed `log|psi|(theta_t)` on `r_oos` disjoint OOS walkers
+  const T* d_sub_local_energy = nullptr;         ///< Optional raw local energies `[r]` for subsample PS-Clip
+  GpuLogPsiMultiParamsFn<T> oos_multi_fn{};      ///< Optional 2-pt batched OOS FD callback
+  GpuLogPsiMultiParamsFn<T> sub_multi_fn{};      ///< Optional batched subsample `log|psi|` callback
+  std::size_t geo_vjp_walkers = 0;               ///< Number of walkers `B_geo` for full-batch VJP geodesic force
+  const T* d_log_abs_geo0 = nullptr;             ///< Precomputed `log|psi|(theta_t)` on `B_geo` walkers (2-pt self FD)
+  GpuLogPsiMultiParamsFn<T> geo_vjp_multi_fn{};  ///< Batched `B_geo`-walker FD forward callback
+  GpuWeightedGradFn<T> geo_vjp_grad_fn{};        ///< `B_geo`-walker weighted VJP callback (`g_geo`)
 };
 
 /// 100% VRAM-resident Whitened Predictive-Residual `EK-SPRING v2` optimizer (`T = float` & `double`):
@@ -989,65 +975,58 @@ class GpuEkSpringOptimizer {
 
   void init(CudaContext& ctx, std::size_t num_params, const T* d_init_params = nullptr);
 
-  ferminet::opt::OptimizerStepStats step_from_subsample(
-      CudaContext& ctx,
-      T* d_params_inout,
-      const T* d_grad_all,
-      ConstDeviceMatrixView<T> d_O_sub_r_x_p,
-      const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
-      std::size_t full_batch_walkers,
-      double loss_re = 0.0,
-      double clipped_variance = 0.0,
-      bool skip_eigen_refresh = false,
-      ConstDeviceMatrixView<T> d_O_oos_r_x_p = {},
-      std::size_t oos_eval_walkers = 0,
-      const GpuLogPsiAtParamsFn<T>& oos_log_psi_fn = {},
-      const GpuLogPsiAtParamsFn<T>& sub_log_psi_fn = {});
+  ferminet::opt::OptimizerStepStats step_from_subsample(CudaContext& ctx,
+                                                        T* d_params_inout,
+                                                        const T* d_grad_all,
+                                                        ConstDeviceMatrixView<T> d_O_sub_r_x_p,
+                                                        const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
+                                                        std::size_t full_batch_walkers,
+                                                        double loss_re = 0.0,
+                                                        double clipped_variance = 0.0,
+                                                        bool skip_eigen_refresh = false,
+                                                        ConstDeviceMatrixView<T> d_O_oos_r_x_p = {},
+                                                        std::size_t oos_eval_walkers = 0,
+                                                        const GpuLogPsiAtParamsFn<T>& oos_log_psi_fn = {},
+                                                        const GpuLogPsiAtParamsFn<T>& sub_log_psi_fn = {});
 
   /// Passing the same packed, writable subsample view allows centering and whitening in place.
   /// An explicit OOS score matrix or strided inputs retain the out-of-place path.
-  ferminet::opt::OptimizerStepStats step_from_subsample(
-      CudaContext& ctx,
-      T* d_params_inout,
-      const T* d_grad_all,
-      ConstDeviceMatrixView<T> d_O_sub_r_x_p,
-      const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
-      std::size_t full_batch_walkers,
-      double loss_re,
-      double clipped_variance,
-      bool skip_eigen_refresh,
-      ConstDeviceMatrixView<T> d_O_oos_r_x_p,
-      std::size_t oos_eval_walkers,
-      const GpuLogPsiAtParamsFn<T>& oos_log_psi_fn,
-      const GpuLogPsiAtParamsFn<T>& sub_log_psi_fn,
-      DeviceMatrixView<T> reusable_subsample_scores);
+  ferminet::opt::OptimizerStepStats step_from_subsample(CudaContext& ctx,
+                                                        T* d_params_inout,
+                                                        const T* d_grad_all,
+                                                        ConstDeviceMatrixView<T> d_O_sub_r_x_p,
+                                                        const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
+                                                        std::size_t full_batch_walkers,
+                                                        double loss_re,
+                                                        double clipped_variance,
+                                                        bool skip_eigen_refresh,
+                                                        ConstDeviceMatrixView<T> d_O_oos_r_x_p,
+                                                        std::size_t oos_eval_walkers,
+                                                        const GpuLogPsiAtParamsFn<T>& oos_log_psi_fn,
+                                                        const GpuLogPsiAtParamsFn<T>& sub_log_psi_fn,
+                                                        DeviceMatrixView<T> reusable_subsample_scores);
 
   /// Full overload supporting optional trainer integration hooks (precomputed `d_log_abs_sub0`,
   /// batched perturbed-parameter `log|psi|` evaluation, and reusable subsample score buffer).
-  ferminet::opt::OptimizerStepStats step_from_subsample(
-      CudaContext& ctx,
-      T* d_params_inout,
-      const T* d_grad_all,
-      ConstDeviceMatrixView<T> d_O_sub_r_x_p,
-      const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
-      std::size_t full_batch_walkers,
-      double loss_re,
-      double clipped_variance,
-      bool skip_eigen_refresh,
-      ConstDeviceMatrixView<T> d_O_oos_r_x_p,
-      std::size_t oos_eval_walkers,
-      const GpuLogPsiAtParamsFn<T>& oos_log_psi_fn,
-      const GpuLogPsiAtParamsFn<T>& sub_log_psi_fn,
-      const EkSpringStepHooks<T>& hooks);
+  ferminet::opt::OptimizerStepStats step_from_subsample(CudaContext& ctx,
+                                                        T* d_params_inout,
+                                                        const T* d_grad_all,
+                                                        ConstDeviceMatrixView<T> d_O_sub_r_x_p,
+                                                        const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
+                                                        std::size_t full_batch_walkers,
+                                                        double loss_re,
+                                                        double clipped_variance,
+                                                        bool skip_eigen_refresh,
+                                                        ConstDeviceMatrixView<T> d_O_oos_r_x_p,
+                                                        std::size_t oos_eval_walkers,
+                                                        const GpuLogPsiAtParamsFn<T>& oos_log_psi_fn,
+                                                        const GpuLogPsiAtParamsFn<T>& sub_log_psi_fn,
+                                                        const EkSpringStepHooks<T>& hooks);
 
   std::int64_t step_count() const noexcept { return step_; }
   void set_step_count(std::int64_t s) noexcept { step_ = s; }
-  void set_total_iterations(std::int64_t total_iters) noexcept {
-    cfg_.robust.total_iterations = total_iters;
-  }
-  void set_round2_total_iterations(std::int64_t total_iters) noexcept {
-    cfg_.round2.total_iterations = total_iters;
-  }
+  void set_total_iterations(std::int64_t total_iters) noexcept { cfg_.robust.total_iterations = total_iters; }
+  void set_round2_total_iterations(std::int64_t total_iters) noexcept { cfg_.round2.total_iterations = total_iters; }
   void flush_history() noexcept {
     hist_head_ = 0;
     hist_count_ = 0;
@@ -1062,9 +1041,7 @@ class GpuEkSpringOptimizer {
   }
   /// Full fresh `#R3` re-anchor (e.g. upon exiting deformed-V_ee `ESCAPE` into exact-H `DESCENT`):
   /// clears stale deformed-V_ee variance EMAs, `cos_ema`, and `nc_dyn` so exact-H warmup starts clean.
-  void reset_two_way_damping_anchor() noexcept {
-    r2_state_ = ferminet::opt::Round2AdaptiveState{};
-  }
+  void reset_two_way_damping_anchor() noexcept { r2_state_ = ferminet::opt::Round2AdaptiveState{}; }
   const ferminet::opt::Round2AdaptiveState& round2_state() const noexcept { return r2_state_; }
   void set_round2_state(const ferminet::opt::Round2AdaptiveState& st) noexcept { r2_state_ = st; }
 
@@ -1147,12 +1124,10 @@ class GpuEkSpringOptimizer {
   }
   const LifecycleOverrides& lifecycle_overrides() const noexcept { return lc_ov_; }
   void set_lifecycle_overrides_struct(const LifecycleOverrides& ov) noexcept {
-    set_lifecycle_overrides(ov.active, ov.use_history, ov.history_len, ov.alpha_eff,
-                            ov.gauge_weight, ov.use_ps_clip, ov.use_two_way_damping,
-                            ov.hold_rprog_unity, ov.damping_min, ov.use_snr_tr, ov.nc_min,
-                            ov.nc_max, ov.in_polish, ov.polish_progress, ov.damping_max,
-                            ov.history_gamma, ov.history_sigma_fs, ov.ps_clip_c_o,
-                            ov.ps_clip_c_e, ov.lr_mult);
+    set_lifecycle_overrides(ov.active, ov.use_history, ov.history_len, ov.alpha_eff, ov.gauge_weight, ov.use_ps_clip,
+                            ov.use_two_way_damping, ov.hold_rprog_unity, ov.damping_min, ov.use_snr_tr, ov.nc_min,
+                            ov.nc_max, ov.in_polish, ov.polish_progress, ov.damping_max, ov.history_gamma,
+                            ov.history_sigma_fs, ov.ps_clip_c_o, ov.ps_clip_c_e, ov.lr_mult);
   }
   void set_rng_seed(std::uint64_t seed) noexcept { rng_seed_ = seed; }
   std::size_t num_params() const noexcept { return num_params_; }
@@ -1169,6 +1144,14 @@ class GpuEkSpringOptimizer {
   T* d_velocity() noexcept { return d_velocity_.data(); }
   T* d_anchor_params() noexcept { return d_anchor_params_.empty() ? nullptr : d_anchor_params_.data(); }
   double* d_ekfac_diag_ema() noexcept { return d_ekfac_diag_ema_.empty() ? nullptr : d_ekfac_diag_ema_.data(); }
+  const double* d_kfac_diag_ptr() const noexcept { return d_kfac_diag_.empty() ? nullptr : d_kfac_diag_.data(); }
+  std::int64_t ekfac_step_count() const noexcept { return ekfac_step_; }
+
+  /// Synchronously refresh Kronecker eigenbases & `d_kfac_diag_`, flush whitened ring/history, and
+  /// bias-aware reset `d_ekfac_diag_ema_` on ONLY `affected_block_indices` (`(1 - beta_ek^ekfac_step_) * d_kfac_diag_`
+  /// when `ekfac_step_ > 0`, `0.0` when `ekfac_step_ == 0`), preserving unaffected blocks.
+  void refresh_eigenbases_and_reset_kron_blocks(CudaContext& ctx,
+                                                const std::vector<std::size_t>& affected_block_indices);
 
   /// Frozen-parameter curvature EMA warmup (updates Kronecker stats & optionally refreshes eigenbases
   /// without touching parameters or advancing `step_`).
@@ -1177,27 +1160,24 @@ class GpuEkSpringOptimizer {
                         bool refresh_eigenbases);
 
   /// Frozen-parameter curvature EMA warmup directly from raw subsample scores (`CK-EKFAC` mode).
-  void warmup_curvature_from_scores(CudaContext& ctx,
-                                    ConstDeviceMatrixView<T> d_O_sub_r_x_p,
-                                    bool refresh_eigenbases);
+  void warmup_curvature_from_scores(CudaContext& ctx, ConstDeviceMatrixView<T> d_O_sub_r_x_p, bool refresh_eigenbases);
 
   /// Universal Progressive Fubini-Study-Matched `Adam-EK-SPRING` step (`optim.optimizer = "adam_ekspring"`):
   /// automatically blends from exact EK-SPRING v2 Kaczmarz natural gradient in early high-SNR descent
   /// (`w_t -> 0`) to scale-invariant, FS-radius-matched Adam-EK-SPRING in mid/late plateaus (`w_t -> 1`).
-  ferminet::opt::OptimizerStepStats step_progressive_adam(
-      CudaContext& ctx,
-      T* d_params_inout,
-      const T* d_grad_all,
-      ConstDeviceMatrixView<T> d_O_sub_r_x_p,
-      const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
-      std::size_t full_batch_walkers,
-      double loss_re,
-      double clipped_variance,
-      const ferminet::opt::AdamEkSpringConfig& adam_cfg,
-      bool skip_eigen_refresh = false,
-      std::size_t oos_eval_walkers = 0,
-      const GpuLogPsiAtParamsFn<T>& oos_log_psi_fn = {},
-      const EkSpringStepHooks<T>& hooks = {});
+  ferminet::opt::OptimizerStepStats step_progressive_adam(CudaContext& ctx,
+                                                          T* d_params_inout,
+                                                          const T* d_grad_all,
+                                                          ConstDeviceMatrixView<T> d_O_sub_r_x_p,
+                                                          const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
+                                                          std::size_t full_batch_walkers,
+                                                          double loss_re,
+                                                          double clipped_variance,
+                                                          const ferminet::opt::AdamEkSpringConfig& adam_cfg,
+                                                          bool skip_eigen_refresh = false,
+                                                          std::size_t oos_eval_walkers = 0,
+                                                          const GpuLogPsiAtParamsFn<T>& oos_log_psi_fn = {},
+                                                          const EkSpringStepHooks<T>& hooks = {});
 
   void reset_progressive_adam(CudaContext& ctx);
   void upload_progressive_adam_state(CudaContext& ctx, const ferminet::opt::AdamEkSpringState& st);
@@ -1216,8 +1196,7 @@ class GpuEkSpringOptimizer {
   }
   const T* d_velocity_ptr() const noexcept { return d_velocity_.data(); }
   double current_effective_lr() const noexcept {
-    const auto sgdr =
-        ferminet::opt::eval_sgdr_schedule(step_, cfg_.robust.total_iterations, cfg_.robust);
+    const auto sgdr = ferminet::opt::eval_sgdr_schedule(step_, cfg_.robust.total_iterations, cfg_.robust);
     double eff = cfg_.lr.eval(step_) * cfg_.step_scale * sgdr.lr_mult;
     if (lc_ov_.active) {
       eff *= lc_ov_.lr_mult;
@@ -1262,10 +1241,9 @@ class GpuEkSpringOptimizer {
   double current_base_damping(double clipped_variance = 0.0) const noexcept {
     auto av = adaptive_var_;
     const bool two_way = lc_ov_.active ? lc_ov_.use_two_way_damping : cfg_.round2.two_way_damping;
-    const bool bypass_ratchet =
-        two_way && (cfg_.damping.mode == ferminet::opt::DampingMode::Adaptive);
-    const double base = ferminet::opt::compute_damping(
-        cfg_.damping, step_, 0.0, clipped_variance, bypass_ratchet ? nullptr : &av);
+    const bool bypass_ratchet = two_way && (cfg_.damping.mode == ferminet::opt::DampingMode::Adaptive);
+    const double base =
+        ferminet::opt::compute_damping(cfg_.damping, step_, 0.0, clipped_variance, bypass_ratchet ? nullptr : &av);
     if (two_way && clipped_variance > 0.0) {
       ferminet::opt::Round2OptConfig r2_eff = cfg_.round2;
       if (lc_ov_.active) {
@@ -1274,8 +1252,7 @@ class GpuEkSpringOptimizer {
         r2_eff.damping_max = lc_ov_.damping_max;
       }
       auto r2s = r2_state_;
-      return eval_two_way_damping_host(
-          base, clipped_variance, r2_eff, r2s, lc_ov_.active && lc_ov_.hold_rprog_unity);
+      return eval_two_way_damping_host(base, clipped_variance, r2_eff, r2s, lc_ov_.active && lc_ov_.hold_rprog_unity);
     }
     return base;
   }
@@ -1338,9 +1315,9 @@ class GpuEkSpringOptimizer {
 
   // Multi-step whitened geodesic ring buffer (BF16 `__nv_bfloat16` bits for `T=float`, FP64 for `T=double`):
   using RingElemT = std::conditional_t<std::is_same_v<T, float>, std::uint16_t, double>;
-  DeviceBuffer<RingElemT> d_ring_A_;          ///< `[K * r, ring_ld_]` row-major contiguous ring
-  DeviceBuffer<double> d_ring_G_raw_;         ///< `[K * r, K * r]` persistent raw FP64 Gram
-  DeviceBuffer<double> d_ring_m_diag_ref_;    ///< `[P]` FP64 baseline `m_diag` snapshot at ring flush/init
+  DeviceBuffer<RingElemT> d_ring_A_;        ///< `[K * r, ring_ld_]` row-major contiguous ring
+  DeviceBuffer<double> d_ring_G_raw_;       ///< `[K * r, K * r]` persistent raw FP64 Gram
+  DeviceBuffer<double> d_ring_m_diag_ref_;  ///< `[P]` FP64 baseline `m_diag` snapshot at ring flush/init
   bool ring_m_diag_ref_valid_ = false;
   std::size_t ring_len_ = 0;
   std::size_t ring_next_slot_ = 0;
@@ -1415,10 +1392,12 @@ inline bool robust_clip_center_scale_f2_host(const std::vector<T>& h_f2,
   fin.reserve(n);
   for (std::size_t i = 0; i < n; ++i) {
     const double v = static_cast<double>(h_f2[i]);
-    if (std::isfinite(v)) fin.push_back(v);
+    if (std::isfinite(v))
+      fin.push_back(v);
   }
   const std::size_t m = fin.size();
-  if (m < 2) return false;
+  if (m < 2)
+    return false;
 
   const bool do_clip = std::isfinite(clip_mad_mult) && (clip_mad_mult > 0.0);
   double lo = -1.0e300;
@@ -1465,9 +1444,11 @@ inline bool robust_clip_center_scale_f2_host(const std::vector<T>& h_f2,
       sum += do_clip ? std::clamp(v, lo, hi) : v;
     }
   }
-  if (!std::isfinite(sum)) return false;
+  if (!std::isfinite(sum))
+    return false;
   const double mean = sum / static_cast<double>(m);
-  if (!std::isfinite(mean)) return false;
+  if (!std::isfinite(mean))
+    return false;
   const double inv_m = 1.0 / static_cast<double>(m);
   for (std::size_t i = 0; i < n; ++i) {
     const double v = static_cast<double>(h_f2[i]);

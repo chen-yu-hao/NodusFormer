@@ -4,8 +4,10 @@
 //   3. `GpuBasisAnchoredEvaluator` (`+220` log-shift invariance, CPU vs GPU loss & custom-JVP gradient parity, `<S^2>`)
 //   4. `GpuSymmetryProjectedWavefunction` vs CPU `SymmetryProjectedWavefunction` (primal, Forward-Laplacian Jet, VJP)
 //   5. `GpuMaxMinEvaluator` vs CPU `MaxMinLossEvaluator` + `MaxMinAnchorOptimizer` on `St(P, k)`
-//   6. Multi-State GPU `NES-VMC` (`GpuTotalAnsatzWavefunction` + `eval_multistate_local_energy_cuda`) & `GpuEnergyOverlapEvaluator`
-//   7. End-to-End `CudaTrainerRunner` He `1s2p ^1P` excited-state VMC + Stage-3 `fp32 -> fp64` Guiding/Rydberg/`<S^2>` diagnostics
+//   6. Multi-State GPU `NES-VMC` (`GpuTotalAnsatzWavefunction` + `eval_multistate_local_energy_cuda`) &
+//   `GpuEnergyOverlapEvaluator`
+//   7. End-to-End `CudaTrainerRunner` He `1s2p ^1P` excited-state VMC + Stage-3 `fp32 -> fp64` Guiding/Rydberg/`<S^2>`
+//   diagnostics
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -32,14 +34,14 @@ namespace {
 
 int g_fail = 0;
 
-#define CHECK(cond, ...)                                                           \
-  do {                                                                             \
-    if (!(cond)) {                                                                 \
-      std::fprintf(stderr, "  [FAIL] %s:%d: %s | ", __FILE__, __LINE__, #cond);    \
-      std::fprintf(stderr, __VA_ARGS__);                                           \
-      std::fprintf(stderr, "\n");                                                  \
-      ++g_fail;                                                                    \
-    }                                                                              \
+#define CHECK(cond, ...)                                                        \
+  do {                                                                          \
+    if (!(cond)) {                                                              \
+      std::fprintf(stderr, "  [FAIL] %s:%d: %s | ", __FILE__, __LINE__, #cond); \
+      std::fprintf(stderr, __VA_ARGS__);                                        \
+      std::fprintf(stderr, "\n");                                               \
+      ++g_fail;                                                                 \
+    }                                                                           \
   } while (0)
 
 SystemSpec make_he_singlet() {
@@ -55,8 +57,7 @@ SystemSpec make_he_singlet() {
 ///   AO 1: diffuse `1s'` (`alpha = 0.25`),
 ///   AO 2..4: diffuse Rydberg `2p` (`p_x, p_y, p_z`, `alpha = 0.125`, `AO 4 = p_z` in PySCF spherical `[+1,-1,0]`),
 ///   AO 5..9: polarization `3d` (`alpha = 0.30`).
-std::pair<std::shared_ptr<vmc::BasisAnchorWavefunction>,
-          std::shared_ptr<vmc::BasisAnchorWavefunction>>
+std::pair<std::shared_ptr<vmc::BasisAnchorWavefunction>, std::shared_ptr<vmc::BasisAnchorWavefunction>>
 make_he_ground_and_1p_refs(const SystemSpec& sys) {
   std::vector<vmc::BasisShellSpec> shells = {
       vmc::BasisShellSpec::single_primitive(0, 0, 1.80),
@@ -67,19 +68,19 @@ make_he_ground_and_1p_refs(const SystemSpec& sys) {
   const vmc::AOBasisParams ao = vmc::build_ao_params(sys, shells, /*is_cart=*/false);
   // Identity MO matrix (`nao == 10`: 0=1s, 1=2s, 2=px, 3=py, 4=pz, 5..9=d)
   core::Tensor<double> mo({ao.nao, ao.nao}, true);
-  for (std::size_t i = 0; i < ao.nao; ++i) mo(i, i) = 1.0;
+  for (std::size_t i = 0; i < ao.nao; ++i)
+    mo(i, i) = 1.0;
   // Mix slight `d_z^2` polarization into orbital 4 (`2p_z`) so `l = 2` spherical harmonics are exercised too:
   mo(7, 4) = 0.05;
 
   // Ground `1s^2` + correlation `2s^2` (2-det singlet)
-  const auto det_gs = vmc::canonicalize_determinants(
-      {0.98, -0.15}, {{0}, {1}}, {{0}, {1}}, 1, 1);
+  const auto det_gs = vmc::canonicalize_determinants({0.98, -0.15}, {{0}, {1}}, {{0}, {1}}, 1, 1);
   auto ref_gs = std::make_shared<vmc::BasisAnchorWavefunction>(
       sys, vmc::build_ref_params(ao, mo.matrix_view(), mo.matrix_view(), det_gs));
 
   // Open-shell singlet `1s 2p_z ^1P`: `(|1s alpha, 2p_z beta> + |2p_z alpha, 1s beta>) / sqrt(2)`
-  const auto det_1p = vmc::canonicalize_determinants(
-      {1.0 / std::sqrt(2.0), 1.0 / std::sqrt(2.0)}, {{0}, {4}}, {{4}, {0}}, 1, 1);
+  const auto det_1p =
+      vmc::canonicalize_determinants({1.0 / std::sqrt(2.0), 1.0 / std::sqrt(2.0)}, {{0}, {4}}, {{4}, {0}}, 1, 1);
   auto ref_1p = std::make_shared<vmc::BasisAnchorWavefunction>(
       sys, vmc::build_ref_params(ao, mo.matrix_view(), mo.matrix_view(), det_1p));
 
@@ -127,21 +128,22 @@ void test_gpu_ref_wavefunction_and_cache(cuda::CudaContext& ctx) {
     double max_la_err = 0.0;
     int sign_mismatches = 0;
     for (std::size_t b = 0; b < B; ++b) {
-      if (gs[b] != cpu_s[b]) ++sign_mismatches;
+      if (gs[b] != cpu_s[b])
+        ++sign_mismatches;
       max_la_err = std::max(max_la_err, std::abs(gla[b] - cpu_la[b]));
       CHECK(std::isfinite(gta[b]) && std::isfinite(gtb[b]), "dominant det orbital finite");
     }
-    std::printf("  FP64 max |ln|Phi|_gpu - ln|Phi|_cpu| = %.3e (sign mismatches = %d)\n",
-                max_la_err, sign_mismatches);
-    CHECK(sign_mismatches == 0 && max_la_err < 1.0e-12,
-          "GpuRefWavefunction<double> mismatch: err=%.3e, signs=%d", max_la_err, sign_mismatches);
+    std::printf("  FP64 max |ln|Phi|_gpu - ln|Phi|_cpu| = %.3e (sign mismatches = %d)\n", max_la_err, sign_mismatches);
+    CHECK(sign_mismatches == 0 && max_la_err < 1.0e-12, "GpuRefWavefunction<double> mismatch: err=%.3e, signs=%d",
+          max_la_err, sign_mismatches);
   }
 
   // FP32 check (< 1e-5) + GPU harmonic-scale anchor cache sampling
   {
     cuda::GpuRefWavefunction<float> gref32(sys, ref_1p->ref_params());
     std::vector<float> wf32(B * D);
-    for (std::size_t i = 0; i < B * D; ++i) wf32[i] = static_cast<float>(walkers.data()[i]);
+    for (std::size_t i = 0; i < B * D; ++i)
+      wf32[i] = static_cast<float>(walkers.data()[i]);
     cuda::DeviceBuffer<float> d_R(B * D), d_s(B), d_la(B);
     d_R.upload(wf32.data(), B * D, ctx.stream());
     gref32.eval_log_psi_batch(ctx, B, d_R.data(), d_s.data(), d_la.data());
@@ -157,8 +159,8 @@ void test_gpu_ref_wavefunction_and_cache(cuda::CudaContext& ctx) {
     }
     CHECK(max_la_err < 1.0e-5, "GpuRefWavefunction<float> err=%.3e", max_la_err);
 
-    const auto gcache = cuda::sample_gpu_anchor_cache<float>(
-        ctx, sys, gref32.make_log_psi_fn(), 256, 777ULL, 64, 100, 4, 0.4, true, "test_cache");
+    const auto gcache = cuda::sample_gpu_anchor_cache<float>(ctx, sys, gref32.make_log_psi_fn(), 256, 777ULL, 64, 100,
+                                                             4, 0.4, true, "test_cache");
     std::printf("  GPU AnchorCache n=%zu, acceptance_rate=%.3f\n", gcache.n_cache, gcache.acceptance_rate);
     CHECK(gcache.n_cache == 256 && gcache.acceptance_rate > 0.15 && gcache.acceptance_rate < 0.90,
           "GPU anchor cache acceptance rate out of range: %.3f", gcache.acceptance_rate);
@@ -201,15 +203,42 @@ void test_gpu_two_stage_pretraining(cuda::CudaContext& ctx) {
   gpsi.download_params(ctx, th.data());
   CHECK(th[jas_off] >= 0.999e-2, "Jastrow alpha clamped >= 1e-2 (got %.4e)", th[jas_off]);
 
-  const auto cache = cuda::sample_gpu_anchor_cache<float>(
-      ctx, sys, gref.make_log_psi_fn(), 256, 303ULL, 64, 100, 4, 0.4, true);
-  const double mse = cuda::pretrain_orbitals_from_ref_cuda<float>(
-      ctx, gpsi, gref, cache, 304ULL, 60, 128, 2.0e-3, 10.0);
-  const double fid = cuda::pretrain_to_reference_wf_cuda<float>(
-      ctx, gpsi, cache, 305ULL, 200, 128, 2.0e-3, 10.0);
+  const auto cache =
+      cuda::sample_gpu_anchor_cache<float>(ctx, sys, gref.make_log_psi_fn(), 256, 303ULL, 64, 100, 4, 0.4, true);
+  const double mse =
+      cuda::pretrain_orbitals_from_ref_cuda<float>(ctx, gpsi, gref, cache, 304ULL, 60, 128, 2.0e-3, 10.0);
+  const double fid = cuda::pretrain_to_reference_wf_cuda<float>(ctx, gpsi, cache, 305ULL, 200, 128, 2.0e-3, 10.0);
   std::printf("  Stage-1a MSE = %.4e | Stage-1b Cauchy-Schwarz fidelity = %.5f\n", mse, fid);
-  CHECK(std::isfinite(mse) && std::isfinite(fid) && fid > 0.85,
-        "Two-stage GPU pretraining fidelity too low: %.5f", fid);
+  CHECK(std::isfinite(mse) && std::isfinite(fid) && fid > 0.85, "Two-stage GPU pretraining fidelity too low: %.5f",
+        fid);
+
+  // Verify exact `z == 0.0` tie branch (`z <= 0.0`) in `pretrain_ref_wf_pass3_kernel`
+  {
+    const std::size_t D = sys.coord_dim();
+    cuda::GpuAnchorCache<float> tie_cache;
+    tie_cache.n_cache = 2;
+    tie_cache.coord_dim = D;
+    tie_cache.d_positions.resize(2 * D);
+    tie_cache.d_signs.resize(2);
+    tie_cache.d_log_abs_phi.resize(2);
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(tie_cache.d_positions.data(), cache.d_positions.data(), 2 * D * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, ctx.stream()));
+    cuda::DeviceBuffer<float> d_s_tmp(2), d_la_tmp(2);
+    gpsi.eval_log_psi_batch(ctx, 2, tie_cache.d_positions.data(), d_s_tmp.data(), d_la_tmp.data());
+    std::vector<float> h_s_tmp(2), h_la_tmp(2);
+    d_s_tmp.download(h_s_tmp.data(), 2, ctx.stream());
+    d_la_tmp.download(h_la_tmp.data(), 2, ctx.stream());
+    ctx.synchronize();
+    h_la_tmp[1] += 2.0f;  // walker 0 has max diff (`z == 0.0`), walker 1 has `z == -2.0`
+    tie_cache.d_signs.upload(h_s_tmp.data(), 2, ctx.stream());
+    tie_cache.d_log_abs_phi.upload(h_la_tmp.data(), 2, ctx.stream());
+    ctx.synchronize();
+    const double tie_fid =
+        cuda::pretrain_to_reference_wf_cuda<float>(ctx, gpsi, tie_cache, 405ULL, 10, 2, 2.0e-3, 10.0);
+    std::printf("  Stage-1b z==0.0 tie check fidelity = %.5f\n", tie_fid);
+    CHECK(std::isfinite(tie_fid) && tie_fid > 0.65, "Stage-1b exact z==0.0 tie fidelity failed to improve: %.5f",
+          tie_fid);
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -253,8 +282,8 @@ void test_gpu_basis_anchored_and_symmetry_parity(cuda::CudaContext& ctx) {
   d_R.upload(walkers.data(), B * D, ctx.stream());
 
   // Build identical offline cache (`m = 64` so `anchor_batch_size = 64` uses full cache deterministically)
-  const vmc::AnchorCache host_cache = vmc::sample_anchor_cache(
-      sys, ref_gs->ref_params(), 64, 888ULL, "mcmc", 32, 80, 4, 0.4);
+  const vmc::AnchorCache host_cache =
+      vmc::sample_anchor_cache(sys, ref_gs->ref_params(), 64, 888ULL, "mcmc", 32, 80, 4, 0.4);
   auto gref_gs = std::make_shared<cuda::GpuRefWavefunction<double>>(sys, ref_gs->ref_params());
   auto gpu_cache = cuda::GpuAnchorCache<double>::from_host(ctx, host_cache);
 
@@ -300,10 +329,10 @@ void test_gpu_basis_anchored_and_symmetry_parity(cuda::CudaContext& ctx) {
 
   cuda::DeviceBuffer<double> d_g0(P), d_g220(P);
   cuda::DeviceKfacStats<double> kstats(gpu_wf.param_blocks());
-  const auto g_aux0 = gpu_eval.evaluate(ctx, gpu_wf, gpu_ham, B, d_R.data(), 1234ULL, 0ULL,
-                                        nullptr, d_g0.data(), &kstats);
-  const auto g_aux220 = gpu_eval.evaluate(ctx, gpu_wf_sh, gpu_ham, B, d_R.data(), 1234ULL, 0ULL,
-                                          nullptr, d_g220.data(), nullptr);
+  const auto g_aux0 =
+      gpu_eval.evaluate(ctx, gpu_wf, gpu_ham, B, d_R.data(), 1234ULL, 0ULL, nullptr, d_g0.data(), &kstats);
+  const auto g_aux220 =
+      gpu_eval.evaluate(ctx, gpu_wf_sh, gpu_ham, B, d_R.data(), 1234ULL, 0ULL, nullptr, d_g220.data(), nullptr);
 
   std::vector<double> h_g0(P), h_g220(P);
   d_g0.download(h_g0.data(), P, ctx.stream());
@@ -317,10 +346,8 @@ void test_gpu_basis_anchored_and_symmetry_parity(cuda::CudaContext& ctx) {
     max_grad_diff_220 = std::max(max_grad_diff_220, std::abs(h_g0[i] - h_g220[i]));
   }
   std::printf("  CPU vs GPU: |dE|=%.2e |dPen|=%.2e |dSymm|=%.2e max|dGrad|=%.2e | +220 shift max|dGrad|=%.2e\n",
-              std::abs(g_aux0.energy - cpu_aux.energy),
-              std::abs(g_aux0.penalty_loss - cpu_aux.penalty_loss),
-              std::abs(g_aux0.symm_loss - cpu_aux.symm_loss),
-              max_grad_diff_cpu, max_grad_diff_220);
+              std::abs(g_aux0.energy - cpu_aux.energy), std::abs(g_aux0.penalty_loss - cpu_aux.penalty_loss),
+              std::abs(g_aux0.symm_loss - cpu_aux.symm_loss), max_grad_diff_cpu, max_grad_diff_220);
 
   CHECK(std::abs(g_aux0.energy - cpu_aux.energy) < 1.0e-10, "CPU vs GPU energy parity");
   CHECK(std::abs(g_aux0.penalty_loss - cpu_aux.penalty_loss) < 1.0e-10, "CPU vs GPU anchor penalty parity");
@@ -396,15 +423,18 @@ void test_gpu_symmetry_projector(cuda::CudaContext& ctx) {
     const auto cj = cpu_proj.eval_jet(rb, gr, nullptr, arena);
     max_la = std::max(max_la, std::abs(gla[b] - cj.psi.log_abs));
     max_lp = std::max(max_lp, std::abs(glap[b] - cj.lap_log_abs));
-    for (std::size_t d = 0; d < D; ++d) max_gr = std::max(max_gr, std::abs(ggrad[b * D + d] - gr[d]));
+    for (std::size_t d = 0; d < D; ++d)
+      max_gr = std::max(max_gr, std::abs(ggrad[b * D + d] - gr[d]));
 
     cpu_proj.eval_param_grad(rb, cpg_b.data(), nullptr, arena);
-    for (std::size_t p = 0; p < P; ++p) cpg_sum[p] += w_unif[b] * cpg_b[p];
+    for (std::size_t p = 0; p < P; ++p)
+      cpg_sum[p] += w_unif[b] * cpg_b[p];
   }
   double max_pg = 0.0;
-  for (std::size_t p = 0; p < P; ++p) max_pg = std::max(max_pg, std::abs(gpg[p] - cpg_sum[p]));
-  std::printf("  SymmetryProjector max errors: log|psi|=%.2e, grad_r=%.2e, lap_r=%.2e, param_grad=%.2e\n",
-              max_la, max_gr, max_lp, max_pg);
+  for (std::size_t p = 0; p < P; ++p)
+    max_pg = std::max(max_pg, std::abs(gpg[p] - cpg_sum[p]));
+  std::printf("  SymmetryProjector max errors: log|psi|=%.2e, grad_r=%.2e, lap_r=%.2e, param_grad=%.2e\n", max_la,
+              max_gr, max_lp, max_pg);
   CHECK(max_la < 1.0e-11 && max_gr < 1.0e-10 && max_lp < 5.0e-8 && max_pg < 1.0e-10,
         "GpuSymmetryProjectedWavefunction parity failed");
 }
@@ -449,19 +479,17 @@ void test_gpu_maxmin_evaluator(cuda::CudaContext& ctx) {
   mcfg.clip_local_energy = 5.0;
   mcfg.clip_overlap = 5.0;
 
-  vmc::MaxMinLossEvaluator cpu_mm(
-      [&](core::ConstMatrixView R, core::PCG64& r, core::Arena& a) {
-        return cpu_ham.eval_walker(*cpu_wf, R, r, a).total_re;
-      },
-      sub, {8.0}, mcfg);
+  vmc::MaxMinLossEvaluator cpu_mm([&](core::ConstMatrixView R, core::PCG64& r,
+                                      core::Arena& a) { return cpu_ham.eval_walker(*cpu_wf, R, r, a).total_re; },
+                                  sub, {8.0}, mcfg);
 
   auto g0 = std::make_shared<cuda::GpuRefWavefunction<double>>(sys, ref_gs->ref_params());
   auto g1 = std::make_shared<cuda::GpuRefWavefunction<double>>(sys, ref_1p->ref_params());
   std::vector<cuda::GpuAnchorSpec<double>> grefs;
-  grefs.push_back(cuda::GpuAnchorSpec<double>::from_ref_wf(
-      ctx, g0, 8.0, cuda::GpuAnchorCache<double>::from_host(ctx, c0)));
-  grefs.push_back(cuda::GpuAnchorSpec<double>::from_ref_wf(
-      ctx, g1, 8.0, cuda::GpuAnchorCache<double>::from_host(ctx, c1)));
+  grefs.push_back(
+      cuda::GpuAnchorSpec<double>::from_ref_wf(ctx, g0, 8.0, cuda::GpuAnchorCache<double>::from_host(ctx, c0)));
+  grefs.push_back(
+      cuda::GpuAnchorSpec<double>::from_ref_wf(ctx, g1, 8.0, cuda::GpuAnchorCache<double>::from_host(ctx, c1)));
   cuda::GpuMaxMinEvaluator<double> gpu_mm(std::move(grefs), {8.0}, mcfg);
 
   core::Tensor<double> U({2, 1}, false);
@@ -471,16 +499,16 @@ void test_gpu_maxmin_evaluator(cuda::CudaContext& ctx) {
   std::vector<double> cg(P, 0.0), gg(P, 0.0);
   cuda::DeviceBuffer<double> d_gg(P);
   const auto c_aux = cpu_mm.evaluate(*cpu_wf, walkers.matrix_view(), U.matrix_view(), 55ULL, 0ULL, cg.data());
-  const auto g_aux = gpu_mm.evaluate(ctx, gpu_wf, gpu_ham, B, d_R.data(), U.matrix_view(), 55ULL, 0ULL,
-                                     nullptr, d_gg.data());
+  const auto g_aux =
+      gpu_mm.evaluate(ctx, gpu_wf, gpu_ham, B, d_R.data(), U.matrix_view(), 55ULL, 0ULL, nullptr, d_gg.data());
   d_gg.download(gg.data(), P, ctx.stream());
   ctx.synchronize();
 
   double max_g = 0.0;
-  for (std::size_t i = 0; i < P; ++i) max_g = std::max(max_g, std::abs(cg[i] - gg[i]));
+  for (std::size_t i = 0; i < P; ++i)
+    max_g = std::max(max_g, std::abs(cg[i] - gg[i]));
   CHECK(std::abs(c_aux.loss - g_aux.loss) < 1.0e-10 && max_g < 1.0e-9,
-        "GpuMaxMinEvaluator CPU vs GPU parity (dLoss=%.2e, dGrad=%.2e)",
-        std::abs(c_aux.loss - g_aux.loss), max_g);
+        "GpuMaxMinEvaluator CPU vs GPU parity (dLoss=%.2e, dGrad=%.2e)", std::abs(c_aux.loss - g_aux.loss), max_g);
 }
 
 // -----------------------------------------------------------------------------
@@ -519,8 +547,8 @@ void test_gpu_multistate_nes_and_overlap(cuda::CudaContext& ctx) {
 
   // 6a. `GpuTotalAnsatzWavefunction::eval_jet_batch` + `eval_multistate_local_energy_cuda`
   gpu_tot.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_la.data(), d_g.data(), d_lap.data());
-  const auto g_ms = cuda::eval_multistate_local_energy_cuda<double>(
-      ctx, *gpu_base, gpu_ham, B, d_R.data(), 99ULL, 0ULL, d_tr.data());
+  const auto g_ms =
+      cuda::eval_multistate_local_energy_cuda<double>(ctx, *gpu_base, gpu_ham, B, d_R.data(), 99ULL, 0ULL, d_tr.data());
 
   std::vector<double> gla(B), glap(B), gtr(B);
   d_la.download(gla.data(), B, ctx.stream());
@@ -543,8 +571,7 @@ void test_gpu_multistate_nes_and_overlap(cuda::CudaContext& ctx) {
     cpu_ham.eval_walker_multistate(*cpu_base, xb, r_dummy, arena, mres);
     max_tr = std::max(max_tr, std::abs(gtr[b] - mres.trace_re));
   }
-  std::printf("  NES-VMC max errors: log|Psi_det|=%.2e, lap=%.2e, Tr(Psi^{-1} H Psi)=%.2e\n",
-              max_la, max_lp, max_tr);
+  std::printf("  NES-VMC max errors: log|Psi_det|=%.2e, lap=%.2e, Tr(Psi^{-1} H Psi)=%.2e\n", max_la, max_lp, max_tr);
   CHECK(max_la < 1.0e-10 && max_lp < 1.0e-8 && max_tr < 1.0e-9 && g_ms.state_energies.size() == 2,
         "NES-VMC multi-state parity failed");
 
@@ -564,16 +591,15 @@ void test_gpu_multistate_nes_and_overlap(cuda::CudaContext& ctx) {
   std::vector<double> cog(P, 0.0), gog(P, 0.0);
   cuda::DeviceBuffer<double> d_gog(P);
   const auto c_ov = cpu_ov.evaluate(*cpu_base, walkers.matrix_view(), 55ULL, 0ULL, cog.data());
-  const auto g_ov = gpu_ov.evaluate(ctx, *gpu_base, gpu_ham, B, d_R.data(), 55ULL, 0ULL,
-                                    nullptr, d_gog.data());
+  const auto g_ov = gpu_ov.evaluate(ctx, *gpu_base, gpu_ham, B, d_R.data(), 55ULL, 0ULL, nullptr, d_gog.data());
   d_gog.download(gog.data(), P, ctx.stream());
   ctx.synchronize();
 
   double max_og = 0.0;
-  for (std::size_t i = 0; i < P; ++i) max_og = std::max(max_og, std::abs(cog[i] - gog[i]));
+  for (std::size_t i = 0; i < P; ++i)
+    max_og = std::max(max_og, std::abs(cog[i] - gog[i]));
   CHECK(std::abs(c_ov.loss - g_ov.loss) < 1.0e-10 && max_og < 1.0e-9,
-        "GpuEnergyOverlapEvaluator parity failed (dLoss=%.2e, dGrad=%.2e)",
-        std::abs(c_ov.loss - g_ov.loss), max_og);
+        "GpuEnergyOverlapEvaluator parity failed (dLoss=%.2e, dGrad=%.2e)", std::abs(c_ov.loss - g_ov.loss), max_og);
 }
 
 // -----------------------------------------------------------------------------
@@ -618,12 +644,9 @@ void test_e2e_gpu_trainer_he_excited() {
   //   AO 4..6: `p` shell (`alpha = 0.18`, AO 6 = `p_z`)
   //   AO 7..9: diffuse `p` shell (`alpha = 0.045`, AO 9 = `p_z'`)
   std::vector<vmc::BasisShellSpec> he_shells = {
-      vmc::BasisShellSpec::single_primitive(0, 0, 38.42),
-      vmc::BasisShellSpec::single_primitive(0, 0, 5.77),
-      vmc::BasisShellSpec::single_primitive(0, 0, 1.24),
-      vmc::BasisShellSpec::single_primitive(0, 0, 0.298),
-      vmc::BasisShellSpec::single_primitive(0, 1, 0.180),
-      vmc::BasisShellSpec::single_primitive(0, 1, 0.045),
+      vmc::BasisShellSpec::single_primitive(0, 0, 38.42), vmc::BasisShellSpec::single_primitive(0, 0, 5.77),
+      vmc::BasisShellSpec::single_primitive(0, 0, 1.24),  vmc::BasisShellSpec::single_primitive(0, 0, 0.298),
+      vmc::BasisShellSpec::single_primitive(0, 1, 0.180), vmc::BasisShellSpec::single_primitive(0, 1, 0.045),
   };
   const vmc::AOBasisParams he_ao = vmc::build_ao_params(sys, he_shells, /*is_cart=*/false);
   core::Tensor<double> he_mo({he_ao.nao, 3}, true);
@@ -646,14 +669,14 @@ void test_e2e_gpu_trainer_he_excited() {
       sys, vmc::build_ref_params(he_ao, he_mo.matrix_view(), he_mo.matrix_view(), det_gs));
 
   // `1s 2p_z ^3P_u (M_S = 0)`: `(|1s alpha, 2p_z beta> - |2p_z alpha, 1s beta>) / sqrt(2)`
-  const auto det_3p = vmc::canonicalize_determinants(
-      {1.0 / std::sqrt(2.0), -1.0 / std::sqrt(2.0)}, {{1}, {2}}, {{2}, {1}}, 1, 1);
+  const auto det_3p =
+      vmc::canonicalize_determinants({1.0 / std::sqrt(2.0), -1.0 / std::sqrt(2.0)}, {{1}, {2}}, {{2}, {1}}, 1, 1);
   auto ref_3p = std::make_shared<vmc::BasisAnchorWavefunction>(
       sys, vmc::build_ref_params(he_ao, he_mo.matrix_view(), he_mo.matrix_view(), det_3p));
 
   // `1s 2p_z ^1P_u (M_S = 0)`: `(|1s alpha, 2p_z beta> + |2p_z alpha, 1s beta>) / sqrt(2)`
-  const auto det_1p = vmc::canonicalize_determinants(
-      {1.0 / std::sqrt(2.0), 1.0 / std::sqrt(2.0)}, {{1}, {2}}, {{2}, {1}}, 1, 1);
+  const auto det_1p =
+      vmc::canonicalize_determinants({1.0 / std::sqrt(2.0), 1.0 / std::sqrt(2.0)}, {{1}, {2}}, {{2}, {1}}, 1, 1);
   auto ref_1p = std::make_shared<vmc::BasisAnchorWavefunction>(
       sys, vmc::build_ref_params(he_ao, he_mo.matrix_view(), he_mo.matrix_view(), det_1p));
 
@@ -685,42 +708,33 @@ void test_e2e_gpu_trainer_he_excited() {
   const auto hist = runner.run(500);
 
   double tail_e = 0.0;
-  for (std::size_t i = hist.size() - 80; i < hist.size(); ++i) tail_e += hist[i].energy;
+  for (std::size_t i = hist.size() - 80; i < hist.size(); ++i)
+    tail_e += hist[i].energy;
   tail_e /= 80.0;
 
   // Stage-3 `fp32 -> fp64` post-convergence diagnostics on GPU
   const auto diag = runner.evaluate_excited_diagnostics(8192, 2048, /*promote_fp64=*/true);
-  std::printf("  He 1s2p ^1P: E_tail(fp32)=%.5f Ha | E_diag(fp64)=%.5f +/- %.5f Ha (exact -2.12384 Ha)\n",
-              tail_e, diag.report.final_energy.value, diag.report.final_energy.std_err);
-  std::printf("  <S^2>=%.4f | <sum r^2>=%.2f a0^2 | P95(r_max)=%.2f a0 | F_gs=%.3e | F_3p=%.3e | symm_err=%.4f\n",
-              diag.s2_mean, diag.report.rydberg_extent.mean_sum_r2,
-              diag.report.rydberg_extent.p95_r_max,
-              diag.report.anchor_diagnostics.size() > 0
-                  ? diag.report.anchor_diagnostics[0].overlap.fidelity.value
-                  : -1.0,
-              diag.report.anchor_diagnostics.size() > 1
-                  ? diag.report.anchor_diagnostics[1].overlap.fidelity.value
-                  : -1.0,
-              diag.report.symmetry_report.has_value()
-                  ? diag.report.symmetry_report->max_abs_err
-                  : -1.0);
+  std::printf("  He 1s2p ^1P: E_tail(fp32)=%.5f Ha | E_diag(fp64)=%.5f +/- %.5f Ha (exact -2.12384 Ha)\n", tail_e,
+              diag.report.final_energy.value, diag.report.final_energy.std_err);
+  std::printf(
+      "  <S^2>=%.4f | <sum r^2>=%.2f a0^2 | P95(r_max)=%.2f a0 | F_gs=%.3e | F_3p=%.3e | symm_err=%.4f\n", diag.s2_mean,
+      diag.report.rydberg_extent.mean_sum_r2, diag.report.rydberg_extent.p95_r_max,
+      diag.report.anchor_diagnostics.size() > 0 ? diag.report.anchor_diagnostics[0].overlap.fidelity.value : -1.0,
+      diag.report.anchor_diagnostics.size() > 1 ? diag.report.anchor_diagnostics[1].overlap.fidelity.value : -1.0,
+      diag.report.symmetry_report.has_value() ? diag.report.symmetry_report->max_abs_err : -1.0);
 
   // Must stay on the excited `1s2p ^1P` root (~ -2.124 Ha, NEVER collapsing toward -2.904 Ha!)
-  CHECK(std::isfinite(diag.report.final_energy.value) &&
-            diag.report.final_energy.value > -2.16 &&
+  CHECK(std::isfinite(diag.report.final_energy.value) && diag.report.final_energy.value > -2.16 &&
             diag.report.final_energy.value < -2.10,
-        "He 1s2p ^1P excited energy out of expected window: %.6f Ha",
-        diag.report.final_energy.value);
+        "He 1s2p ^1P excited energy out of expected window: %.6f Ha", diag.report.final_energy.value);
   CHECK(std::abs(diag.s2_mean) < 0.08, "He 1s2p ^1P singlet <S^2> ~ 0 (got %.4f)", diag.s2_mean);
-  CHECK(diag.report.rydberg_extent.mean_sum_r2 > 15.0,
-        "He 1s2p ^1P diffuse Rydberg <sum r^2> > 15 a0^2 (got %.2f)",
+  CHECK(diag.report.rydberg_extent.mean_sum_r2 > 15.0, "He 1s2p ^1P diffuse Rydberg <sum r^2> > 15 a0^2 (got %.2f)",
         diag.report.rydberg_extent.mean_sum_r2);
   CHECK(diag.report.anchor_diagnostics.size() == 2 &&
             diag.report.anchor_diagnostics[0].overlap.fidelity.value < 5.0e-3 &&
             diag.report.anchor_diagnostics[1].overlap.fidelity.value < 2.0e-2,
         "He 1s2p ^1P orthogonality to 1s^2 and 1s2p ^3P failed");
-  CHECK(diag.report.symmetry_report.has_value() &&
-            diag.report.symmetry_report->max_abs_err < 0.08,
+  CHECK(diag.report.symmetry_report.has_value() && diag.report.symmetry_report->max_abs_err < 0.08,
         "He 1s2p ^1P odd parity preserved");
 }
 
@@ -737,15 +751,14 @@ void test_multistate_cisd_pretrain_and_energy_matrix(cuda::CudaContext& ctx) {
     // P = [[1, 1, 0], [0, 1, 1], [1, 0, 2]], det(P) = 3
     // Verify directly via residual ||A v - lambda v||!
     const double P_arr[9] = {1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 2.0};
-    const double Pinv[9] = {
-         2.0 / 3.0, -2.0 / 3.0,  1.0 / 3.0,
-         1.0 / 3.0,  2.0 / 3.0, -1.0 / 3.0,
-        -1.0 / 3.0,  1.0 / 3.0,  1.0 / 3.0};
+    const double Pinv[9] = {2.0 / 3.0,  -2.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0,
+                            -1.0 / 3.0, -1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0};
     const double D_arr[3] = {-2.5, -1.0, 0.75};
     for (std::size_t r = 0; r < 3; ++r) {
       for (std::size_t c = 0; c < 3; ++c) {
         double v = 0.0;
-        for (std::size_t k = 0; k < 3; ++k) v += P_arr[r * 3 + k] * D_arr[k] * Pinv[k * 3 + c];
+        for (std::size_t k = 0; k < 3; ++k)
+          v += P_arr[r * 3 + k] * D_arr[k] * Pinv[k * 3 + c];
         A(r, c) = v;
       }
     }
@@ -757,12 +770,13 @@ void test_multistate_cisd_pretrain_and_energy_matrix(cuda::CudaContext& ctx) {
       CHECK(std::abs(eig.eigvals_im[k]) < 1.0e-12, "Expected real eigenvalue");
       for (std::size_t r = 0; r < 3; ++r) {
         double av = 0.0;
-        for (std::size_t c = 0; c < 3; ++c) av += A(r, c) * eig.eigvecs_re(c, k);
+        for (std::size_t c = 0; c < 3; ++c)
+          av += A(r, c) * eig.eigvecs_re(c, k);
         max_res = std::max(max_res, std::abs(av - eig.eigvals_re[k] * eig.eigvecs_re(r, k)));
       }
     }
-    CHECK(max_ev_err < 1.0e-12 && max_res < 1.0e-12,
-          "eig_real non-symmetric accuracy failed: ev=%.2e res=%.2e", max_ev_err, max_res);
+    CHECK(max_ev_err < 1.0e-12 && max_res < 1.0e-12, "eig_real non-symmetric accuracy failed: ev=%.2e res=%.2e",
+          max_ev_err, max_res);
   }
 
   // 8b. Built-in C++ CISD on H2 (R = 1.4 bohr, STO-3G: 4 dets = exact FCI!) + GpuScfTarget multi-state parity
@@ -774,16 +788,15 @@ void test_multistate_cisd_pretrain_and_energy_matrix(cuda::CudaContext& ctx) {
   const ham::AOBasis h2_basis = ham::AOBasis::sto3g(h2, false);
   const ham::CisdResult cisd = ham::run_cisd(h2, h2_basis, /*num_states=*/3);
   CHECK(cisd.converged && cisd.spec.num_states == 3 && cisd.spec.num_dets >= 3,
-        "H2 STO-3G CISD failed: conv=%d S=%zu K=%zu",
-        static_cast<int>(cisd.converged), cisd.spec.num_states, cisd.spec.num_dets);
-  CHECK(cisd.state_energies[0] < cisd.hf_energy - 1.0e-2 &&
-            cisd.state_energies[0] < cisd.state_energies[1] &&
+        "H2 STO-3G CISD failed: conv=%d S=%zu K=%zu", static_cast<int>(cisd.converged), cisd.spec.num_states,
+        cisd.spec.num_dets);
+  CHECK(cisd.state_energies[0] < cisd.hf_energy - 1.0e-2 && cisd.state_energies[0] < cisd.state_energies[1] &&
             cisd.state_energies[1] < cisd.state_energies[2],
-        "H2 STO-3G CISD ordering invalid: HF=%.6f, E=[%.6f, %.6f, %.6f]",
-        cisd.hf_energy, cisd.state_energies[0], cisd.state_energies[1], cisd.state_energies[2]);
-  std::printf("  H2 STO-3G CISD (S=%zu, K=%zu): HF=%.6f, E0=%.6f, E1=%.6f, E2=%.6f Ha\n",
-              cisd.spec.num_states, cisd.spec.num_dets, cisd.hf_energy,
-              cisd.state_energies[0], cisd.state_energies[1], cisd.state_energies[2]);
+        "H2 STO-3G CISD ordering invalid: HF=%.6f, E=[%.6f, %.6f, %.6f]", cisd.hf_energy, cisd.state_energies[0],
+        cisd.state_energies[1], cisd.state_energies[2]);
+  std::printf("  H2 STO-3G CISD (S=%zu, K=%zu): HF=%.6f, E0=%.6f, E1=%.6f, E2=%.6f Ha\n", cisd.spec.num_states,
+              cisd.spec.num_dets, cisd.hf_energy, cisd.state_energies[0], cisd.state_energies[1],
+              cisd.state_energies[2]);
 
   // Verify GpuScfTarget::eval_total_ansatz_log_psi_batch matches CPU EnsembleWavefunction(ScfWavefunction)
   {
@@ -851,15 +864,14 @@ void test_multistate_cisd_pretrain_and_energy_matrix(cuda::CudaContext& ctx) {
   cuda::CudaTrainerRunner gpu_runner(cfg, gopts);
   gpu_runner.initialize();
   const auto pre_hist = gpu_runner.pretrain();
-  CHECK(pre_hist.losses.size() == 35 &&
-            std::isfinite(pre_hist.losses.front()) && std::isfinite(pre_hist.losses.back()) &&
-            pre_hist.losses.back() < 0.25 * pre_hist.losses.front(),
+  CHECK(pre_hist.losses.size() == 35 && std::isfinite(pre_hist.losses.front()) &&
+            std::isfinite(pre_hist.losses.back()) && pre_hist.losses.back() < 0.25 * pre_hist.losses.front(),
         "GPU multi-state CISD pretrain failed to converge: %.4e -> %.4e",
         pre_hist.losses.empty() ? -1.0 : pre_hist.losses.front(),
         pre_hist.losses.empty() ? -1.0 : pre_hist.losses.back());
   if (!pre_hist.losses.empty()) {
-    std::printf("  GPU NodusFormer v2 (S=3) CISD pretrain MSE: %.4e -> %.4e\n",
-                pre_hist.losses.front(), pre_hist.losses.back());
+    std::printf("  GPU NodusFormer v2 (S=3) CISD pretrain MSE: %.4e -> %.4e\n", pre_hist.losses.front(),
+                pre_hist.losses.back());
   }
 
   gpu_runner.burn_in(10);
@@ -883,20 +895,19 @@ void test_multistate_cisd_pretrain_and_energy_matrix(cuda::CudaContext& ctx) {
   for (std::size_t i = 0; i < walkers_before.size(); ++i) {
     max_w_drift = std::max(max_w_drift, std::abs(walkers_before.data()[i] - walkers_after.data()[i]));
   }
-  CHECK(max_p_drift == 0.0 && max_w_drift == 0.0,
-        "evaluate_energy_matrix mutated trainer state! dp=%.2e dw=%.2e", max_p_drift, max_w_drift);
+  CHECK(max_p_drift == 0.0 && max_w_drift == 0.0, "evaluate_energy_matrix mutated trainer state! dp=%.2e dw=%.2e",
+        max_p_drift, max_w_drift);
 
-  CHECK(gpu_rep_1.eig_info == 0 && gpu_rep_1.num_states == 3 &&
-            gpu_rep_1.num_valid_samples == 64 && gpu_rep_1.eigenvalues_re.size() == 3,
+  CHECK(gpu_rep_1.eig_info == 0 && gpu_rep_1.num_states == 3 && gpu_rep_1.num_valid_samples == 64 &&
+            gpu_rep_1.eigenvalues_re.size() == 3,
         "GPU evaluate_energy_matrix(1 sweep) invalid");
   const double eig_sum = gpu_rep_1.eigenvalues_re[0] + gpu_rep_1.eigenvalues_re[1] + gpu_rep_1.eigenvalues_re[2];
-  CHECK(std::abs(eig_sum - gpu_rep_1.trace_energy) < 1.0e-10,
-        "sum(eigvals) != Tr(E_mat): %.12f vs %.12f", eig_sum, gpu_rep_1.trace_energy);
-  CHECK(gpu_rep_multi.eig_info == 0 && gpu_rep_multi.num_sweeps == 4 &&
-            gpu_rep_multi.num_valid_samples == 256 && gpu_rep_multi.mean_pmove > 0.0,
+  CHECK(std::abs(eig_sum - gpu_rep_1.trace_energy) < 1.0e-10, "sum(eigvals) != Tr(E_mat): %.12f vs %.12f", eig_sum,
+        gpu_rep_1.trace_energy);
+  CHECK(gpu_rep_multi.eig_info == 0 && gpu_rep_multi.num_sweeps == 4 && gpu_rep_multi.num_valid_samples == 256 &&
+            gpu_rep_multi.mean_pmove > 0.0,
         "GPU evaluate_energy_matrix(4 sweeps) invalid");
-  CHECK(gpu_rep_ema.eig_info == 0 && gpu_rep_ema.used_ema_params,
-        "GPU evaluate_energy_matrix(use_ema=true) invalid");
+  CHECK(gpu_rep_ema.eig_info == 0 && gpu_rep_ema.used_ema_params, "GPU evaluate_energy_matrix(use_ema=true) invalid");
 
   // Exact GPU vs CPU Trainer parity on identical params & walkers!
   train::TrainerOptions copts;
@@ -906,30 +917,26 @@ void test_multistate_cisd_pretrain_and_energy_matrix(cuda::CudaContext& ctx) {
   train::Trainer cpu_trainer(cfg, copts);
   cpu_trainer.initialize();
   const auto cpu_pre = cpu_trainer.pretrain(5);
-  CHECK(cpu_pre.losses.size() == 5 && std::isfinite(cpu_pre.losses.back()),
-        "CPU multi-state CISD pretrain failed");
+  CHECK(cpu_pre.losses.size() == 5 && std::isfinite(cpu_pre.losses.back()), "CPU multi-state CISD pretrain failed");
   cpu_trainer.wavefunction().set_params(params_before.data());
-  std::copy(walkers_before.data(), walkers_before.data() + walkers_before.size(),
-            cpu_trainer.walkers().data());
+  std::copy(walkers_before.data(), walkers_before.data() + walkers_before.size(), cpu_trainer.walkers().data());
   const auto cpu_rep_1 = cpu_trainer.evaluate_energy_matrix(/*num_sweeps=*/1);
   double max_mat_diff = 0.0, max_eig_diff = 0.0;
   for (std::size_t idx = 0; idx < 9; ++idx) {
-    max_mat_diff = std::max(max_mat_diff,
-                            std::abs(gpu_rep_1.energy_matrix.data()[idx] -
-                                     cpu_rep_1.energy_matrix.data()[idx]));
+    max_mat_diff =
+        std::max(max_mat_diff, std::abs(gpu_rep_1.energy_matrix.data()[idx] - cpu_rep_1.energy_matrix.data()[idx]));
   }
   for (std::size_t s = 0; s < 3; ++s) {
-    max_eig_diff = std::max(max_eig_diff,
-                            std::abs(gpu_rep_1.eigenvalues_re[s] - cpu_rep_1.eigenvalues_re[s]));
+    max_eig_diff = std::max(max_eig_diff, std::abs(gpu_rep_1.eigenvalues_re[s] - cpu_rep_1.eigenvalues_re[s]));
   }
-  std::printf("  GPU vs CPU E_mat parity: max|dE_mat|=%.2e, max|dEig|=%.2e | "
-              "Eigs=[%.4f, %.4f, %.4f] +/- [%.4f, %.4f, %.4f]\n",
-              max_mat_diff, max_eig_diff,
-              gpu_rep_multi.eigenvalues_re[0], gpu_rep_multi.eigenvalues_re[1], gpu_rep_multi.eigenvalues_re[2],
-              gpu_rep_multi.eigenvalues_se[0], gpu_rep_multi.eigenvalues_se[1], gpu_rep_multi.eigenvalues_se[2]);
+  std::printf(
+      "  GPU vs CPU E_mat parity: max|dE_mat|=%.2e, max|dEig|=%.2e | "
+      "Eigs=[%.4f, %.4f, %.4f] +/- [%.4f, %.4f, %.4f]\n",
+      max_mat_diff, max_eig_diff, gpu_rep_multi.eigenvalues_re[0], gpu_rep_multi.eigenvalues_re[1],
+      gpu_rep_multi.eigenvalues_re[2], gpu_rep_multi.eigenvalues_se[0], gpu_rep_multi.eigenvalues_se[1],
+      gpu_rep_multi.eigenvalues_se[2]);
   CHECK(max_mat_diff < 1.0e-9 && max_eig_diff < 1.0e-9,
-        "GPU vs CPU evaluate_energy_matrix parity failed: mat=%.2e eig=%.2e",
-        max_mat_diff, max_eig_diff);
+        "GPU vs CPU evaluate_energy_matrix parity failed: mat=%.2e eig=%.2e", max_mat_diff, max_eig_diff);
 
   // 8d. FP32 -> FP64 promotion on `evaluate_energy_matrix(..., promote_fp64=true)`
   cuda::GpuTrainerOptions f32_opts = gopts;
@@ -998,12 +1005,14 @@ void test_nodusformer_shared_backbone_multistate_parity(cuda::CudaContext& ctx) 
   std::normal_distribution<double> norm01(0.0, 1.0);
   auto randn = [&]() { return norm01(rng); };
   for (std::size_t p = 0; p < P; ++p) {
-    if (std::abs(h_params[p]) < 1.0e-12) h_params[p] = 0.1 * randn();
+    if (std::abs(h_params[p]) < 1.0e-12)
+      h_params[p] = 0.1 * randn();
   }
   gpu_wf->upload_params(ctx, h_params.data());
 
   std::vector<double> h_R(B * D);
-  for (double& x : h_R) x = 0.8 * randn();
+  for (double& x : h_R)
+    x = 0.8 * randn();
   cuda::DeviceBuffer<double> d_R;
   d_R.upload(h_R.data(), h_R.size(), ctx.stream());
 
@@ -1026,18 +1035,18 @@ void test_nodusformer_shared_backbone_multistate_parity(cuda::CudaContext& ctx) 
     d_l1.download(h_l1.data(), B, ctx.stream());
     ctx.synchronize();
     for (std::size_t b = 0; b < B; ++b) {
-      if (h_s_fast[s * B + b] != h_s1[b]) ++sign_mism;
+      if (h_s_fast[s * B + b] != h_s1[b])
+        ++sign_mism;
       max_lp_err = std::max(max_lp_err, std::abs(h_l_fast[s * B + b] - h_l1[b]));
     }
   }
-  CHECK(sign_mism == 0 && max_lp_err < 1.0e-12,
-        "eval_states_log_psi_batch parity failed: sign_mism=%d max_err=%.2e", sign_mism, max_lp_err);
+  CHECK(sign_mism == 0 && max_lp_err < 1.0e-12, "eval_states_log_psi_batch parity failed: sign_mism=%d max_err=%.2e",
+        sign_mism, max_lp_err);
 
   // 9b. `eval_states_jet_batch` (4 calls to exercise eager + warm + graph capture + graph replay!)
   cuda::DeviceBuffer<double> d_sj(S * B), d_lj(S * B), d_gj(S * B * D), d_lapj(S * B);
   for (int rep = 0; rep < 4; ++rep) {
-    gpu_wf->eval_states_jet_batch(ctx, B, d_R.data(), d_sj.data(), d_lj.data(), d_gj.data(),
-                                  d_lapj.data());
+    gpu_wf->eval_states_jet_batch(ctx, B, d_R.data(), d_sj.data(), d_lj.data(), d_gj.data(), d_lapj.data());
   }
   std::vector<double> h_sj(S * B), h_lj(S * B), h_gj(S * B * D), h_lapj(S * B);
   d_sj.download(h_sj.data(), S * B, ctx.stream());
@@ -1065,13 +1074,14 @@ void test_nodusformer_shared_backbone_multistate_parity(cuda::CudaContext& ctx) 
     }
   }
   CHECK(max_jl_err < 1.0e-12 && max_jg_err < 1.0e-11 && max_jlap_err < 1.0e-10,
-        "eval_states_jet_batch parity failed: lp=%.2e g=%.2e lap=%.2e",
-        max_jl_err, max_jg_err, max_jlap_err);
+        "eval_states_jet_batch parity failed: lp=%.2e g=%.2e lap=%.2e", max_jl_err, max_jg_err, max_jlap_err);
 
   // 9c. `eval_states_param_grad_batch_view` in ALL 4 modes with non-unit sum state coeffs!
   std::vector<double> h_sc(S * B), h_w(B);
-  for (double& x : h_sc) x = randn();
-  for (double& x : h_w) x = 0.5 + randn();
+  for (double& x : h_sc)
+    x = randn();
+  for (double& x : h_w)
+    x = 0.5 + randn();
   cuda::DeviceBuffer<double> d_sc, d_w;
   d_sc.upload(h_sc.data(), h_sc.size(), ctx.stream());
   d_w.upload(h_w.data(), h_w.size(), ctx.stream());
@@ -1082,8 +1092,7 @@ void test_nodusformer_shared_backbone_multistate_parity(cuda::CudaContext& ctx) 
   std::vector<double> h_O1(B * P);
   for (std::size_t s = 0; s < S; ++s) {
     cuda::GpuWavefunction<double>::ScopedActiveState guard(*gpu_wf, s);
-    gpu_wf->eval_param_grad_batch_view(ctx, B, d_R.data(), nullptr, nullptr,
-                                       d_O1.matrix_view(B, P));
+    gpu_wf->eval_param_grad_batch_view(ctx, B, d_R.data(), nullptr, nullptr, d_O1.matrix_view(B, P));
     d_O1.download(h_O1.data(), B * P, ctx.stream());
     ctx.synchronize();
     for (std::size_t b = 0; b < B; ++b) {
@@ -1094,7 +1103,8 @@ void test_nodusformer_shared_backbone_multistate_parity(cuda::CudaContext& ctx) 
     }
   }
   for (std::size_t b = 0; b < B; ++b) {
-    for (std::size_t p = 0; p < P; ++p) ref_g[p] += h_w[b] * ref_O[b * P + p];
+    for (std::size_t p = 0; p < P; ++p)
+      ref_g[p] += h_w[b] * ref_O[b * P + p];
   }
 
   cuda::DeviceBuffer<double> d_g_out(P), d_O_out(B * P);
@@ -1104,34 +1114,33 @@ void test_nodusformer_shared_backbone_multistate_parity(cuda::CudaContext& ctx) 
 
   auto max_diff = [](const std::vector<double>& a, const std::vector<double>& b) {
     double m = 0.0;
-    for (std::size_t i = 0; i < a.size(); ++i) m = std::max(m, std::abs(a[i] - b[i]));
+    for (std::size_t i = 0; i < a.size(); ++i)
+      m = std::max(m, std::abs(a[i] - b[i]));
     return m;
   };
 
   // Mode A: pure grad (no spring, no kfac)
-  gpu_wf->eval_states_param_grad_batch_view(ctx, B, d_R.data(), d_sc.data(), d_w.data(),
-                                            d_g_out.data(), {}, nullptr);
+  gpu_wf->eval_states_param_grad_batch_view(ctx, B, d_R.data(), d_sc.data(), d_w.data(), d_g_out.data(), {}, nullptr);
   d_g_out.download(h_g_out.data(), P, ctx.stream());
   ctx.synchronize();
   const double err_mode_a = max_diff(h_g_out, ref_g);
 
   // Mode B: kfac + grad (no spring)
-  gpu_wf->eval_states_param_grad_batch_view(ctx, B, d_R.data(), d_sc.data(), d_w.data(),
-                                            d_g_out.data(), {}, &kstats);
+  gpu_wf->eval_states_param_grad_batch_view(ctx, B, d_R.data(), d_sc.data(), d_w.data(), d_g_out.data(), {}, &kstats);
   d_g_out.download(h_g_out.data(), P, ctx.stream());
   ctx.synchronize();
   const double err_mode_b = max_diff(h_g_out, ref_g);
 
   // Mode C: spring only (w = null, grad = null)
-  gpu_wf->eval_states_param_grad_batch_view(ctx, B, d_R.data(), d_sc.data(), nullptr,
-                                            nullptr, d_O_out.matrix_view(B, P), nullptr);
+  gpu_wf->eval_states_param_grad_batch_view(ctx, B, d_R.data(), d_sc.data(), nullptr, nullptr,
+                                            d_O_out.matrix_view(B, P), nullptr);
   d_O_out.download(h_O_out.data(), B * P, ctx.stream());
   ctx.synchronize();
   const double err_mode_c = max_diff(h_O_out, ref_O);
 
   // Mode D: spring + grad + kfac (w != null)
-  gpu_wf->eval_states_param_grad_batch_view(ctx, B, d_R.data(), d_sc.data(), d_w.data(),
-                                            d_g_out.data(), d_O_out.matrix_view(B, P), &kstats);
+  gpu_wf->eval_states_param_grad_batch_view(ctx, B, d_R.data(), d_sc.data(), d_w.data(), d_g_out.data(),
+                                            d_O_out.matrix_view(B, P), &kstats);
   d_g_out.download(h_g_out.data(), P, ctx.stream());
   d_O_out.download(h_O_out.data(), B * P, ctx.stream());
   ctx.synchronize();
@@ -1145,13 +1154,13 @@ void test_nodusformer_shared_backbone_multistate_parity(cuda::CudaContext& ctx) 
   cuda::GpuTotalAnsatzWavefunction<double> gpu_meta(gpu_wf);
   const std::size_t B_meta = 4;
   std::vector<double> h_R_meta(B_meta * S * D);
-  for (double& x : h_R_meta) x = 0.8 * randn();
+  for (double& x : h_R_meta)
+    x = 0.8 * randn();
   std::vector<double> h_w_meta = {1.2, -0.7, 0.4, 0.9};
   cuda::DeviceBuffer<double> d_Rm, d_wm, d_gm(P), d_Om(B_meta * P);
   d_Rm.upload(h_R_meta.data(), h_R_meta.size(), ctx.stream());
   d_wm.upload(h_w_meta.data(), h_w_meta.size(), ctx.stream());
-  gpu_meta.eval_param_grad_batch_view(ctx, B_meta, d_Rm.data(), d_wm.data(), d_gm.data(),
-                                      d_Om.matrix_view(B_meta, P));
+  gpu_meta.eval_param_grad_batch_view(ctx, B_meta, d_Rm.data(), d_wm.data(), d_gm.data(), d_Om.matrix_view(B_meta, P));
   std::vector<double> h_gm(P), h_Om(B_meta * P);
   d_gm.download(h_gm.data(), P, ctx.stream());
   d_Om.download(h_Om.data(), B_meta * P, ctx.stream());
@@ -1162,9 +1171,8 @@ void test_nodusformer_shared_backbone_multistate_parity(cuda::CudaContext& ctx) 
   core::Arena cpu_arena;
   for (std::size_t b = 0; b < B_meta; ++b) {
     cpu_arena.reset();
-    cpu_meta.eval_param_grad(
-        core::ConstMatrixView(h_R_meta.data() + b * S * D, S * sys.num_electrons(), 3),
-        tmp_g.data(), nullptr, cpu_arena);
+    cpu_meta.eval_param_grad(core::ConstMatrixView(h_R_meta.data() + b * S * D, S * sys.num_electrons(), 3),
+                             tmp_g.data(), nullptr, cpu_arena);
     for (std::size_t p = 0; p < P; ++p) {
       cpu_Om[b * P + p] = tmp_g.data()[p];
       cpu_gm[p] += h_w_meta[b] * tmp_g.data()[p];
@@ -1173,16 +1181,14 @@ void test_nodusformer_shared_backbone_multistate_parity(cuda::CudaContext& ctx) 
   const double err_meta_g = max_diff(h_gm, cpu_gm);
   const double err_meta_o = max_diff(h_Om, cpu_Om);
 
-  std::printf("  log_psi=%.2e | jet(lp=%.2e, g=%.2e, lap=%.2e)\n",
-              max_lp_err, max_jl_err, max_jg_err, max_jlap_err);
-  std::printf("  VJP modes: A=%.2e B=%.2e C=%.2e D=(g:%.2e, O:%.2e) | TotalAnsatz vs CPU: g=%.2e O=%.2e\n",
-              err_mode_a, err_mode_b, err_mode_c, err_mode_d_g, err_mode_d_o, err_meta_g, err_meta_o);
-  CHECK(err_mode_a < 1.0e-11 && err_mode_b < 1.0e-11 && err_mode_c < 1.0e-11 &&
-            err_mode_d_g < 1.0e-11 && err_mode_d_o < 1.0e-11,
+  std::printf("  log_psi=%.2e | jet(lp=%.2e, g=%.2e, lap=%.2e)\n", max_lp_err, max_jl_err, max_jg_err, max_jlap_err);
+  std::printf("  VJP modes: A=%.2e B=%.2e C=%.2e D=(g:%.2e, O:%.2e) | TotalAnsatz vs CPU: g=%.2e O=%.2e\n", err_mode_a,
+              err_mode_b, err_mode_c, err_mode_d_g, err_mode_d_o, err_meta_g, err_meta_o);
+  CHECK(err_mode_a < 1.0e-11 && err_mode_b < 1.0e-11 && err_mode_c < 1.0e-11 && err_mode_d_g < 1.0e-11 &&
+            err_mode_d_o < 1.0e-11,
         "eval_states_param_grad_batch_view 4-mode parity failed");
   CHECK(err_meta_g < 1.0e-10 && err_meta_o < 1.0e-10,
-        "GpuTotalAnsatzWavefunction<NodusFormer> vs CPU VJP parity failed: g=%.2e O=%.2e",
-        err_meta_g, err_meta_o);
+        "GpuTotalAnsatzWavefunction<NodusFormer> vs CPU VJP parity failed: g=%.2e O=%.2e", err_meta_g, err_meta_o);
 }
 
 }  // namespace

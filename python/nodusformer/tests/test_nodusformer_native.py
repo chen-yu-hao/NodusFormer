@@ -4,6 +4,9 @@ import sys
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
+
+fc = pytest.importorskip("ferminet_cpp")
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'python'))
@@ -222,7 +225,7 @@ def test_nodusformer_s1_s2_presets_and_param_counts():
         's2_wide': 759_138,
         's2_wide_hybrid': 750_946,
     }
-    assert set(NODUSFORMER_PRESETS.keys()) == set(expected_benzene_np.keys())
+    assert set(NODUSFORMER_PRESETS.keys()) == set(expected_benzene_np.keys()) | {'compact'}
 
     # Ground-state benzene system preset + S1/S2 architecture presets must match exact param counts.
     bz_cfg = fc.FermiNetConfig.preset('benzene')
@@ -307,3 +310,40 @@ def test_nodusformer_s1_s2_presets_and_param_counts():
             capture_output=True, text=True,
         )
         assert bad.returncode != 0
+
+
+def test_presets_single_source_and_h2o_script_s1(tmp_path):
+    import json
+    from types import SimpleNamespace
+    from nodusformer import NODUSFORMER_PRESETS, nodusformer_preset_options
+
+    for tier in (*NODUSFORMER_PRESETS.keys(), 's1_dv64', 's2_hyb96', 's2_wide'):
+        opts = nodusformer_preset_options(tier)
+        cfg = fc.FermiNetConfig().apply_nodusformer_preset(tier)
+        net_cfg = json.loads(cfg.to_json())['network']
+        nf_cfg = net_cfg['nodusformer']
+        assert opts['determinants'] == net_cfg['determinants']
+        assert opts['mlp_hidden_dims'] == nf_cfg['mlp_hidden_dims']
+        assert opts['dense_steps'] == nf_cfg['dense_steps']
+        assert opts['embed_dim'] == nf_cfg['embed_dim']
+        assert opts['heads_dim'] == nf_cfg['heads_dim']
+        assert opts['attn_mode'] == nf_cfg['attn_mode']
+
+    pytest.importorskip('pyscf')
+    from pyscf import gto
+    import run_h2o_nes8_nfv2_res as h2o_script
+
+    mol = gto.M(atom='O 0 0 0; H 0 0.75 0.5; H 0 -0.75 0.5', basis='sto-3g', unit='Angstrom', verbose=0)
+    args = SimpleNamespace(
+        res_h=1, res_r=128, res_k=2, states=8, batch_size=32, determinants=16,
+        pretrain_iters=10, pretrain_lr=3e-4, pretrain_scf_fraction=0.5,
+        train_steps=100, lr=0.05, lr_delay=10000.0, clip_local_energy=5.0,
+        ema_decay=0.999, ema_start_step=0, burn_in=10, mcmc_steps=5, move_width=0.06,
+    )
+    cfg = h2o_script.build_nfv2_res_nes_config(mol, args, tmp_path)
+    parsed = json.loads(cfg.to_json())
+    s1_nf = json.loads(fc.FermiNetConfig().apply_nodusformer_s1().to_json())['network']['nodusformer']
+    assert parsed['network']['nodusformer']['mlp_hidden_dims'] == [48]
+    assert parsed['network']['nodusformer'] == s1_nf
+    script_text = (ROOT / 'python' / 'run_h2o_nes8_nfv2_res.py').read_text(encoding='utf-8')
+    assert 'Path("runs/h2o_nes8_nfv2_res_h1")' in script_text

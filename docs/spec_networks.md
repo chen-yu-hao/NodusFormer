@@ -1,6 +1,6 @@
 # `ferminet_cpp` Neural Wavefunction & Network Architecture Specification
 
-> **Source Audit Scope** (100% line-by-line inspection of read-only `/data2/lyl/VMC/ferminet`):
+> **Source Audit Scope** (100% line-by-line inspection of upstream `ferminet`):
 > - `ferminet/networks.py` (1611 lines) & `ferminet/tests/networks_test.py`, `ferminet/tests/excited_test.py`
 > - `ferminet/psiformer.py` (477 lines) & `ferminet/tests/psiformer_test.py`
 > - `ferminet/network_blocks.py` (177 lines) & `ferminet/tests/network_blocks_test.py`

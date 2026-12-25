@@ -50,8 +50,7 @@ void push_u32(std::vector<std::uint8_t>& buf, std::uint32_t v) {
 }
 
 std::uint16_t read_u16(const std::uint8_t* p) noexcept {
-  return static_cast<std::uint16_t>(p[0]) |
-         static_cast<std::uint16_t>(static_cast<std::uint16_t>(p[1]) << 8U);
+  return static_cast<std::uint16_t>(p[0]) | static_cast<std::uint16_t>(static_cast<std::uint16_t>(p[1]) << 8U);
 }
 
 void push_u64(std::vector<std::uint8_t>& buf, std::uint64_t v) {
@@ -60,15 +59,12 @@ void push_u64(std::vector<std::uint8_t>& buf, std::uint64_t v) {
 }
 
 std::uint32_t read_u32(const std::uint8_t* p) noexcept {
-  return static_cast<std::uint32_t>(p[0]) |
-         (static_cast<std::uint32_t>(p[1]) << 8U) |
-         (static_cast<std::uint32_t>(p[2]) << 16U) |
-         (static_cast<std::uint32_t>(p[3]) << 24U);
+  return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8U) |
+         (static_cast<std::uint32_t>(p[2]) << 16U) | (static_cast<std::uint32_t>(p[3]) << 24U);
 }
 
 std::uint64_t read_u64(const std::uint8_t* p) noexcept {
-  return static_cast<std::uint64_t>(read_u32(p)) |
-         (static_cast<std::uint64_t>(read_u32(p + 4)) << 32U);
+  return static_cast<std::uint64_t>(read_u32(p)) | (static_cast<std::uint64_t>(read_u32(p + 4)) << 32U);
 }
 
 struct ZipEntry {
@@ -88,8 +84,7 @@ void write_zip_stored(const std::string& path, std::vector<ZipEntry>& entries) {
   const unsigned long pid_tag = 0;
 #endif
   const auto tid_tag = std::hash<std::thread::id>{}(std::this_thread::get_id());
-  const std::string tmp_path =
-      path + ".tmp." + std::to_string(pid_tag) + "_" + std::to_string(tid_tag);
+  const std::string tmp_path = path + ".tmp." + std::to_string(pid_tag) + "_" + std::to_string(tid_tag);
 
   bool wrote_ok = false;
   struct TempFileCleanup {
@@ -122,7 +117,8 @@ void write_zip_stored(const std::string& path, std::vector<ZipEntry>& entries) {
       e.local_header_offset = cursor;
       const std::uint64_t sz = e.data.size();
       const bool entry_z64 = (sz >= kZip32Max);
-      if (entry_z64 || e.local_header_offset >= kZip32Max) need_zip64_eocd = true;
+      if (entry_z64 || e.local_header_offset >= kZip32Max)
+        need_zip64_eocd = true;
       const auto fn_len = static_cast<std::uint16_t>(e.filename.size());
 
       hdr.clear();
@@ -145,24 +141,22 @@ void write_zip_stored(const std::string& path, std::vector<ZipEntry>& entries) {
         push_u64(hdr, sz);
       }
 
-      ofs.write(reinterpret_cast<const char*>(hdr.data()),
-                static_cast<std::streamsize>(hdr.size()));
+      ofs.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
       if (!e.data.empty()) {
-        ofs.write(reinterpret_cast<const char*>(e.data.data()),
-                  static_cast<std::streamsize>(e.data.size()));
+        ofs.write(reinterpret_cast<const char*>(e.data.data()), static_cast<std::streamsize>(e.data.size()));
       }
       cursor += hdr.size() + sz;
     }
 
     const std::uint64_t cd_offset = cursor;
-    if (cd_offset >= kZip32Max) need_zip64_eocd = true;
+    if (cd_offset >= kZip32Max)
+      need_zip64_eocd = true;
 
     for (const auto& e : entries) {
       const std::uint64_t sz = e.data.size();
       const bool sz_z64 = (sz >= kZip32Max);
       const bool off_z64 = (e.local_header_offset >= kZip32Max);
-      const std::uint16_t z64_payload =
-          static_cast<std::uint16_t>((sz_z64 ? 16 : 0) + (off_z64 ? 8 : 0));
+      const std::uint16_t z64_payload = static_cast<std::uint16_t>((sz_z64 ? 16 : 0) + (off_z64 ? 8 : 0));
       const std::uint16_t extra_len = z64_payload > 0 ? static_cast<std::uint16_t>(4 + z64_payload) : 0;
       const auto fn_len = static_cast<std::uint16_t>(e.filename.size());
 
@@ -196,13 +190,13 @@ void write_zip_stored(const std::string& path, std::vector<ZipEntry>& entries) {
           push_u64(hdr, e.local_header_offset);
         }
       }
-      ofs.write(reinterpret_cast<const char*>(hdr.data()),
-                static_cast<std::streamsize>(hdr.size()));
+      ofs.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
       cursor += hdr.size();
     }
 
     const std::uint64_t cd_size = cursor - cd_offset;
-    if (cd_size >= kZip32Max) need_zip64_eocd = true;
+    if (cd_size >= kZip32Max)
+      need_zip64_eocd = true;
 
     hdr.clear();
     if (need_zip64_eocd) {
@@ -237,8 +231,7 @@ void write_zip_stored(const std::string& path, std::vector<ZipEntry>& entries) {
     push_u32(hdr, cd_offset >= kZip32Max ? 0xFFFFFFFFU : static_cast<std::uint32_t>(cd_offset));
     push_u16(hdr, 0);
 
-    ofs.write(reinterpret_cast<const char*>(hdr.data()),
-              static_cast<std::streamsize>(hdr.size()));
+    ofs.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
     ofs.flush();
     if (!ofs.good()) {
       throw std::runtime_error("Failed writing checkpoint archive: " + tmp_path);
@@ -281,7 +274,8 @@ std::map<std::string, std::vector<std::uint8_t>> read_zip_stored(const std::stri
         break;
       }
     }
-    if (eocd_pos == 0 || (file_sz - eocd_pos) > 65557) break;
+    if (eocd_pos == 0 || (file_sz - eocd_pos) > 65557)
+      break;
     --eocd_pos;
   }
   if (!found_eocd) {
@@ -294,8 +288,7 @@ std::map<std::string, std::vector<std::uint8_t>> read_zip_stored(const std::stri
   // Check optional ZIP64 EOCD Locator (`0x07064b50`) right before EOCD:
   if (eocd_pos >= 20 && read_u32(buf.data() + eocd_pos - 20) == 0x07064B50U) {
     const std::uint64_t z64_off = read_u64(buf.data() + eocd_pos - 12);
-    if (z64_off > file_sz || file_sz - z64_off < 56 ||
-        read_u32(buf.data() + z64_off) != 0x06064B50U) {
+    if (z64_off > file_sz || file_sz - z64_off < 56 || read_u32(buf.data() + z64_off) != 0x06064B50U) {
       throw std::runtime_error("Corrupt ZIP64 EOCD record in .npz: " + path);
     }
     num_entries = read_u64(buf.data() + z64_off + 32);
@@ -323,9 +316,8 @@ std::map<std::string, std::vector<std::uint8_t>> read_zip_stored(const std::stri
     const std::uint16_t comment_len = read_u16(buf.data() + cd_pos + 32);
     std::uint64_t local_off = read_u32(buf.data() + cd_pos + 42);
 
-    const std::size_t cd_entry_bytes =
-        46ULL + static_cast<std::size_t>(fn_len) + static_cast<std::size_t>(extra_len) +
-        static_cast<std::size_t>(comment_len);
+    const std::size_t cd_entry_bytes = 46ULL + static_cast<std::size_t>(fn_len) + static_cast<std::size_t>(extra_len) +
+                                       static_cast<std::size_t>(comment_len);
     if (file_sz - cd_pos < cd_entry_bytes) {
       throw std::runtime_error("Truncated .npz central directory variable fields");
     }
@@ -333,15 +325,15 @@ std::map<std::string, std::vector<std::uint8_t>> read_zip_stored(const std::stri
     std::string fname(reinterpret_cast<const char*>(buf.data() + cd_pos + 46), fn_len);
 
     // Parse optional ZIP64 extra field (`0x0001`) if 32-bit sentinel `0xFFFFFFFF` is present:
-    if (extra_len > 0 &&
-        (uncomp_sz == 0xFFFFFFFFULL || comp_sz == 0xFFFFFFFFULL || local_off == 0xFFFFFFFFULL)) {
+    if (extra_len > 0 && (uncomp_sz == 0xFFFFFFFFULL || comp_sz == 0xFFFFFFFFULL || local_off == 0xFFFFFFFFULL)) {
       const std::uint8_t* ex = buf.data() + cd_pos + 46 + fn_len;
       std::size_t ep = 0;
       while (ep + 4 <= extra_len) {
         const std::uint16_t tag = read_u16(ex + ep);
         const std::uint16_t sz = read_u16(ex + ep + 2);
         ep += 4;
-        if (ep + sz > extra_len) break;
+        if (ep + sz > extra_len)
+          break;
         if (tag == 0x0001U) {
           std::size_t cur = 0;
           if (uncomp_sz == 0xFFFFFFFFULL && cur + 8 <= sz) {
@@ -370,8 +362,7 @@ std::map<std::string, std::vector<std::uint8_t>> read_zip_stored(const std::stri
     const auto lo = static_cast<std::size_t>(local_off);
     const std::uint16_t l_fn_len = read_u16(buf.data() + lo + 26);
     const std::uint16_t l_ex_len = read_u16(buf.data() + lo + 28);
-    const std::size_t l_hdr_total =
-        30ULL + static_cast<std::size_t>(l_fn_len) + static_cast<std::size_t>(l_ex_len);
+    const std::size_t l_hdr_total = 30ULL + static_cast<std::size_t>(l_fn_len) + static_cast<std::size_t>(l_ex_len);
     if (file_sz - lo < l_hdr_total) {
       throw std::runtime_error("Truncated .npz local header variable fields for " + fname);
     }
@@ -388,14 +379,12 @@ std::map<std::string, std::vector<std::uint8_t>> read_zip_stored(const std::stri
     if (fname.size() > 4 && fname.substr(fname.size() - 4) == ".npy") {
       fname.resize(fname.size() - 4);
     }
-    files[fname] = std::vector<std::uint8_t>(buf.data() + data_off,
-                                             buf.data() + data_off + uncomp_sz_st);
+    files[fname] = std::vector<std::uint8_t>(buf.data() + data_off, buf.data() + data_off + uncomp_sz_st);
   }
   return files;
 }
 
-core::Tensor<double> resize_walker_batch(const core::Tensor<double>& src,
-                                         std::size_t target_b) {
+core::Tensor<double> resize_walker_batch(const core::Tensor<double>& src, std::size_t target_b) {
   if (src.empty() || src.rank() != 2 || target_b == 0 || src.dim(0) == target_b) {
     return src;
   }
@@ -403,30 +392,33 @@ core::Tensor<double> resize_walker_batch(const core::Tensor<double>& src,
   const std::size_t cols = src.dim(1);
   core::Tensor<double> dst({target_b, cols}, false);
   for (std::size_t i = 0; i < target_b; ++i) {
-    std::memcpy(dst.matrix_view().row_ptr(i),
-                src.matrix_view().row_ptr(i % old_b),
-                cols * sizeof(double));
+    std::memcpy(dst.matrix_view().row_ptr(i), src.matrix_view().row_ptr(i % old_b), cols * sizeof(double));
   }
   return dst;
 }
 
 std::vector<std::size_t> tensor_shape_vec(const core::Tensor<double>& t) {
   std::vector<std::size_t> s(t.rank());
-  for (std::size_t i = 0; i < t.rank(); ++i) s[i] = t.dim(i);
+  for (std::size_t i = 0; i < t.rank(); ++i)
+    s[i] = t.dim(i);
   return s;
 }
 
 bool parse_ckpt_step(const std::string& filename, std::int64_t& step_out) {
   const std::string prefix = "qmcjax_ckpt_";
   const std::string suffix = ".npz";
-  if (filename.size() <= prefix.size() + suffix.size()) return false;
-  if (filename.compare(0, prefix.size(), prefix) != 0) return false;
-  if (filename.compare(filename.size() - suffix.size(), suffix.size(), suffix) != 0) return false;
-  const std::string digits = filename.substr(prefix.size(),
-                                             filename.size() - prefix.size() - suffix.size());
-  if (digits.empty()) return false;
+  if (filename.size() <= prefix.size() + suffix.size())
+    return false;
+  if (filename.compare(0, prefix.size(), prefix) != 0)
+    return false;
+  if (filename.compare(filename.size() - suffix.size(), suffix.size(), suffix) != 0)
+    return false;
+  const std::string digits = filename.substr(prefix.size(), filename.size() - prefix.size() - suffix.size());
+  if (digits.empty())
+    return false;
   for (char c : digits) {
-    if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+    if (!std::isdigit(static_cast<unsigned char>(c)))
+      return false;
   }
   step_out = static_cast<std::int64_t>(std::stoll(digits));
   return true;
@@ -437,7 +429,8 @@ bool parse_ckpt_step(const std::string& filename, std::int64_t& step_out) {
 std::string format_checkpoint_filename(const std::string& dir, std::int64_t step) {
   char buf[64];
   std::snprintf(buf, sizeof(buf), "qmcjax_ckpt_%06lld.npz", static_cast<long long>(step < 0 ? 0 : step));
-  if (dir.empty()) return std::string(buf);
+  if (dir.empty())
+    return std::string(buf);
   return (fs::path(dir) / buf).string();
 }
 
@@ -461,15 +454,15 @@ std::string find_last_checkpoint(const std::string& dir) {
   }
   std::vector<std::pair<std::int64_t, std::string>> candidates;
   for (const auto& entry : fs::directory_iterator(dir)) {
-    if (!entry.is_regular_file()) continue;
+    if (!entry.is_regular_file())
+      continue;
     const std::string fname = entry.path().filename().string();
     std::int64_t st = 0;
     if (parse_ckpt_step(fname, st)) {
       candidates.emplace_back(st, entry.path().string());
     }
   }
-  std::sort(candidates.begin(), candidates.end(),
-            [](const auto& a, const auto& b) { return a.first > b.first; });
+  std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
 
   for (const auto& cand : candidates) {
     try {
@@ -482,10 +475,10 @@ std::string find_last_checkpoint(const std::string& dir) {
   return "";
 }
 
-std::string resolve_restore_checkpoint(const std::string& save_path,
-                                       const std::string& restore_path) {
+std::string resolve_restore_checkpoint(const std::string& save_path, const std::string& restore_path) {
   const std::string from_save = find_last_checkpoint(save_path);
-  if (!from_save.empty()) return from_save;
+  if (!from_save.empty())
+    return from_save;
   return find_last_checkpoint(restore_path);
 }
 
@@ -570,7 +563,8 @@ RestoreOutcome load_checkpoint_npz(const std::string& npz_path,
 
   auto get_tensor = [&](const std::string& key) -> core::Tensor<double> {
     const auto it = members.find(key);
-    if (it == members.end()) return core::Tensor<double>{};
+    if (it == members.end())
+      return core::Tensor<double>{};
     return decode_npy_to_f64(it->second.data(), it->second.size());
   };
 
@@ -617,41 +611,49 @@ RestoreOutcome load_checkpoint_npz(const std::string& npz_path,
 
   for (const auto& kv : members) {
     if (kv.first.rfind("opt/", 0) == 0) {
-      out.payload.opt_tensors[kv.first.substr(4)] =
-          decode_npy_to_f64(kv.second.data(), kv.second.size());
-    } else if (kv.first != "t" && kv.first != "mcmc_width" && kv.first != "positions" &&
-               kv.first != "spins" && kv.first != "atoms" && kv.first != "charges" &&
-               kv.first != "params_flat" && kv.first != "opt_meta/optimizer_type" &&
-               kv.first != "mcmc_meta/kernel") {
-      out.payload.extra_tensors[kv.first] =
-          decode_npy_to_f64(kv.second.data(), kv.second.size());
+      out.payload.opt_tensors[kv.first.substr(4)] = decode_npy_to_f64(kv.second.data(), kv.second.size());
+    } else if (kv.first != "t" && kv.first != "mcmc_width" && kv.first != "positions" && kv.first != "spins" &&
+               kv.first != "atoms" && kv.first != "charges" && kv.first != "params_flat" &&
+               kv.first != "opt_meta/optimizer_type" && kv.first != "mcmc_meta/kernel") {
+      out.payload.extra_tensors[kv.first] = decode_npy_to_f64(kv.second.data(), kv.second.size());
     }
   }
 
   // Cross-optimizer & cross-sampler compatibility check:
   bool compat = !out.payload.opt_tensors.empty();
   auto is_ekspring_family = [](const std::string& name) {
-    return name == "ekspring" || name == "res" || name == "proximal_ekspring" ||
-           name == "adam_ekspring" || name == "lifecycle_ekspring";
+    return name == "ekspring" || name == "res" || name == "proximal_ekspring" || name == "adam_ekspring" ||
+           name == "lifecycle_ekspring";
   };
   const bool ekspring_family_compat =
       is_ekspring_family(expected_optimizer) && is_ekspring_family(out.payload.optimizer_type);
-  if (!expected_optimizer.empty() && out.payload.optimizer_type != expected_optimizer &&
-      !ekspring_family_compat) {
+  if (!expected_optimizer.empty() && out.payload.optimizer_type != expected_optimizer && !ekspring_family_compat) {
     compat = false;
   }
   if (!expected_sampler.empty() && out.payload.sampler_kernel != expected_sampler) {
     out.sampler_compatible = false;
   }
-  if (compat && expected_num_params > 0) {
+  auto is_param_sized_opt_key = [](const std::string& key) -> bool {
+    const std::size_t dot = key.rfind('.');
+    const std::string leaf = (dot == std::string::npos) ? key : key.substr(dot + 1);
+    if (leaf == "phi" || leaf == "mu" || leaf == "nu" || leaf == "velocity" || leaf == "diag_fisher_ema" ||
+        leaf == "ekfac_diag_ema" || leaf == "kfac_diag" || leaf == "diag_ema" || leaf == "spring_diag") {
+      return true;
+    }
+    auto ends_with = [&](const char* suf, std::size_t len) {
+      return leaf.size() > len && leaf.compare(leaf.size() - len, len, suf) == 0;
+    };
+    return ends_with("_phi", 4) || ends_with("_mu", 3) || ends_with("_nu", 3) || ends_with("_velocity", 9) ||
+           ends_with("_diag_fisher_ema", 16) || ends_with("_ekfac_diag_ema", 15) || ends_with("_kfac_diag", 10) ||
+           ends_with("_diag_ema", 9) || ends_with("_diag", 5);
+  };
+
+  const std::size_t ref_num_params = (expected_num_params > 0) ? expected_num_params : out.payload.params.size();
+  if (ref_num_params > 0) {
     for (const auto& kv : out.payload.opt_tensors) {
-      // Vector parameter-sized buffers (`phi`, `mu`, `nu`, `velocity`, `diag_fisher_ema`, `ekfac_diag_ema`)
-      if ((kv.first == "phi" || kv.first == "mu" || kv.first == "nu" ||
-           kv.first == "velocity" || kv.first == "diag_fisher_ema" ||
-           kv.first == "ekfac_diag_ema") &&
-          kv.second.size() != expected_num_params) {
-        compat = false;
-        break;
+      if (is_param_sized_opt_key(kv.first) && kv.second.size() != ref_num_params) {
+        throw std::runtime_error("Checkpoint optimizer tensor '" + kv.first + "' size mismatch: expected " +
+                                 std::to_string(ref_num_params) + ", got " + std::to_string(kv.second.size()));
       }
     }
   }
@@ -659,19 +661,16 @@ RestoreOutcome load_checkpoint_npz(const std::string& npz_path,
   return out;
 }
 
-PeriodicCheckpointer::PeriodicCheckpointer(std::string save_dir,
-                                           double save_frequency_minutes)
+PeriodicCheckpointer::PeriodicCheckpointer(std::string save_dir, double save_frequency_minutes)
     : save_dir_(ensure_save_directory(save_dir)),
       save_interval_sec_(std::max(save_frequency_minutes, 0.0) * 60.0),
       last_save_time_(std::chrono::steady_clock::now()) {}
 
-bool PeriodicCheckpointer::should_save(std::int64_t step,
-                                       std::int64_t total_iterations) const noexcept {
+bool PeriodicCheckpointer::should_save(std::int64_t step, std::int64_t total_iterations) const noexcept {
   if (total_iterations > 0 && step >= total_iterations - 1) {
     return true;
   }
-  const auto elapsed = std::chrono::duration<double>(
-      std::chrono::steady_clock::now() - last_save_time_).count();
+  const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - last_save_time_).count();
   return elapsed > save_interval_sec_;
 }
 

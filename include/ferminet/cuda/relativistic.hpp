@@ -6,21 +6,14 @@
 #include <memory>
 #include <vector>
 
+#include "ferminet/core/rng.hpp"
 #include "ferminet/cuda/buffer.hpp"
 #include "ferminet/cuda/ham_vmc.hpp"
 #include "ferminet/cuda/runtime.hpp"
 #include "ferminet/cuda/spinor.hpp"
 
-#if defined(__CUDACC__) && !defined(__extension__)
-#define FERMINET_CUDA_REL_UNDEF_EXT 1
-#define __extension__
-#endif
 #include "ferminet/ham/hamiltonian.hpp"
 #include "ferminet/ham/relativistic.hpp"
-#if defined(FERMINET_CUDA_REL_UNDEF_EXT)
-#undef __extension__
-#undef FERMINET_CUDA_REL_UNDEF_EXT
-#endif
 
 namespace ferminet::cuda {
 

@@ -27,10 +27,10 @@ struct GenECPElementSpec {
   int core_electrons = 0;
   double z_eff = 0.0;
   std::optional<double> erf_alpha = std::nullopt;  ///< If set, GTH `C^inf` `-z_eff * erf(erf_alpha * r) / r`
-  std::vector<GenPolyGaussianTerm> a_terms;        ///< Radial/tangential `a(r^2)` in `M = [0.5 + a(r^2)] I_3 + g(r^2) d d^T`
-  std::vector<GenPolyGaussianTerm> g_terms;        ///< Anisotropic `g(r^2)`
-  std::vector<ECPGaussianTerm> local_ecp;          ///< `l = -1` local Gaussian terms `coeff * r^(n - 2) * exp(-alpha * r^2)`
-  std::vector<ECPGaussianTerm> delta_nl_ecp;       ///< Optional residual semi-local `l >= 0` Gaussian terms
+  std::vector<GenPolyGaussianTerm> a_terms;   ///< Radial/tangential `a(r^2)` in `M = [0.5 + a(r^2)] I_3 + g(r^2) d d^T`
+  std::vector<GenPolyGaussianTerm> g_terms;   ///< Anisotropic `g(r^2)`
+  std::vector<ECPGaussianTerm> local_ecp;     ///< `l = -1` local Gaussian terms `coeff * r^(n - 2) * exp(-alpha * r^2)`
+  std::vector<ECPGaussianTerm> delta_nl_ecp;  ///< Optional residual semi-local `l >= 0` Gaussian terms
 
   bool has_mass_perturbation() const noexcept;
   bool is_pure_local() const noexcept;
@@ -42,7 +42,7 @@ struct GenECPElementSpec {
 
 /// Return true if `symbol` is in the built-in 10-element `GEN_ECP_REGISTRY`
 /// (`C, Cl, Cu, F, Fe, N, O, P, S, Si`).
-bool is_builtin_gen_ecp_element(const std::string& symbol) noexcept;
+bool is_builtin_gen_ecp_element(const std::string& symbol);
 
 /// Return sorted list of all built-in `GEN_ECP_REGISTRY` element symbols.
 std::vector<std::string> builtin_gen_ecp_elements();
@@ -53,16 +53,15 @@ GenECPElementSpec load_builtin_gen_ecp(const std::string& symbol);
 /// Return true if `preset` names a built-in Gen-PH registry preset:
 ///   - Default 10-element registry: `"gen_ecp"`, `"gen-ecp"`, `"gen_ph"`, `"gen-ph"`, `"genph"`
 ///   - Hypervalent `SF6` (`S_hybrid` + `F_sf6`): `"gen_ph_sf6"`, `"gen-ph-sf6"`, `"gen_ecp_sf6"`, `"sf6_gen_ph"`
-///   - Pure-local zero-NL `SF6` (`S_pure_v2` + `F_sf6`): `"gen_ph_sf6_pure"`, `"gen-ph-sf6-pure"`, `"gen_ecp_sf6_pure"`, `"sf6_gen_ph_pure"`
-bool is_builtin_gen_ecp_preset(const std::string& preset) noexcept;
+///   - Pure-local zero-NL `SF6` (`S_pure_v2` + `F_sf6`): `"gen_ph_sf6_pure"`, `"gen-ph-sf6-pure"`,
+///   `"gen_ecp_sf6_pure"`, `"sf6_gen_ph_pure"`
+bool is_builtin_gen_ecp_preset(const std::string& preset);
 
 /// Retrieve a `GenECPElementSpec` from the named built-in Gen-PH preset.
-GenECPElementSpec load_builtin_gen_ecp_preset(const std::string& preset,
-                                              const std::string& symbol);
+GenECPElementSpec load_builtin_gen_ecp_preset(const std::string& preset, const std::string& symbol);
 
 /// Parse a `gen_ecp_v1` JSON string or JSON file path for `symbol` (supports `elements` & `variants`).
-GenECPElementSpec parse_gen_ecp_json(const std::string& json_text_or_path,
-                                     const std::string& symbol);
+GenECPElementSpec parse_gen_ecp_json(const std::string& json_text_or_path, const std::string& symbol);
 
 /// Packed shared-exponent Horner FMA evaluator for `GenECP` position-dependent mass & drift!
 /// Zero `sqrt`, zero `1/r`, zero lookup tables (`C^inf` smooth at `r = 0`).
@@ -91,9 +90,7 @@ class GenMassTable {
 
   /// Accumulate GenECP full-mass perturbation `Delta M_i` (`[N_e, 9]`) and analytic drift
   /// `b_i = -div(M_i)` (`[N_e, 3]`) ON TOP OF existing `mass_ne_x_9` and `drift_ne_x_3`!
-  void accumulate_mass_and_drift(core::ConstMatrixView R,
-                                 double* mass_ne_x_9,
-                                 double* drift_ne_x_3) const noexcept;
+  void accumulate_mass_and_drift(core::ConstMatrixView R, double* mass_ne_x_9, double* drift_ne_x_3) const noexcept;
 
  private:
   SystemSpec sys_{};

@@ -27,12 +27,12 @@ using namespace ferminet::cuda::opt;
 
 int g_fail = 0;
 
-#define CHECK(cond, msg)                                                                   \
-  do {                                                                                     \
-    if (!(cond)) {                                                                         \
-      std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));               \
-      ++g_fail;                                                                            \
-    }                                                                                      \
+#define CHECK(cond, msg)                                                     \
+  do {                                                                       \
+    if (!(cond)) {                                                           \
+      std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); \
+      ++g_fail;                                                              \
+    }                                                                        \
   } while (0)
 
 int pick_gpu_id() {
@@ -88,8 +88,7 @@ void test_config_roundtrip_and_validation() {
   CHECK(std::abs(s1.slm_xi - s2.slm_xi) < 1e-12, "slm_xi round-trip");
   CHECK(std::abs(s1.slm_max_radius - s2.slm_max_radius) < 1e-12, "slm_max_radius round-trip");
   CHECK(std::abs(s1.slm_ess_min - s2.slm_ess_min) < 1e-12, "slm_ess_min round-trip");
-  CHECK(s1.slm_warmup_steps == s2.slm_warmup_steps && s2.slm_warmup_steps == 5,
-        "slm_warmup_steps round-trip");
+  CHECK(s1.slm_warmup_steps == s2.slm_warmup_steps && s2.slm_warmup_steps == 5, "slm_warmup_steps round-trip");
 
   bool threw = false;
   try {
@@ -114,8 +113,10 @@ void test_cs_lm_tr_math_and_adaptation(CudaContext& ctx) {
   std::normal_distribution<double> nd(0.0, 1.0);
 
   std::vector<double> Phi(B * P), e_noise(B), theta0(P), target(P), curv(P);
-  for (double& x : Phi) x = 0.25 * nd(rng);
-  for (double& x : e_noise) x = 0.05 * nd(rng);
+  for (double& x : Phi)
+    x = 0.25 * nd(rng);
+  for (double& x : e_noise)
+    x = 0.05 * nd(rng);
   for (std::size_t p = 0; p < P; ++p) {
     theta0[p] = 0.3 * nd(rng);
     target[p] = 0.0;
@@ -126,7 +127,8 @@ void test_cs_lm_tr_math_and_adaptation(CudaContext& ctx) {
     std::vector<double> out(B, 0.0);
     for (std::size_t b = 0; b < B; ++b) {
       double s = 0.0;
-      for (std::size_t p = 0; p < P; ++p) s += Phi[b * P + p] * th[p];
+      for (std::size_t p = 0; p < P; ++p)
+        s += Phi[b * P + p] * th[p];
       out[b] = s;
     }
     return out;
@@ -138,32 +140,31 @@ void test_cs_lm_tr_math_and_adaptation(CudaContext& ctx) {
       q += 0.5 * curv[p] * d * d;
     }
     std::vector<double> out(B, 0.0);
-    for (std::size_t b = 0; b < B; ++b) out[b] = -100.0 + e_noise[b] + q;
+    for (std::size_t b = 0; b < B; ++b)
+      out[b] = -100.0 + e_noise[b] + q;
     return out;
   };
 
-  auto lp_multi_fn = [&](CudaContext& c, std::size_t n_pts, const double* const* d_p_list,
-                         double* const* d_lp_list) {
+  auto lp_multi_fn = [&](CudaContext& c, std::size_t n_pts, const double* const* d_p_list, double* const* d_lp_list) {
     for (std::size_t k = 0; k < n_pts; ++k) {
       std::vector<double> h_th(P);
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_th.data(), d_p_list[k], P * sizeof(double),
-                                          cudaMemcpyDeviceToHost, c.stream()));
+      FERMINET_CUDA_CHECK(
+          cudaMemcpyAsync(h_th.data(), d_p_list[k], P * sizeof(double), cudaMemcpyDeviceToHost, c.stream()));
       c.synchronize();
       const auto lp = eval_lp_host(h_th);
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_lp_list[k], lp.data(), B * sizeof(double),
-                                          cudaMemcpyHostToDevice, c.stream()));
+      FERMINET_CUDA_CHECK(
+          cudaMemcpyAsync(d_lp_list[k], lp.data(), B * sizeof(double), cudaMemcpyHostToDevice, c.stream()));
     }
   };
-  auto en_multi_fn = [&](CudaContext& c, std::size_t n_pts, const double* const* d_p_list,
-                         double* const* d_e_list) {
+  auto en_multi_fn = [&](CudaContext& c, std::size_t n_pts, const double* const* d_p_list, double* const* d_e_list) {
     for (std::size_t k = 0; k < n_pts; ++k) {
       std::vector<double> h_th(P);
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_th.data(), d_p_list[k], P * sizeof(double),
-                                          cudaMemcpyDeviceToHost, c.stream()));
+      FERMINET_CUDA_CHECK(
+          cudaMemcpyAsync(h_th.data(), d_p_list[k], P * sizeof(double), cudaMemcpyDeviceToHost, c.stream()));
       c.synchronize();
       const auto el = eval_e_host(h_th);
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_e_list[k], el.data(), B * sizeof(double),
-                                          cudaMemcpyHostToDevice, c.stream()));
+      FERMINET_CUDA_CHECK(
+          cudaMemcpyAsync(d_e_list[k], el.data(), B * sizeof(double), cudaMemcpyHostToDevice, c.stream()));
     }
   };
 
@@ -189,9 +190,9 @@ void test_cs_lm_tr_math_and_adaptation(CudaContext& ctx) {
   double pred[3] = {-1.0, -0.1, 0.0};
   std::uint8_t mask[3] = {1, 1, 1};
 
-  const auto summ = evaluate_correlated_candidates_gpu<double>(
-      ctx, B, P, d_th0.data(), d_lp0.data(), d_e0.data(), nullptr, 3, d_ptrs, pred, mask,
-      0.70, 0.5, lp_multi_fn, en_multi_fn);
+  const auto summ =
+      evaluate_correlated_candidates_gpu<double>(ctx, B, P, d_th0.data(), d_lp0.data(), d_e0.data(), nullptr, 3, d_ptrs,
+                                                 pred, mask, 0.70, 0.5, lp_multi_fn, en_multi_fn);
 
   CHECK(summ.log_psi_evals == 3, "Stage 1 must evaluate log_psi for all 3 candidates");
   CHECK(!summ.evals[0].survived_stage1, "Oversized candidate 0 must be pruned in Stage 1");
@@ -236,9 +237,8 @@ void test_cs_lm_tr_math_and_adaptation(CudaContext& ctx) {
     c_up[m].stats.norm_constraint = 2.0e-3;
   }
 
-  const auto dec_rej = ctrl.evaluate_and_decide_cs_tr(
-      ctx, B, P, d_th0.data(), d_lp0.data(), d_e0.data(), nullptr, u_ptrs, c_up, lp_multi_fn,
-      en_multi_fn);
+  const auto dec_rej = ctrl.evaluate_and_decide_cs_tr(ctx, B, P, d_th0.data(), d_lp0.data(), d_e0.data(), nullptr,
+                                                      u_ptrs, c_up, lp_multi_fn, en_multi_fn);
   CHECK(!dec_rej.accepted && dec_rej.winner_idx == -1, "All-uphill candidates must be rejected");
   CHECK(std::abs(dec_rej.new_nc - 1.0e-3) < 1e-12, "Reject must halve nc_dyn");
   CHECK(std::abs(dec_rej.new_lambda - 4.0e-2) < 1e-12, "Reject must quadruple lambda_dyn");
@@ -269,14 +269,11 @@ void test_cs_lm_tr_math_and_adaptation(CudaContext& ctx) {
     c_acc[m].stats.norm_constraint = dec_rej.new_nc;
   }
 
-  const auto dec_exp = ctrl.evaluate_and_decide_cs_tr(
-      ctx, B, P, d_th0.data(), d_lp0.data(), d_e0.data(), nullptr, a_ptrs, c_acc, lp_multi_fn,
-      en_multi_fn);
-  CHECK(dec_exp.accepted && dec_exp.winner_idx == 0,
-        "Aggressive clean descent candidate 0 should win");
+  const auto dec_exp = ctrl.evaluate_and_decide_cs_tr(ctx, B, P, d_th0.data(), d_lp0.data(), d_e0.data(), nullptr,
+                                                      a_ptrs, c_acc, lp_multi_fn, en_multi_fn);
+  CHECK(dec_exp.accepted && dec_exp.winner_idx == 0, "Aggressive clean descent candidate 0 should win");
   CHECK(dec_exp.new_nc > dec_rej.new_nc, "Winning aggressive step with rho>0.75 & ESS>0.85 must expand nc");
-  CHECK(dec_exp.new_lambda < dec_rej.new_lambda,
-        "Winning aggressive step with rho>0.75 & ESS>0.85 must relax lambda");
+  CHECK(dec_exp.new_lambda < dec_rej.new_lambda, "Winning aggressive step with rho>0.75 & ESS>0.85 must relax lambda");
 }
 
 // -----------------------------------------------------------------------------
@@ -309,14 +306,17 @@ void test_slm_math_and_gpu_step(CudaContext& ctx) {
   std::vector<double> Y_c = Y;
   for (std::size_t c = 0; c < k_in; ++c) {
     double proj = 0.0;
-    for (std::size_t i = 0; i < B; ++i) proj += std::sqrt(p[i]) * Y_c[i * k_in + c];
-    for (std::size_t i = 0; i < B; ++i) Y_c[i * k_in + c] -= proj * std::sqrt(p[i]);
+    for (std::size_t i = 0; i < B; ++i)
+      proj += std::sqrt(p[i]) * Y_c[i * k_in + c];
+    for (std::size_t i = 0; i < B; ++i)
+      Y_c[i * k_in + c] -= proj * std::sqrt(p[i]);
   }
   double max_rec_err = 0.0;
   for (std::size_t i = 0; i < B; ++i) {
     for (std::size_t a = 0; a < orth.k_eff; ++a) {
       double s = 0.0;
-      for (std::size_t c = 0; c < k_in; ++c) s += Y_c[i * k_in + c] * orth.T_orth[c * orth.k_eff + a];
+      for (std::size_t c = 0; c < k_in; ++c)
+        s += Y_c[i * k_in + c] * orth.T_orth[c * orth.k_eff + a];
       max_rec_err = std::max(max_rec_err, std::abs(s - orth.Y_hat[i * orth.k_eff + a]));
     }
   }
@@ -326,7 +326,8 @@ void test_slm_math_and_gpu_step(CudaContext& ctx) {
   constexpr std::size_t B_zv = 24;
   std::vector<double> p_zv(B_zv, 1.0 / static_cast<double>(B_zv));
   std::vector<double> Y_raw(B_zv * 2);
-  for (double& x : Y_raw) x = nd(rng);
+  for (double& x : Y_raw)
+    x = nd(rng);
   const auto o_zv = orthonormalize_tangent_basis_svd(B_zv, 2, Y_raw.data(), p_zv.data(), 1.0e-6);
   CHECK(o_zv.k_eff == 2, "Strong-ZV test basis must have rank 2");
 
@@ -353,8 +354,8 @@ void test_slm_math_and_gpu_step(CudaContext& ctx) {
     e_dot_zv[1 * B_zv + i] = ed2;
   }
 
-  const auto dH0 = assemble_slm_hamiltonian_host(
-      B_zv, 2, p_zv.data(), o_zv.Y_hat.data(), E0_zv.data(), e_dot_zv.data(), /*mad_clip=*/0.0);
+  const auto dH0 = assemble_slm_hamiltonian_host(B_zv, 2, p_zv.data(), o_zv.Y_hat.data(), E0_zv.data(), e_dot_zv.data(),
+                                                 /*mad_clip=*/0.0);
   const auto sol_zv = solve_slm_eigenproblem_host(2, dH0.data(), /*a_diag=*/0.0, /*xi=*/0.0, /*r_max=*/10.0);
   CHECK(sol_zv.valid && !sol_zv.used_sym_fallback, "Strong-ZV eigenproblem must solve cleanly");
   CHECK(std::abs(sol_zv.delta_eig - dE_star) < 1.0e-11,
@@ -365,16 +366,12 @@ void test_slm_math_and_gpu_step(CudaContext& ctx) {
 
   // 3C. Complex-eigenvalue symmetrized fallback + Toulouse-Umrigar radius cap:
   std::vector<double> dH_cplx = {
-      0.0, -2.0,  0.0,  0.0,
-      2.0,  0.0,  0.0,  0.0,
-      0.0,  0.0,  0.0, -3.0,
-      0.0,  0.0,  3.0,  0.0,
+      0.0, -2.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -3.0, 0.0, 0.0, 3.0, 0.0,
   };
   const auto sol_sym = solve_slm_eigenproblem_host(3, dH_cplx.data(), 0.0, 0.5, 0.15);
   CHECK(sol_sym.valid && sol_sym.used_sym_fallback,
         "Complex non-symmetric eigenproblem must fall back to symmetrized dsyevd_");
-  CHECK(sol_sym.eff_alpha_norm <= 0.15 + 1.0e-12,
-        "SLM step radius must obey r_max cap");
+  CHECK(sol_sym.eff_alpha_norm <= 0.15 + 1.0e-12, "SLM step radius must obey r_max cap");
 
   // 3C-ii. Almost-defective 2x2 Jordan block with tiny conjugate imaginary part (`wi = 1e-11 <= im_tol`):
   //   Q * [[-1, 1], [-1e-22, -1]] * Q^T has true eigenvector Re(v) = Q[:,0] = (0.3, s) (`alpha = s/0.3 > 0`),
@@ -388,8 +385,10 @@ void test_slm_math_and_gpu_step(CudaContext& ctx) {
     const double qj00 = c * j00 + s * j10, qj01 = c * j01 + s * j11;
     const double qj10 = s * j00 - c * j10, qj11 = s * j01 - c * j11;
     std::vector<double> dH_jordan = {
-        qj00 * c + qj01 * s, qj00 * s - qj01 * c,
-        qj10 * c + qj11 * s, qj10 * s - qj11 * c,
+        qj00 * c + qj01 * s,
+        qj00 * s - qj01 * c,
+        qj10 * c + qj11 * s,
+        qj10 * s - qj11 * c,
     };
     const auto sol_j = solve_slm_eigenproblem_host(1, dH_jordan.data(), 0.0, 0.0, 100.0);
     CHECK(sol_j.valid && !sol_j.used_sym_fallback, "Near-real Jordan pair must solve via dgeev_");
@@ -407,12 +406,14 @@ void test_slm_math_and_gpu_step(CudaContext& ctx) {
   std::vector<double> xs(B_ho);
   const double x_mean = -th0[1] / th0[0];
   const double x_std = 1.0 / std::sqrt(2.0 * th0[0]);
-  for (std::size_t i = 0; i < B_ho; ++i) xs[i] = x_mean + x_std * nd(rng);
+  for (std::size_t i = 0; i < B_ho; ++i)
+    xs[i] = x_mean + x_std * nd(rng);
 
   auto lp_fn = [&](CudaContext& c, std::size_t n_pts, const double* const* d_p, double* const* d_l) {
     for (std::size_t q = 0; q < n_pts; ++q) {
       std::vector<double> th(P_ho);
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(th.data(), d_p[q], P_ho * sizeof(double), cudaMemcpyDeviceToHost, c.stream()));
+      FERMINET_CUDA_CHECK(
+          cudaMemcpyAsync(th.data(), d_p[q], P_ho * sizeof(double), cudaMemcpyDeviceToHost, c.stream()));
       c.synchronize();
       std::vector<double> lp(B_ho, 0.0);
       for (std::size_t i = 0; i < B_ho; ++i) {
@@ -420,13 +421,15 @@ void test_slm_math_and_gpu_step(CudaContext& ctx) {
         const double x2 = x * x;
         lp[i] = -0.5 * th[0] * x2 - th[1] * x - 0.1 * th[2] * x2 * x2;
       }
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_l[q], lp.data(), B_ho * sizeof(double), cudaMemcpyHostToDevice, c.stream()));
+      FERMINET_CUDA_CHECK(
+          cudaMemcpyAsync(d_l[q], lp.data(), B_ho * sizeof(double), cudaMemcpyHostToDevice, c.stream()));
     }
   };
   auto en_fn = [&](CudaContext& c, std::size_t n_pts, const double* const* d_p, double* const* d_e) {
     for (std::size_t q = 0; q < n_pts; ++q) {
       std::vector<double> th(P_ho);
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(th.data(), d_p[q], P_ho * sizeof(double), cudaMemcpyDeviceToHost, c.stream()));
+      FERMINET_CUDA_CHECK(
+          cudaMemcpyAsync(th.data(), d_p[q], P_ho * sizeof(double), cudaMemcpyDeviceToHost, c.stream()));
       c.synchronize();
       std::vector<double> el(B_ho, 0.0);
       for (std::size_t i = 0; i < B_ho; ++i) {
@@ -436,7 +439,8 @@ void test_slm_math_and_gpu_step(CudaContext& ctx) {
         const double fpp = -th[0] - 1.2 * th[2] * x2;
         el[i] = -0.5 * (fpp + fp * fp) + 0.5 * x2;
       }
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_e[q], el.data(), B_ho * sizeof(double), cudaMemcpyHostToDevice, c.stream()));
+      FERMINET_CUDA_CHECK(
+          cudaMemcpyAsync(d_e[q], el.data(), B_ho * sizeof(double), cudaMemcpyHostToDevice, c.stream()));
     }
   };
 
@@ -466,11 +470,10 @@ void test_slm_math_and_gpu_step(CudaContext& ctx) {
   GpuSecondOrderController<double> slm_ctrl(sc);
   slm_ctrl.initialize(1e-3, 1e-3);
 
-  const auto slm_ok = slm_ctrl.run_slm_step(
-      ctx, B_ho, P_ho, d_th0.data(), d_lp0.data(), d_e0.data(), nullptr,
-      {d_b0.data(), d_b1.data(), d_b2.data()}, lp_fn, en_fn, {}, d_slm_delta.data());
-  CHECK(slm_ok.k_eff == 3 && slm_ok.max_orth_err < 1e-10,
-        "GPU SLM FD path must orthonormalize 3D HO basis accurately");
+  const auto slm_ok =
+      slm_ctrl.run_slm_step(ctx, B_ho, P_ho, d_th0.data(), d_lp0.data(), d_e0.data(), nullptr,
+                            {d_b0.data(), d_b1.data(), d_b2.data()}, lp_fn, en_fn, {}, d_slm_delta.data());
+  CHECK(slm_ok.k_eff == 3 && slm_ok.max_orth_err < 1e-10, "GPU SLM FD path must orthonormalize 3D HO basis accurately");
   CHECK(slm_ok.accepted, "GPU SLM must accept energy-lowering step on 1D quantum HO");
   if (slm_ok.accepted && slm_ok.winner_idx >= 0) {
     CHECK(slm_ok.cs.evals[static_cast<std::size_t>(slm_ok.winner_idx)].delta_E < -1e-3,
@@ -480,13 +483,11 @@ void test_slm_math_and_gpu_step(CudaContext& ctx) {
   sc.slm_ess_min = 0.99999999;
   GpuSecondOrderController<double> slm_strict(sc);
   slm_strict.initialize(1e-3, 1e-3);
-  const auto slm_fb = slm_strict.run_slm_step(
-      ctx, B_ho, P_ho, d_th0.data(), d_lp0.data(), d_e0.data(), nullptr,
-      {d_b0.data(), d_b1.data(), d_b2.data()}, lp_fn, en_fn, {}, d_slm_delta.data());
-  CHECK(!slm_fb.accepted && slm_fb.winner_idx == -1,
-        "SLM must safely fall back when ESS < slm_ess_min");
-  CHECK(slm_fb.new_a_diag > sc.slm_diag_shift,
-        "SLM fallback must increase diagonal shift a_diag");
+  const auto slm_fb =
+      slm_strict.run_slm_step(ctx, B_ho, P_ho, d_th0.data(), d_lp0.data(), d_e0.data(), nullptr,
+                              {d_b0.data(), d_b1.data(), d_b2.data()}, lp_fn, en_fn, {}, d_slm_delta.data());
+  CHECK(!slm_fb.accepted && slm_fb.winner_idx == -1, "SLM must safely fall back when ESS < slm_ess_min");
+  CHECK(slm_fb.new_a_diag > sc.slm_diag_shift, "SLM fallback must increase diagonal shift a_diag");
 }
 
 // -----------------------------------------------------------------------------
@@ -501,12 +502,18 @@ void test_velocity_consistency_and_parity(CudaContext& ctx) {
   std::normal_distribution<double> nd(0.0, 1.0);
 
   std::vector<double> h_params(P), h_O(B * P), h_eps(B);
-  for (double& x : h_params) x = 0.2 * nd(rng);
-  for (double& x : h_O) x = 0.5 * nd(rng);
+  for (double& x : h_params)
+    x = 0.2 * nd(rng);
+  for (double& x : h_O)
+    x = 0.5 * nd(rng);
   double eps_mean = 0.0;
-  for (double& x : h_eps) { x = 0.3 * nd(rng); eps_mean += x; }
+  for (double& x : h_eps) {
+    x = 0.3 * nd(rng);
+    eps_mean += x;
+  }
   eps_mean /= static_cast<double>(B);
-  for (double& x : h_eps) x = (x - eps_mean) / std::sqrt(static_cast<double>(B));
+  for (double& x : h_eps)
+    x = (x - eps_mean) / std::sqrt(static_cast<double>(B));
 
   ferminet::opt::SpringConfig scfg;
   scfg.lr.rate = 0.05;
@@ -522,11 +529,11 @@ void test_velocity_consistency_and_parity(CudaContext& ctx) {
 
   GpuSpringOptimizer<double> opt_ref(scfg);
   opt_ref.init(ctx, P, d_p_ref.data());
-  opt_ref.step_from_centered_energy_inplace(ctx, d_p_ref.data(), d_O_ref.matrix_view(B, P),
-                                            d_eps.data(), -2.0, 0.1, nullptr);
+  opt_ref.step_from_centered_energy_inplace(ctx, d_p_ref.data(), d_O_ref.matrix_view(B, P), d_eps.data(), -2.0, 0.1,
+                                            nullptr);
   d_O_ref.upload(h_O.data(), B * P, ctx.stream());
-  opt_ref.step_from_centered_energy_inplace(ctx, d_p_ref.data(), d_O_ref.matrix_view(B, P),
-                                            d_eps.data(), -2.0, 0.1, nullptr);
+  opt_ref.step_from_centered_energy_inplace(ctx, d_p_ref.data(), d_O_ref.matrix_view(B, P), d_eps.data(), -2.0, 0.1,
+                                            nullptr);
   std::vector<double> p_ref_out(P);
   d_p_ref.download(p_ref_out.data(), P, ctx.stream());
   ctx.synchronize();
@@ -540,8 +547,8 @@ void test_velocity_consistency_and_parity(CudaContext& ctx) {
 
   GpuSpringOptimizer<double> opt_cand(scfg);
   opt_cand.init(ctx, P, d_p_cand.data());
-  opt_cand.step_from_centered_energy_inplace(ctx, d_p_cand.data(), d_O_cand.matrix_view(B, P),
-                                             d_eps.data(), -2.0, 0.1, nullptr);
+  opt_cand.step_from_centered_energy_inplace(ctx, d_p_cand.data(), d_O_cand.matrix_view(B, P), d_eps.data(), -2.0, 0.1,
+                                             nullptr);
   const auto st_before_rej = opt_cand.download_state(ctx);
   std::vector<double> p_before_rej(P);
   d_p_cand.download(p_before_rej.data(), P, ctx.stream());
@@ -553,9 +560,8 @@ void test_velocity_consistency_and_parity(CudaContext& ctx) {
       SecondOrderCandidateSpec{scfg.damping.damping, scfg.norm_constraint, 1.0, true, true}};
   double* d_d_arr[1] = {d_delta0.data()};
   double* d_ph_arr[1] = {d_phi0.data()};
-  opt_cand.prepare_and_generate_candidates_inplace(
-      ctx, d_p_cand.data(), d_O_cand.matrix_view(B, P), d_eps.data(), -2.0, 0.1, nullptr,
-      specs, d_d_arr, d_ph_arr);
+  opt_cand.prepare_and_generate_candidates_inplace(ctx, d_p_cand.data(), d_O_cand.matrix_view(B, P), d_eps.data(), -2.0,
+                                                   0.1, nullptr, specs, d_d_arr, d_ph_arr);
   opt_cand.reject_step(ctx, /*rollback_ema=*/true, /*advance_step=*/false);
 
   const auto st_after_rej = opt_cand.download_state(ctx);
@@ -566,18 +572,16 @@ void test_velocity_consistency_and_parity(CudaContext& ctx) {
   for (std::size_t j = 0; j < P; ++j) {
     max_rej_p_err = std::max(max_rej_p_err, std::abs(p_after_rej[j] - p_before_rej[j]));
     max_rej_phi_err = std::max(max_rej_phi_err, std::abs(st_after_rej.phi[j] - st_before_rej.phi[j]));
-    max_rej_ema_err = std::max(
-        max_rej_ema_err,
-        std::abs(st_after_rej.diag_fisher_ema[j] - st_before_rej.diag_fisher_ema[j]));
+    max_rej_ema_err =
+        std::max(max_rej_ema_err, std::abs(st_after_rej.diag_fisher_ema[j] - st_before_rej.diag_fisher_ema[j]));
   }
   CHECK(max_rej_p_err == 0.0 && max_rej_phi_err == 0.0 && max_rej_ema_err == 0.0,
         "SPRING reject_step must preserve params, velocity phi, and EMA bit-for-bit");
 
   // Prepare & COMMIT matching candidate -> must match `step_from_centered_energy_inplace` to < 1e-11!
   d_O_cand.upload(h_O.data(), B * P, ctx.stream());
-  opt_cand.prepare_and_generate_candidates_inplace(
-      ctx, d_p_cand.data(), d_O_cand.matrix_view(B, P), d_eps.data(), -2.0, 0.1, nullptr,
-      specs, d_d_arr, d_ph_arr);
+  opt_cand.prepare_and_generate_candidates_inplace(ctx, d_p_cand.data(), d_O_cand.matrix_view(B, P), d_eps.data(), -2.0,
+                                                   0.1, nullptr, specs, d_d_arr, d_ph_arr);
   opt_cand.commit_candidate(ctx, d_p_cand.data(), d_delta0.data(), d_phi0.data());
 
   const auto st_after_acc = opt_cand.download_state(ctx);
@@ -618,8 +622,8 @@ void test_velocity_consistency_and_parity(CudaContext& ctx) {
 
     GpuSpringOptimizer<double> wd_ref(wd_cfg, blocks);
     wd_ref.init(ctx, P, dp_ref.data());
-    wd_ref.step_from_centered_energy_inplace(ctx, dp_ref.data(), dO_ref.matrix_view(B, P),
-                                             d_eps.data(), -2.0, 0.1, nullptr);
+    wd_ref.step_from_centered_energy_inplace(ctx, dp_ref.data(), dO_ref.matrix_view(B, P), d_eps.data(), -2.0, 0.1,
+                                             nullptr);
     std::vector<double> p_wd_ref(P);
     dp_ref.download(p_wd_ref.data(), P, ctx.stream());
     ctx.synchronize();
@@ -642,10 +646,8 @@ void test_velocity_consistency_and_parity(CudaContext& ctx) {
         SecondOrderCandidateSpec{wd_cfg.damping.damping * 4.0, wd_cfg.norm_constraint, 1.0, true, true},
     };
     const auto wd_out = wd_cand.prepare_and_generate_candidates_inplace(
-        ctx, dp_cand.data(), dO_cand.matrix_view(B, P), d_eps.data(), -2.0, 0.1, nullptr,
-        wd_specs, dd_arr, dp_arr);
-    CHECK(wd_out[0].valid && wd_out[1].valid && wd_out[2].valid,
-          "All 3 Nullspace WD SPRING candidates must be valid");
+        ctx, dp_cand.data(), dO_cand.matrix_view(B, P), d_eps.data(), -2.0, 0.1, nullptr, wd_specs, dd_arr, dp_arr);
+    CHECK(wd_out[0].valid && wd_out[1].valid && wd_out[2].valid, "All 3 Nullspace WD SPRING candidates must be valid");
     wd_cand.commit_candidate(ctx, dp_cand.data(), d_d1.data(), d_ph1.data());
 
     std::vector<double> p_wd_cand(P), phi0_h(P), phi1_h(P);
@@ -676,10 +678,10 @@ void test_velocity_consistency_and_parity(CudaContext& ctx) {
 ferminet::opt::FermiNetConfig make_tiny_smoke_cfg(const std::string& preset,
                                                   const std::string& opt_name,
                                                   std::size_t B) {
-  auto cfg = (preset == "he") ? ferminet::opt::presets::make_atom("He")
-           : (preset == "be") ? ferminet::opt::presets::make_atom("Be")
-           : (preset == "h4") ? ferminet::opt::presets::make_h4()
-                              : ferminet::opt::presets::make_by_name(preset);
+  auto cfg = (preset == "he")   ? ferminet::opt::presets::make_atom("He")
+             : (preset == "be") ? ferminet::opt::presets::make_atom("Be")
+             : (preset == "h4") ? ferminet::opt::presets::make_h4()
+                                : ferminet::opt::presets::make_by_name(preset);
   cfg.batch_size = B;
   cfg.network.network_type = "nodusformer";
   cfg.network.determinants = 4;
@@ -754,8 +756,7 @@ void run_trainer_smoke(const char* label,
         CHECK(std::isfinite(so->nc_dyn) && so->nc_dyn >= cfg.optim.second_order.cs_nc_min - 1e-12 &&
                   so->nc_dyn <= cfg.optim.second_order.cs_nc_max + 1e-12,
               "CS-LM-TR nc_dyn must stay in [cs_nc_min, cs_nc_max]");
-        CHECK(std::isfinite(so->lambda_dyn) &&
-                  so->lambda_dyn >= cfg.optim.second_order.cs_damping_min - 1e-12 &&
+        CHECK(std::isfinite(so->lambda_dyn) && so->lambda_dyn >= cfg.optim.second_order.cs_damping_min - 1e-12 &&
                   so->lambda_dyn <= cfg.optim.second_order.cs_damping_max + 1e-12,
               "CS-LM-TR lambda_dyn must stay in [cs_damping_min, cs_damping_max]");
       }
@@ -764,13 +765,13 @@ void run_trainer_smoke(const char* label,
         CHECK(std::isfinite(so->slm_a_diag) && so->slm_a_diag > 0.0,
               "SLM diagonal shift a_diag must remain finite positive");
       }
-      std::printf("  -> E: %.5f -> %.5f Ha | cs=%lld (acc=%lld, rej=%lld, nc=%.2e, lam=%.2e) | "
-                  "slm=%lld (acc=%lld, fb=%lld, a=%.2e, keff=%d)\n",
-                  e_start, e_end,
-                  static_cast<long long>(so->cs_steps), static_cast<long long>(so->cs_accepts),
-                  static_cast<long long>(so->cs_rejects), so->nc_dyn, so->lambda_dyn,
-                  static_cast<long long>(so->slm_steps), static_cast<long long>(so->slm_accepts),
-                  static_cast<long long>(so->slm_fallbacks), so->slm_a_diag, so->last_slm_eff_dim);
+      std::printf(
+          "  -> E: %.5f -> %.5f Ha | cs=%lld (acc=%lld, rej=%lld, nc=%.2e, lam=%.2e) | "
+          "slm=%lld (acc=%lld, fb=%lld, a=%.2e, keff=%d)\n",
+          e_start, e_end, static_cast<long long>(so->cs_steps), static_cast<long long>(so->cs_accepts),
+          static_cast<long long>(so->cs_rejects), so->nc_dyn, so->lambda_dyn, static_cast<long long>(so->slm_steps),
+          static_cast<long long>(so->slm_accepts), static_cast<long long>(so->slm_fallbacks), so->slm_a_diag,
+          so->last_slm_eff_dim);
     }
   }
 }
@@ -815,8 +816,7 @@ void test_end_to_end_gpu_trainer(int gpu_id) {
     cfg.optim.second_order.slm_every = 4;
     cfg.optim.second_order.slm_warmup_steps = 2;
     cfg.optim.second_order.slm_dim = 5;
-    run_trainer_smoke<float>("H4 EK-SPRING + CS-LM-TR + FD SLM (FP32)", cfg, gpu_id, 12, true,
-                             true);
+    run_trainer_smoke<float>("H4 EK-SPRING + CS-LM-TR + FD SLM (FP32)", cfg, gpu_id, 12, true, true);
   }
   // 5F. Pretrained He 20-step convergence check (SPRING + CS-LM-TR + SLM, FP64):
   {
@@ -851,10 +851,9 @@ void test_end_to_end_gpu_trainer(int gpu_id) {
           "Pretrained He run must execute both CS-LM-TR and SLM steps");
     CHECK(e_last3 < -2.75 && e_last3 < e_first3 + 0.05,
           "Pretrained He SPRING + CS-LM-TR + SLM must reach low bound energy (< -2.75 Ha)");
-    std::printf("  -> E(first3)=%.5f -> E(last3)=%.5f Ha | cs_acc=%lld/%lld slm_acc=%lld/%lld\n",
-                e_first3, e_last3, static_cast<long long>(so->cs_accepts),
-                static_cast<long long>(so->cs_steps), static_cast<long long>(so->slm_accepts),
-                static_cast<long long>(so->slm_steps));
+    std::printf("  -> E(first3)=%.5f -> E(last3)=%.5f Ha | cs_acc=%lld/%lld slm_acc=%lld/%lld\n", e_first3, e_last3,
+                static_cast<long long>(so->cs_accepts), static_cast<long long>(so->cs_steps),
+                static_cast<long long>(so->slm_accepts), static_cast<long long>(so->slm_steps));
   }
   // 5G. He RES (CK-EKFAC) + combined CS-LM-TR + FD SLM (FP32) — verifies CK-EKFAC populates
   // non-zero Kronecker curvature inside prepare_and_generate_candidates even with skipped kfac_stats_:
@@ -888,7 +887,8 @@ void test_end_to_end_gpu_trainer(int gpu_id) {
     const auto hist = tr.run(8);
     bool all_fin = (hist.size() == 8);
     for (const auto& s : hist) {
-      if (!s.finite || !std::isfinite(s.energy) || !std::isfinite(s.variance)) all_fin = false;
+      if (!s.finite || !std::isfinite(s.energy) || !std::isfinite(s.variance))
+        all_fin = false;
     }
     const auto* so = tr.second_order_state();
     CHECK(all_fin, "RES (CK-EKFAC) + CS-LM-TR + SLM steps must all be finite");
@@ -903,15 +903,14 @@ void test_end_to_end_gpu_trainer(int gpu_id) {
     const auto it_ck = payload.opt_tensors.find("ekspring_ck_mode");
     double kd_sum = 0.0;
     if (it_kd != payload.opt_tensors.end()) {
-      for (std::size_t i = 0; i < it_kd->second.size(); ++i) kd_sum += it_kd->second[i];
+      for (std::size_t i = 0; i < it_kd->second.size(); ++i)
+        kd_sum += it_kd->second[i];
     }
     CHECK(it_ck != payload.opt_tensors.end() && it_ck->second.size() == 1 && it_ck->second[0] > 0.5,
           "RES + second_order checkpoint must persist ekspring_ck_mode == 1");
-    CHECK(kd_sum > 1.0e-6,
-          "RES + second_order (CK-EKFAC) must populate non-zero ekspring_kfac_diag");
-    std::printf("  -> E: %.5f -> %.5f Ha | cs=%lld slm=%lld | kfac_diag_sum=%.3e OK\n",
-                hist.front().energy, hist.back().energy,
-                so ? static_cast<long long>(so->cs_steps) : 0LL,
+    CHECK(kd_sum > 1.0e-6, "RES + second_order (CK-EKFAC) must populate non-zero ekspring_kfac_diag");
+    std::printf("  -> E: %.5f -> %.5f Ha | cs=%lld slm=%lld | kfac_diag_sum=%.3e OK\n", hist.front().energy,
+                hist.back().energy, so ? static_cast<long long>(so->cs_steps) : 0LL,
                 so ? static_cast<long long>(so->slm_steps) : 0LL, kd_sum);
   }
 
@@ -923,8 +922,8 @@ void test_end_to_end_gpu_trainer(int gpu_id) {
     const std::vector<double> p_base = {0.5, 0.25, 0.0, 0.25};
     const std::vector<double> w_cand = {0.5, 0.0, 0.25, 0.25};
     CorrelatedCandidateEval ev{};
-    const bool ok = compute_correlated_stage2_host(
-        4, E0.data(), E1.data(), p_base.data(), w_cand.data(), -0.05, 0.5, ev);
+    const bool ok =
+        compute_correlated_stage2_host(4, E0.data(), E1.data(), p_base.data(), w_cand.data(), -0.05, 0.5, ev);
     CHECK(ok && ev.valid_stage2 && std::isfinite(ev.delta_E) && std::isfinite(ev.se),
           "compute_correlated_stage2_host avoids 0.0 * NaN/Inf poisoning on zero-weight walkers");
 
@@ -933,7 +932,11 @@ void test_end_to_end_gpu_trainer(int gpu_id) {
     bad_nan.optim.second_order.cs_tr = true;
     bad_nan.optim.second_order.cs_ucb_kappa = std::numeric_limits<double>::quiet_NaN();
     bool threw_nan = false;
-    try { bad_nan.validate(); } catch (const std::invalid_argument&) { threw_nan = true; }
+    try {
+      bad_nan.validate();
+    } catch (const std::invalid_argument&) {
+      threw_nan = true;
+    }
     CHECK(threw_nan, "validate() rejects NaN in optim.second_order");
 
     auto bad_zora_so = ferminet::opt::presets::make_atom("He");
@@ -941,7 +944,11 @@ void test_end_to_end_gpu_trainer(int gpu_id) {
     bad_zora_so.system.relativistic.hamiltonian = "zora_so";
     bad_zora_so.optim.second_order.cs_tr = true;
     bool threw_zso = false;
-    try { bad_zora_so.validate(); } catch (const std::invalid_argument&) { threw_zso = true; }
+    try {
+      bad_zora_so.validate();
+    } catch (const std::invalid_argument&) {
+      threw_zso = true;
+    }
     CHECK(threw_zso, "validate() rejects optim.second_order under zora_so spinor Hamiltonian");
   }
 }
@@ -950,6 +957,10 @@ void test_end_to_end_gpu_trainer(int gpu_id) {
 
 int main() {
   try {
+    if (ferminet::cuda::device_count() <= 0) {
+      std::puts("SKIP: no CUDA GPU");
+      return 0;
+    }
     const int gpu_id = pick_gpu_id();
     test_config_roundtrip_and_validation();
 

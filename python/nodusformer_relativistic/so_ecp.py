@@ -4,10 +4,9 @@ from __future__ import annotations
 
 from typing import Any, Dict, Mapping, Optional, Sequence
 
-import numpy as np
-import pyscf.gto
-
-import ferminet_cpp as fc
+from nodusformer._bindings import import_ferminet_cpp
+from nodusformer._pyscf_bridge import pyscf_mol_to_ao_basis as _bridge_mol_to_ao_basis
+from nodusformer._pyscf_bridge import pyscf_mol_to_system_spec as _bridge_mol_to_system_spec
 
 
 def _strip_digits(symbol: str) -> str:
@@ -15,73 +14,25 @@ def _strip_digits(symbol: str) -> str:
 
 
 def pyscf_mol_to_system_spec(
-    mol: pyscf.gto.Mole,
+    mol: Any,
     *,
     use_effective_charges: bool = False,
-) -> fc.SystemSpec:
+) -> Any:
   """Converts a built `pyscf.gto.Mole` into `ferminet_cpp.SystemSpec` (in Bohr)."""
-  if not getattr(mol, "_built", False):
-    mol.build()
-  coords_bohr = np.asarray(mol.atom_coords(unit="Bohr"), dtype=np.float64)
-  atoms = []
-  for ia in range(mol.natm):
-    sym = _strip_digits(mol.atom_symbol(ia))
-    z_full = int(pyscf.gto.charge(sym))
-    z_eff = float(mol.atom_charge(ia))
-    n_core = max(0, int(round(z_full - z_eff)))
-    eff = bool(use_effective_charges and mol.has_ecp() and n_core > 0)
-    atoms.append(
-        fc.Atom(
-            sym,
-            z_full,
-            coords_bohr[ia].tolist(),
-            z_eff if eff else float(z_full),
-            n_core if eff else 0,
-        )
-    )
-  na, nb = mol.nelec
-  return fc.SystemSpec(atoms, [int(na), int(nb)])
+  return _bridge_mol_to_system_spec(mol, use_effective_charges=use_effective_charges)
 
 
 def pyscf_mol_to_ao_basis(
-    mol: pyscf.gto.Mole,
-) -> fc.AOBasis:
-  """Converts a built `pyscf.gto.Mole` into an exact `ferminet_cpp.AOBasis`.
-
-  Matches `mol.eval_gto('GTOval_sph')` (or `'GTOval_cart'` when `mol.cart=True`)
-  to machine precision (`~1e-15`) across s, p, d, f, g, h, i shells and general
-  contractions.
-  """
-  if not getattr(mol, "_built", False):
-    mol.build()
-  coords_bohr = np.asarray(mol.atom_coords(unit="Bohr"), dtype=np.float64)
-  shells = []
-  for ib in range(mol.nbas):
-    ia = int(mol.bas_atom(ib))
-    l_val = int(mol.bas_angular(ib))
-    n_prim = int(mol.bas_nprim(ib))
-    n_ctr = int(mol.bas_nctr(ib))
-    exps = np.asarray(mol.bas_exp(ib), dtype=np.float64)
-    # `_libcint_ctr_coeff(ib)` has shape `(n_prim, n_ctr)` with primitive radial
-    # norms and contraction self-overlap already applied by `make_bas_env`.
-    bas_env_c = np.asarray(
-        mol._libcint_ctr_coeff(ib), dtype=np.float64  # pylint: disable=protected-access
-    ).reshape(n_prim, n_ctr)
-    shells.append(
-        fc.GTOShell.from_bas_env(
-            ia,
-            coords_bohr[ia].tolist(),
-            l_val,
-            exps.tolist(),
-            bas_env_c.reshape(-1).tolist(),
-            n_ctr,
-        )
-    )
-  return fc.AOBasis(shells, bool(mol.cart))
+    mol: Any,
+) -> Any:
+  """Converts a built `pyscf.gto.Mole` into an exact `ferminet_cpp.AOBasis`."""
+  return _bridge_mol_to_ao_basis(mol)
 
 
 def _resolve_symbol_ecp(symbol: str, spec: Any) -> Optional[list]:
   """Normalises an element ECP specification into PySCF `[nelec_core, blocks]`."""
+  import pyscf.gto
+
   if spec is None or spec == "":
     return None
   if isinstance(spec, str):
@@ -109,6 +60,7 @@ def parse_pyscf_so_ecp(
   `V(r) = sum_k c_k r^{n_k - 2} exp(-alpha_k r^2)` where `SOECPPrimitive.n`
   stores `n_k = rorder` directly.
   """
+  fc = import_ferminet_cpp()
   if pyscf_mol is not None:
     if not getattr(pyscf_mol, "_built", False):
       pyscf_mol.build()

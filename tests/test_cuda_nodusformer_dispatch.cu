@@ -1,3 +1,4 @@
+#include <cstdio>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -20,8 +21,8 @@ void check_tape(CudaContext& ctx) {
   auto check = [&](bool expected) {
     current_x.upload(x.data(), x.size(), ctx.stream());
     current_w.upload(w.data(), w.size(), ctx.stream());
-    if (detail::tape_inputs_match(ctx, saved_x, current_x.data(), saved_w, current_w.data(), flag)
-        != expected) throw std::runtime_error("incorrect tape match");
+    if (detail::tape_inputs_match(ctx, saved_x, current_x.data(), saved_w, current_w.data(), flag) != expected)
+      throw std::runtime_error("incorrect tape match");
   };
   check(true);
   x.back() = -T(0);
@@ -46,9 +47,13 @@ void check_projected_v(CudaContext& ctx) {
   }
   data.upload(h.data(), h.size(), ctx.stream());
   const float* p = data.data();
-  auto take = [&](int size) { const float* start = p; p += size; return start; };
-  ProjectedV<float> f{take(pairs), take(3 * pairs), take(rows), take(rows * D),
-                      take(n), take(n), take(4 * n), take(12 * n), take(4 * n), take(12 * n)};
+  auto take = [&](int size) {
+    const float* start = p;
+    p += size;
+    return start;
+  };
+  ProjectedV<float> f{take(pairs), take(3 * pairs), take(rows),   take(rows * D), take(n),
+                      take(n),     take(4 * n),     take(12 * n), take(4 * n),    take(12 * n)};
   const float* s = take(pairs);
   const float* dq = take(3 * pairs);
   const float* dk = take(3 * pairs);
@@ -60,17 +65,17 @@ void check_projected_v(CudaContext& ctx) {
   DeviceBuffer<__half> encoded(4 * D * n);
   lap.zero(ctx.stream());
   detail_attn::assemble_l0_proj_compact_c256_kernel<float><<<rows, 128, 0, ctx.stream()>>>(
-      B, N, f.s, f.gamma, f.norm, f.alpha, f.v, f.dv, f.o, f.diagonal, f.value, f.lap,
-      dense.data(), nullptr);
+      B, N, f.s, f.gamma, f.norm, f.alpha, f.v, f.dv, f.o, f.diagonal, f.value, f.lap, dense.data(), nullptr);
+  FERMINET_CUDA_LAUNCH_CHECK();
   auto run = [&](auto tag) {
     constexpr bool streamed = decltype(tag)::value;
     const int offset = streamed ? 1 : 0;
     auto* hi = encoded.data() + offset * 2 * D * n;
     detail_dense_v::dense_v_fused_sv_grad_encode_c256_f2_kernel<N, true, streamed>
         <<<dim3(B, D), 128, (4 * N * N + 8 * N + 32) * sizeof(float), ctx.stream()>>>(
-            B, N, 13, 4, 64, s, dq, dk, streamed ? nullptr : dense.data(), local,
-            v, o, diag, lap.data() + offset * n, nullptr, hi, hi + D * n,
-            scales.data() + offset * rows * D, f);
+            B, N, 13, 4, 64, s, dq, dk, streamed ? nullptr : dense.data(), local, v, o, diag, lap.data() + offset * n,
+            nullptr, hi, hi + D * n, scales.data() + offset * rows * D, f);
+    FERMINET_CUDA_LAUNCH_CHECK();
   };
   run(std::false_type{});
   run(std::true_type{});
@@ -105,6 +110,11 @@ int main() {
   if (!nf_se::prefer_full_forward<float>(device, cfg, 128, 512) ||
       nf_se::prefer_full_forward<float>(device, cfg, 1024, 4096))
     throw std::runtime_error("unexpected default hybrid trial dispatch");
+
+  if (ferminet::cuda::device_count() <= 0) {
+    std::puts("SKIP: no CUDA GPU");
+    return 0;
+  }
 
   CudaContext ctx;
   if (nf_attn_fast::can_use_exact_tc_c256<float>(ctx))

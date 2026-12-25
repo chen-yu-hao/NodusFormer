@@ -25,3 +25,9 @@ if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_opt.c
   )
   add_test(NAME test_opt COMMAND test_opt)
 endif()
+
+if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lifecycle_controller.cpp")
+  add_executable(test_lifecycle_controller tests/test_lifecycle_controller.cpp)
+  target_link_libraries(test_lifecycle_controller PRIVATE ferminet_opt)
+  add_test(NAME test_lifecycle_controller COMMAND test_lifecycle_controller)
+endif()

@@ -1,14 +1,6 @@
 #include "ferminet/cuda/core_hole.hpp"
 
-#if defined(__CUDACC__) && !defined(__extension__)
-#define FERMINET_CUDA_CH_CU_UNDEF_EXT 1
-#define __extension__
-#endif
 #include "../ham/tables_internal.hpp"
-#if defined(FERMINET_CUDA_CH_CU_UNDEF_EXT)
-#undef __extension__
-#undef FERMINET_CUDA_CH_CU_UNDEF_EXT
-#endif
 
 #include <cuda_runtime.h>
 
@@ -66,14 +58,12 @@ __device__ __forceinline__ void sample_so3_philox_ch(std::uint64_t seed,
                                                      double R_out[9]) {
   const uint2 key = make_uint2(static_cast<std::uint32_t>(seed ^ 0x517CC1B7u),
                                static_cast<std::uint32_t>((seed >> 32) ^ 0x27220A95u));
-  const uint4 c0 = make_uint4(static_cast<std::uint32_t>(uid * 2ULL + 0ULL),
-                              static_cast<std::uint32_t>((uid * 2ULL + 0ULL) >> 32),
-                              static_cast<std::uint32_t>(step),
-                              static_cast<std::uint32_t>(step >> 32));
-  const uint4 c1 = make_uint4(static_cast<std::uint32_t>(uid * 2ULL + 1ULL),
-                              static_cast<std::uint32_t>((uid * 2ULL + 1ULL) >> 32),
-                              static_cast<std::uint32_t>(step),
-                              static_cast<std::uint32_t>(step >> 32));
+  const uint4 c0 =
+      make_uint4(static_cast<std::uint32_t>(uid * 2ULL + 0ULL), static_cast<std::uint32_t>((uid * 2ULL + 0ULL) >> 32),
+                 static_cast<std::uint32_t>(step), static_cast<std::uint32_t>(step >> 32));
+  const uint4 c1 =
+      make_uint4(static_cast<std::uint32_t>(uid * 2ULL + 1ULL), static_cast<std::uint32_t>((uid * 2ULL + 1ULL) >> 32),
+                 static_cast<std::uint32_t>(step), static_cast<std::uint32_t>(step >> 32));
   const uint4 r0 = philox4x32_10_ch(c0, key);
   const uint4 r1 = philox4x32_10_ch(c1, key);
 
@@ -167,7 +157,8 @@ __device__ __forceinline__ double eval_chi_point_dev(double rx,
     }
 
     if (sh.c2s_offset < 0) {
-      for (int m = 0; m < sh.n_ang; ++m) ang[m] = poly[m];
+      for (int m = 0; m < sh.n_ang; ++m)
+        ang[m] = poly[m];
     } else {
       const double* c2s = c2s_pool + sh.c2s_offset;
       for (int m = 0; m < sh.n_ang; ++m) {
@@ -191,9 +182,11 @@ __device__ __forceinline__ double eval_chi_point_dev(double rx,
           d_val = fma(ang[m], cc[m], d_val);
         }
         ang_dot[b_c] = d_val;
-        if (d_val != 0.0) any_nonzero = true;
+        if (d_val != 0.0)
+          any_nonzero = true;
       }
-      if (!any_nonzero) continue;
+      if (!any_nonzero)
+        continue;
 
       double rad_blk[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
       for (int p = 0; p < sh.n_prim; ++p) {
@@ -218,7 +211,8 @@ __device__ __forceinline__ double proposal_log_density_dev(double r2,
   double max_lc = -1e300;
   for (int k = 0; k < n_comp; ++k) {
     const double lc = prop_log_w_norm[k] - r2 * prop_inv_2sig2[k];
-    if (lc > max_lc) max_lc = lc;
+    if (lc > max_lc)
+      max_lc = lc;
   }
   double sum_e = 0.0;
   for (int k = 0; k < n_comp; ++k) {
@@ -232,7 +226,8 @@ __device__ __forceinline__ double proposal_radial_cdf_dev(double r,
                                                           int n_comp,
                                                           const double* __restrict__ prop_w,
                                                           const double* __restrict__ prop_sig) {
-  if (r <= 0.0) return 0.0;
+  if (r <= 0.0)
+    return 0.0;
   double acc = 0.0;
   for (int k = 0; k < n_comp; ++k) {
     const double x = r / prop_sig[k];
@@ -288,7 +283,8 @@ __global__ void core_hole_select_electrons_kernel(std::size_t B,
                                                   double* __restrict__ eval_eweight_out,
                                                   double* __restrict__ max_excl_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= B) return;
+  if (b >= B)
+    return;
 
   const T* Rw = R_b_x_d + b * static_cast<std::size_t>(3 * ne);
 
@@ -309,8 +305,7 @@ __global__ void core_hole_select_electrons_kernel(std::size_t B,
     const double dy = ry - cy;
     const double dz = rz - cz;
     const double d2 = dx * dx + dy * dy + dz * dz;
-    const double chi_m =
-        eval_chi_point_dev(rx, ry, rz, n_shells, shells, exps, norm_coeffs, c2s_pool, chi_coeffs);
+    const double chi_m = eval_chi_point_dev(rx, ry, rz, n_shells, shells, exps, norm_coeffs, c2s_pool, chi_coeffs);
 
     if (count < k) {
       int pos = count;
@@ -345,7 +340,8 @@ __global__ void core_hole_select_electrons_kernel(std::size_t B,
 
   if (sample_electrons == 1) {
     double z_sum = 0.0;
-    for (int j = 0; j < k; ++j) z_sum += fabs(best_chi[j]);
+    for (int j = 0; j < k; ++j)
+      z_sum += fabs(best_chi[j]);
 
     double probs[kMaxFastK];
     const double inv_k = 1.0 / static_cast<double>(k);
@@ -356,15 +352,14 @@ __global__ void core_hole_select_electrons_kernel(std::size_t B,
         probs[j] = (ht_eps > 0.0) ? ((1.0 - ht_eps) * bp + ht_eps * inv_k) : bp;
       }
     } else {
-      for (int j = 0; j < k; ++j) probs[j] = inv_k;
+      for (int j = 0; j < k; ++j)
+        probs[j] = inv_k;
     }
 
     const uint2 key = make_uint2(static_cast<std::uint32_t>(seed ^ 0x0C0E0001u),
                                  static_cast<std::uint32_t>((seed >> 32) ^ 0xA5A55A5Au));
-    const uint4 ctr = make_uint4(static_cast<std::uint32_t>(b),
-                                 static_cast<std::uint32_t>(b >> 32),
-                                 static_cast<std::uint32_t>(step),
-                                 static_cast<std::uint32_t>(step >> 32));
+    const uint4 ctr = make_uint4(static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(b >> 32),
+                                 static_cast<std::uint32_t>(step), static_cast<std::uint32_t>(step >> 32));
     const uint4 rv = philox4x32_10_ch(ctr, key);
     const double u_cat = u32_pair_open01_ch(rv.x, rv.y);
 
@@ -381,8 +376,10 @@ __global__ void core_hole_select_electrons_kernel(std::size_t B,
     const double chi_j = best_chi[j_idx];
     double ht_w = 0.0;
     if (ht_eps == 0.0) {
-      if (chi_j > 0.0) ht_w = z_sum;
-      else if (chi_j < 0.0) ht_w = -z_sum;
+      if (chi_j > 0.0)
+        ht_w = z_sum;
+      else if (chi_j < 0.0)
+        ht_w = -z_sum;
     } else if (probs[j_idx] > 0.0) {
       ht_w = chi_j / probs[j_idx];
     }
@@ -391,8 +388,7 @@ __global__ void core_hole_select_electrons_kernel(std::size_t B,
     eval_eweight_out[b] = ht_w;
   } else {
     for (int j = 0; j < k; ++j) {
-      eval_eidx_out[b * static_cast<std::size_t>(k) + static_cast<std::size_t>(j)] =
-          spin_offset + best_m[j];
+      eval_eidx_out[b * static_cast<std::size_t>(k) + static_cast<std::size_t>(j)] = spin_offset + best_m[j];
       eval_eweight_out[b * static_cast<std::size_t>(k) + static_cast<std::size_t>(j)] = best_chi[j];
     }
   }
@@ -408,9 +404,11 @@ __global__ void core_hole_build_se_groups_kernel(std::size_t b0,
                                                  int* __restrict__ group_q_offsets_out) {
   const std::size_t num_groups = bc * static_cast<std::size_t>(n_eval_e);
   const std::size_t g = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (g > num_groups) return;
+  if (g > num_groups)
+    return;
   group_q_offsets_out[g] = static_cast<int>(g * static_cast<std::size_t>(n_pts));
-  if (g == num_groups) return;
+  if (g == num_groups)
+    return;
   const std::size_t b_rel = g / static_cast<std::size_t>(n_eval_e);
   const std::size_t e_slot = g - b_rel * static_cast<std::size_t>(n_eval_e);
   group_walker_out[g] = static_cast<int>(b_rel);
@@ -462,7 +460,8 @@ __global__ void core_hole_build_points_kernel(std::size_t b0,
   const std::size_t pts_per_w = static_cast<std::size_t>(n_eval_e) * static_cast<std::size_t>(n_pts);
   const std::size_t total_q = bc * pts_per_w;
   const std::size_t q = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (q >= total_q) return;
+  if (q >= total_q)
+    return;
 
   const std::size_t b_rel = q / pts_per_w;
   const std::size_t rem = q - b_rel * pts_per_w;
@@ -478,15 +477,15 @@ __global__ void core_hole_build_points_kernel(std::size_t b0,
     const int ir = p_idx / n_ang;
     const int ia = p_idx - ir * n_ang;
     const std::size_t rot_uid =
-        (b * static_cast<std::size_t>(n_eval_e) + static_cast<std::size_t>(e_slot)) *
-            static_cast<std::size_t>(n_rad) +
+        (b * static_cast<std::size_t>(n_eval_e) + static_cast<std::size_t>(e_slot)) * static_cast<std::size_t>(n_rad) +
         static_cast<std::size_t>(ir);
 
     double rot[9];
     if (fixed_so3_rots_f64 != nullptr) {
       const double* src = fixed_so3_rots_f64 + rot_uid * 9ULL;
 #pragma unroll
-      for (int i = 0; i < 9; ++i) rot[i] = src[i];
+      for (int i = 0; i < 9; ++i)
+        rot[i] = src[i];
     } else {
       sample_so3_philox_ch(seed ^ 0x0C0E0002ULL, step, rot_uid, rot);
     }
@@ -504,26 +503,23 @@ __global__ void core_hole_build_points_kernel(std::size_t b0,
     const int ir = p_idx / n_ang;
     const int ia = p_idx - ir * n_ang;
     const std::size_t shell_uid =
-        (b * static_cast<std::size_t>(n_eval_e) + static_cast<std::size_t>(e_slot)) *
-            static_cast<std::size_t>(n_rad) +
+        (b * static_cast<std::size_t>(n_eval_e) + static_cast<std::size_t>(e_slot)) * static_cast<std::size_t>(n_rad) +
         static_cast<std::size_t>(ir);
 
     const uint2 key_r = make_uint2(static_cast<std::uint32_t>(seed ^ 0x0C0E0003u),
                                    static_cast<std::uint32_t>((seed >> 32) ^ 0x3C6EF372u));
-    const uint4 ctr_r = make_uint4(static_cast<std::uint32_t>(shell_uid),
-                                   static_cast<std::uint32_t>(shell_uid >> 32),
-                                   static_cast<std::uint32_t>(step),
-                                   static_cast<std::uint32_t>(step >> 32));
+    const uint4 ctr_r = make_uint4(static_cast<std::uint32_t>(shell_uid), static_cast<std::uint32_t>(shell_uid >> 32),
+                                   static_cast<std::uint32_t>(step), static_cast<std::uint32_t>(step >> 32));
     const uint4 rv = philox4x32_10_ch(ctr_r, key_r);
-    const double u_rad =
-        (static_cast<double>(ir) + u32_pair_open01_ch(rv.x, rv.y)) / static_cast<double>(n_rad);
+    const double u_rad = (static_cast<double>(ir) + u32_pair_open01_ch(rv.x, rv.y)) / static_cast<double>(n_rad);
     const double r_rad = proposal_radial_inv_cdf_dev(u_rad, n_prop_comp, prop_max_sig, prop_w, prop_sig);
 
     double rot[9];
     if (fixed_so3_rots_f64 != nullptr) {
       const double* src = fixed_so3_rots_f64 + shell_uid * 9ULL;
 #pragma unroll
-      for (int i = 0; i < 9; ++i) rot[i] = src[i];
+      for (int i = 0; i < 9; ++i)
+        rot[i] = src[i];
     } else {
       sample_so3_philox_ch(seed ^ 0x0C0E0004ULL, step, shell_uid, rot);
     }
@@ -543,20 +539,17 @@ __global__ void core_hole_build_points_kernel(std::size_t b0,
     const double sgn = (antithetic && p_idx >= half_m) ? -1.0 : 1.0;
 
     const std::size_t sample_uid =
-        (b * static_cast<std::size_t>(n_eval_e) + static_cast<std::size_t>(e_slot)) *
-            static_cast<std::size_t>(half_m) +
+        (b * static_cast<std::size_t>(n_eval_e) + static_cast<std::size_t>(e_slot)) * static_cast<std::size_t>(half_m) +
         static_cast<std::size_t>(m_pair);
 
     const uint2 key_s = make_uint2(static_cast<std::uint32_t>(seed ^ 0x0C0E0005u),
                                    static_cast<std::uint32_t>((seed >> 32) ^ 0x9E3779B9u));
     const uint4 c0 = make_uint4(static_cast<std::uint32_t>(sample_uid * 2ULL + 0ULL),
                                 static_cast<std::uint32_t>((sample_uid * 2ULL + 0ULL) >> 32),
-                                static_cast<std::uint32_t>(step),
-                                static_cast<std::uint32_t>(step >> 32));
+                                static_cast<std::uint32_t>(step), static_cast<std::uint32_t>(step >> 32));
     const uint4 c1 = make_uint4(static_cast<std::uint32_t>(sample_uid * 2ULL + 1ULL),
                                 static_cast<std::uint32_t>((sample_uid * 2ULL + 1ULL) >> 32),
-                                static_cast<std::uint32_t>(step),
-                                static_cast<std::uint32_t>(step >> 32));
+                                static_cast<std::uint32_t>(step), static_cast<std::uint32_t>(step >> 32));
     const uint4 r0 = philox4x32_10_ch(c0, key_s);
     const uint4 r1 = philox4x32_10_ch(c1, key_s);
 
@@ -573,8 +566,7 @@ __global__ void core_hole_build_points_kernel(std::size_t b0,
     // 3 standard normals from Box-Muller using remaining 3 pairs (r0.z/w, r1.x/y, r1.z/w + extra)
     const uint4 c2 = make_uint4(static_cast<std::uint32_t>(sample_uid * 2ULL + 0x80000000ULL),
                                 static_cast<std::uint32_t>((sample_uid * 2ULL + 0x80000000ULL) >> 32),
-                                static_cast<std::uint32_t>(step),
-                                static_cast<std::uint32_t>(step >> 32));
+                                static_cast<std::uint32_t>(step), static_cast<std::uint32_t>(step >> 32));
     const uint4 r2 = philox4x32_10_ch(c2, key_s);
 
     const double u0 = u32_pair_open01_ch(r0.z, r0.w);
@@ -600,8 +592,7 @@ __global__ void core_hole_build_points_kernel(std::size_t b0,
     w_pt = exp(-log_q) / static_cast<double>(n_pts);
   }
 
-  const double chi_p =
-      eval_chi_point_dev(rx, ry, rz, n_shells, shells, exps, norm_coeffs, c2s_pool, chi_coeffs);
+  const double chi_p = eval_chi_point_dev(rx, ry, rz, n_shells, shells, exps, norm_coeffs, c2s_pool, chi_coeffs);
   point_wchi_out[q] = w_pt * chi_p;
 
   if (R_disp_out != nullptr) {
@@ -622,8 +613,7 @@ __global__ void core_hole_build_points_kernel(std::size_t b0,
     move_pos_3_out[q * 3 + 2] = static_cast<T>(rz);
   }
   if (move_group_out != nullptr) {
-    move_group_out[q] = static_cast<int>(b_rel * static_cast<std::size_t>(n_eval_e) +
-                                         static_cast<std::size_t>(e_slot));
+    move_group_out[q] = static_cast<int>(b_rel * static_cast<std::size_t>(n_eval_e) + static_cast<std::size_t>(e_slot));
   }
 }
 
@@ -648,7 +638,8 @@ __global__ void core_hole_reduce_walkers_kernel(std::size_t b0,
                                                 T* __restrict__ n_local_t_out,
                                                 T* __restrict__ add_to_energy_inout) {
   const std::size_t b_rel = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b_rel >= bc) return;
+  if (b_rel >= bc)
+    return;
   const std::size_t b = b0 + b_rel;
 
   const double den_s = static_cast<double>(denom_sign[b]);
@@ -660,16 +651,19 @@ __global__ void core_hole_reduce_walkers_kernel(std::size_t b0,
     const std::size_t q_base = b_rel * pts_per_w;
     for (int e_slot = 0; e_slot < n_eval_e; ++e_slot) {
       const double e_w = eval_eweight[b * static_cast<std::size_t>(n_eval_e) + static_cast<std::size_t>(e_slot)];
-      if (e_w == 0.0) continue;
+      if (e_w == 0.0)
+        continue;
       double integral = 0.0;
       const std::size_t q_e = q_base + static_cast<std::size_t>(e_slot) * static_cast<std::size_t>(n_pts);
       for (int p = 0; p < n_pts; ++p) {
         const std::size_t qi = q_e + static_cast<std::size_t>(p);
         const double ns = static_cast<double>(num_sign[qi]);
         const double nla = static_cast<double>(num_log_abs[qi]);
-        if (!isfinite(ns) || !isfinite(nla)) continue;
+        if (!isfinite(ns) || !isfinite(nla))
+          continue;
         const double s_rat = ns * den_s;
-        if (s_rat == 0.0 || !isfinite(s_rat)) continue;
+        if (s_rat == 0.0 || !isfinite(s_rat))
+          continue;
         double dlog = nla - den_la;
         if (log_ratio_clip > 0.0) {
           dlog = fmin(dlog, log_ratio_clip);
@@ -681,8 +675,10 @@ __global__ void core_hole_reduce_walkers_kernel(std::size_t b0,
     }
   }
 
-  if (n_local_f64_out != nullptr) n_local_f64_out[b] = n_l;
-  if (n_local_t_out != nullptr) n_local_t_out[b] = static_cast<T>(n_l);
+  if (n_local_f64_out != nullptr)
+    n_local_f64_out[b] = n_l;
+  if (n_local_t_out != nullptr)
+    n_local_t_out[b] = static_cast<T>(n_l);
   if (add_to_energy_inout != nullptr && lam != 0.0) {
     add_to_energy_inout[b] = static_cast<T>(static_cast<double>(add_to_energy_inout[b]) + lam * n_l);
   }
@@ -708,9 +704,12 @@ __global__ void core_hole_reduce_summary_kernel(std::size_t B,
   double acc_n = 0.0;
   double max_ex = 0.0;
   for (std::size_t b = tid; b < B; b += blockDim.x) {
-    if (d_e_h != nullptr) acc_e += static_cast<double>(d_e_h[b]);
-    if (d_n_chi != nullptr) acc_n += d_n_chi[b];
-    if (d_max_excl != nullptr) max_ex = fmax(max_ex, d_max_excl[b]);
+    if (d_e_h != nullptr)
+      acc_e += static_cast<double>(d_e_h[b]);
+    if (d_n_chi != nullptr)
+      acc_n += d_n_chi[b];
+    if (d_max_excl != nullptr)
+      max_ex = fmax(max_ex, d_max_excl[b]);
   }
   s_e[tid] = acc_e;
   s_n[tid] = acc_n;
@@ -876,8 +875,7 @@ void GpuCoreHoleProjector<T>::upload_tables() {
   impl_->n_spin = cp.n_spin();
   impl_->k = cp.k_electrons();
   if (impl_->k > kMaxFastK) {
-    throw std::invalid_argument(
-        "GpuCoreHoleProjector: num_electrons k exceeds kernel register cap (32)");
+    throw std::invalid_argument("GpuCoreHoleProjector: num_electrons k exceeds kernel register cap (32)");
   }
   impl_->n_eval_e = cp.n_eval_electrons();
   impl_->n_pts = cp.n_points_per_electron();
@@ -948,16 +946,24 @@ void GpuCoreHoleProjector<T>::upload_tables() {
   }
 
   impl_->n_shells = static_cast<int>(h_shells.size());
-  if (!h_shells.empty()) impl_->d_shells.upload(h_shells.data(), h_shells.size());
-  if (!h_exps.empty()) impl_->d_exps.upload(h_exps.data(), h_exps.size());
-  if (!h_coeffs.empty()) impl_->d_norm_coeffs.upload(h_coeffs.data(), h_coeffs.size());
-  if (!h_c2s.empty()) impl_->d_c2s_pool.upload(h_c2s.data(), h_c2s.size());
-  if (!h_chi.empty()) impl_->d_chi_coeffs.upload(h_chi.data(), h_chi.size());
+  if (!h_shells.empty())
+    impl_->d_shells.upload(h_shells.data(), h_shells.size());
+  if (!h_exps.empty())
+    impl_->d_exps.upload(h_exps.data(), h_exps.size());
+  if (!h_coeffs.empty())
+    impl_->d_norm_coeffs.upload(h_coeffs.data(), h_coeffs.size());
+  if (!h_c2s.empty())
+    impl_->d_c2s_pool.upload(h_c2s.data(), h_c2s.size());
+  if (!h_chi.empty())
+    impl_->d_chi_coeffs.upload(h_chi.data(), h_chi.size());
 
   // Quadrature / spherical design tables:
-  if (!cp.rad_r().empty()) impl_->d_rad_r.upload(cp.rad_r().data(), cp.rad_r().size());
-  if (!cp.rad_w().empty()) impl_->d_rad_w.upload(cp.rad_w().data(), cp.rad_w().size());
-  if (!cp.ang_pts().empty()) impl_->d_ang_pts.upload(cp.ang_pts().data(), cp.ang_pts().size());
+  if (!cp.rad_r().empty())
+    impl_->d_rad_r.upload(cp.rad_r().data(), cp.rad_r().size());
+  if (!cp.rad_w().empty())
+    impl_->d_rad_w.upload(cp.rad_w().data(), cp.rad_w().size());
+  if (!cp.ang_pts().empty())
+    impl_->d_ang_pts.upload(cp.ang_pts().data(), cp.ang_pts().size());
 
   // Gaussian mixture proposal tables (for importance & stratified):
   if (!cp.proposal().empty()) {
@@ -975,7 +981,8 @@ void GpuCoreHoleProjector<T>::upload_tables() {
       const double s2 = prop.sigmas[i] * prop.sigmas[i];
       h_log_wn[i] = std::log(prop.weights[i]) - 1.5 * std::log(kTwoPi * s2);
       h_inv2s2[i] = 1.0 / (2.0 * s2);
-      if (prop.sigmas[i] > max_s) max_s = prop.sigmas[i];
+      if (prop.sigmas[i] > max_s)
+        max_s = prop.sigmas[i];
     }
     h_cdf.back() = 1.0;
     impl_->prop_max_sig = max_s;
@@ -1003,15 +1010,15 @@ void GpuCoreHoleProjector<T>::eval_batch(CudaContext& ctx,
                                          T* d_add_to_energy,
                                          const double* d_fixed_so3_rotations_f64,
                                          const GpuSingleElectronBatchFn<T>& se_fn) const {
-  if (batch_size == 0) return;
+  if (batch_size == 0)
+    return;
   if (!log_psi_fn) {
     throw std::invalid_argument("GpuCoreHoleProjector::eval_batch: log_psi_fn is empty");
   }
   ctx.bind_device();
 
   const std::size_t D = static_cast<std::size_t>(3 * impl_->ne);
-  const std::size_t pts_per_w =
-      static_cast<std::size_t>(impl_->n_eval_e) * static_cast<std::size_t>(impl_->n_pts);
+  const std::size_t pts_per_w = static_cast<std::size_t>(impl_->n_eval_e) * static_cast<std::size_t>(impl_->n_pts);
 
   DeviceArenaScope scope(ctx.arena());
 
@@ -1028,20 +1035,17 @@ void GpuCoreHoleProjector<T>::eval_batch(CudaContext& ctx,
 
   // 1. Select top-k electrons (or HT sample 1 electron), evaluate `\chi(r_j)` and `max_chi_excl`:
   int* d_eval_eidx = ctx.arena().alloc<int>(batch_size * static_cast<std::size_t>(impl_->n_eval_e));
-  double* d_eval_eweight =
-      ctx.arena().alloc<double>(batch_size * static_cast<std::size_t>(impl_->n_eval_e));
-  double* d_max_excl =
-      (d_max_excl_f64_out != nullptr) ? d_max_excl_f64_out : ctx.arena().alloc<double>(batch_size);
+  double* d_eval_eweight = ctx.arena().alloc<double>(batch_size * static_cast<std::size_t>(impl_->n_eval_e));
+  double* d_max_excl = (d_max_excl_f64_out != nullptr) ? d_max_excl_f64_out : ctx.arena().alloc<double>(batch_size);
 
   constexpr unsigned int kThreads = 256;
   const unsigned int w_blocks = static_cast<unsigned int>((batch_size + kThreads - 1) / kThreads);
   core_hole_select_electrons_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
-      batch_size, impl_->ne, impl_->spin_offset, impl_->n_spin, impl_->k,
-      impl_->sample_electrons, impl_->ht_eps,
-      impl_->center[0], impl_->center[1], impl_->center[2],
-      impl_->n_shells, impl_->d_shells.data(), impl_->d_exps.data(),
-      impl_->d_norm_coeffs.data(), impl_->d_c2s_pool.data(), impl_->d_chi_coeffs.data(),
+      batch_size, impl_->ne, impl_->spin_offset, impl_->n_spin, impl_->k, impl_->sample_electrons, impl_->ht_eps,
+      impl_->center[0], impl_->center[1], impl_->center[2], impl_->n_shells, impl_->d_shells.data(),
+      impl_->d_exps.data(), impl_->d_norm_coeffs.data(), impl_->d_c2s_pool.data(), impl_->d_chi_coeffs.data(),
       base_seed, step, d_R_b_x_d, d_eval_eidx, d_eval_eweight, d_max_excl);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   // 2. Chunk walkers so `bc * pts_per_w <= max_quad_batch_` — ZERO host sync between chunks!
   const bool use_se = static_cast<bool>(se_fn);
@@ -1060,17 +1064,14 @@ void GpuCoreHoleProjector<T>::eval_batch(CudaContext& ctx,
 
     const unsigned int q_blocks = static_cast<unsigned int>((chunk_evals + kThreads - 1) / kThreads);
     core_hole_build_points_kernel<T><<<q_blocks, kThreads, 0, ctx.stream()>>>(
-        b0, bc, impl_->ne, impl_->n_eval_e, impl_->n_pts,
-        impl_->estimator_kind, impl_->n_rad, impl_->n_ang, impl_->antithetic,
-        impl_->center[0], impl_->center[1], impl_->center[2],
-        impl_->d_rad_r.data(), impl_->d_rad_w.data(), impl_->d_ang_pts.data(),
-        impl_->n_prop_comp, impl_->prop_max_sig,
-        impl_->d_prop_w.data(), impl_->d_prop_cdf.data(), impl_->d_prop_sig.data(),
-        impl_->d_prop_log_w_norm.data(), impl_->d_prop_inv_2sig2.data(),
-        impl_->n_shells, impl_->d_shells.data(), impl_->d_exps.data(),
-        impl_->d_norm_coeffs.data(), impl_->d_c2s_pool.data(), impl_->d_chi_coeffs.data(),
-        d_R_b_x_d, d_eval_eidx, d_fixed_so3_rotations_f64, base_seed, step,
-        d_R_disp, d_move_pos_3, d_move_group, d_point_wchi);
+        b0, bc, impl_->ne, impl_->n_eval_e, impl_->n_pts, impl_->estimator_kind, impl_->n_rad, impl_->n_ang,
+        impl_->antithetic, impl_->center[0], impl_->center[1], impl_->center[2], impl_->d_rad_r.data(),
+        impl_->d_rad_w.data(), impl_->d_ang_pts.data(), impl_->n_prop_comp, impl_->prop_max_sig, impl_->d_prop_w.data(),
+        impl_->d_prop_cdf.data(), impl_->d_prop_sig.data(), impl_->d_prop_log_w_norm.data(),
+        impl_->d_prop_inv_2sig2.data(), impl_->n_shells, impl_->d_shells.data(), impl_->d_exps.data(),
+        impl_->d_norm_coeffs.data(), impl_->d_c2s_pool.data(), impl_->d_chi_coeffs.data(), d_R_b_x_d, d_eval_eidx,
+        d_fixed_so3_rotations_f64, base_seed, step, d_R_disp, d_move_pos_3, d_move_group, d_point_wchi);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     // Batched wavefunction forward evaluation across all displaced walkers in this chunk:
     if (use_se) {
@@ -1080,11 +1081,10 @@ void GpuCoreHoleProjector<T>::eval_batch(CudaContext& ctx,
       int* d_group_q_offsets = ctx.arena().alloc<int>(num_groups + 1);
       const unsigned int g_blocks = static_cast<unsigned int>((num_groups + 1 + kThreads - 1) / kThreads);
       core_hole_build_se_groups_kernel<<<g_blocks, kThreads, 0, ctx.stream()>>>(
-          b0, bc, impl_->n_eval_e, impl_->n_pts, d_eval_eidx,
-          d_group_walker, d_group_elec, d_group_q_offsets);
-      se_fn(ctx, bc, d_R_b_x_d + b0 * D, num_groups, chunk_evals,
-            d_group_walker, d_group_elec, d_group_q_offsets, d_move_group,
-            d_move_pos_3, d_num_sign, d_num_log_abs);
+          b0, bc, impl_->n_eval_e, impl_->n_pts, d_eval_eidx, d_group_walker, d_group_elec, d_group_q_offsets);
+      FERMINET_CUDA_LAUNCH_CHECK();
+      se_fn(ctx, bc, d_R_b_x_d + b0 * D, num_groups, chunk_evals, d_group_walker, d_group_elec, d_group_q_offsets,
+            d_move_group, d_move_pos_3, d_num_sign, d_num_log_abs);
     } else {
       log_psi_fn(ctx, chunk_evals, d_R_disp, d_num_sign, d_num_log_abs);
     }
@@ -1092,34 +1092,33 @@ void GpuCoreHoleProjector<T>::eval_batch(CudaContext& ctx,
     // Reduce displaced evaluations into per-walker `N_L(R_b)` and optionally add `lam * N_L`:
     const unsigned int c_blocks = static_cast<unsigned int>((bc + kThreads - 1) / kThreads);
     core_hole_reduce_walkers_kernel<T><<<c_blocks, kThreads, 0, ctx.stream()>>>(
-        b0, bc, impl_->n_eval_e, impl_->n_pts, impl_->log_ratio_clip, lam,
-        den_s_ptr, den_la_ptr, d_num_sign, d_num_log_abs,
-        d_eval_eweight, d_point_wchi,
-        d_n_local_f64_out, d_n_local_t_out, d_add_to_energy);
+        b0, bc, impl_->n_eval_e, impl_->n_pts, impl_->log_ratio_clip, lam, den_s_ptr, den_la_ptr, d_num_sign,
+        d_num_log_abs, d_eval_eweight, d_point_wchi, d_n_local_f64_out, d_n_local_t_out, d_add_to_energy);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
 template <typename T>
-ham::CoreHoleBatchSummary GpuCoreHoleProjector<T>::summarize_batch_device(
-    CudaContext& ctx,
-    std::size_t batch_size,
-    const T* d_e_h,
-    const double* d_n_chi_f64,
-    const double* d_max_excl_f64,
-    double lam) {
+ham::CoreHoleBatchSummary GpuCoreHoleProjector<T>::summarize_batch_device(CudaContext& ctx,
+                                                                          std::size_t batch_size,
+                                                                          const T* d_e_h,
+                                                                          const double* d_n_chi_f64,
+                                                                          const double* d_max_excl_f64,
+                                                                          double lam) {
   ham::CoreHoleBatchSummary out;
   out.lam = lam;
-  if (batch_size == 0) return out;
+  if (batch_size == 0)
+    return out;
   ctx.bind_device();
 
   DeviceArenaScope scope(ctx.arena());
   double* d_out5 = ctx.arena().alloc<double>(5);
-  core_hole_reduce_summary_kernel<T><<<1, 256, 0, ctx.stream()>>>(
-      batch_size, d_e_h, d_n_chi_f64, d_max_excl_f64, d_out5);
+  core_hole_reduce_summary_kernel<T>
+      <<<1, 256, 0, ctx.stream()>>>(batch_size, d_e_h, d_n_chi_f64, d_max_excl_f64, d_out5);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   double* h_out5 = ctx.staging_ptr<double>(5);
-  FERMINET_CUDA_CHECK(cudaMemcpyAsync(
-      h_out5, d_out5, 5 * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_out5, d_out5, 5 * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
   ctx.synchronize();
 
   out.e_h = h_out5[0];

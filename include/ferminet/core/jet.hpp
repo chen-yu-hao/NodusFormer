@@ -36,10 +36,7 @@ class JetView {
       : data_(data), coord_dim_(coord_dim), num_tokens_(1), channels_(feat_dim) {}
 
   /// Construct a token-batched 2D JetView (`[T_tokens, C_channels]`, flat size `M = T * C`).
-  constexpr JetView(T* data,
-                    std::size_t coord_dim,
-                    std::size_t num_tokens,
-                    std::size_t channels) noexcept
+  constexpr JetView(T* data, std::size_t coord_dim, std::size_t num_tokens, std::size_t channels) noexcept
       : data_(data), coord_dim_(coord_dim), num_tokens_(num_tokens), channels_(channels) {}
 
   template <typename U = T, typename = std::enable_if_t<!std::is_const_v<U>>>
@@ -48,11 +45,11 @@ class JetView {
   }
 
   constexpr T* data() const noexcept { return data_; }
-  constexpr std::size_t coord_dim() const noexcept { return coord_dim_; }   ///< `D = 3 * N_e`
+  constexpr std::size_t coord_dim() const noexcept { return coord_dim_; }  ///< `D = 3 * N_e`
   constexpr std::size_t num_planes() const noexcept { return coord_dim_ + 2; }
-  constexpr std::size_t num_tokens() const noexcept { return num_tokens_; } ///< `T`
-  constexpr std::size_t channels() const noexcept { return channels_; }     ///< `C`
-  constexpr std::size_t flat_dim() const noexcept { return num_tokens_ * channels_; } ///< `M = T*C`
+  constexpr std::size_t num_tokens() const noexcept { return num_tokens_; }            ///< `T`
+  constexpr std::size_t channels() const noexcept { return channels_; }                ///< `C`
+  constexpr std::size_t flat_dim() const noexcept { return num_tokens_ * channels_; }  ///< `M = T*C`
   constexpr std::size_t total_size() const noexcept { return (coord_dim_ + 2) * flat_dim(); }
   constexpr bool empty() const noexcept { return flat_dim() == 0; }
 
@@ -117,15 +114,10 @@ class Jet {
   Jet() noexcept = default;
 
   /// Allocate a 1D feature-vector Jet of shape `(D + 2, 1, M)`.
-  Jet(std::size_t coord_dim, std::size_t feat_dim, bool zero_init = true) {
-    resize(coord_dim, 1, feat_dim, zero_init);
-  }
+  Jet(std::size_t coord_dim, std::size_t feat_dim, bool zero_init = true) { resize(coord_dim, 1, feat_dim, zero_init); }
 
   /// Allocate a token-batched Jet of shape `(D + 2, T_tokens, C_channels)`.
-  Jet(std::size_t coord_dim,
-      std::size_t num_tokens,
-      std::size_t channels,
-      bool zero_init = true) {
+  Jet(std::size_t coord_dim, std::size_t num_tokens, std::size_t channels, bool zero_init = true) {
     resize(coord_dim, num_tokens, channels, zero_init);
   }
 
@@ -133,10 +125,7 @@ class Jet {
     resize(coord_dim, 1, feat_dim, zero_init);
   }
 
-  void resize(std::size_t coord_dim,
-              std::size_t num_tokens,
-              std::size_t channels,
-              bool zero_init = true) {
+  void resize(std::size_t coord_dim, std::size_t num_tokens, std::size_t channels, bool zero_init = true) {
     coord_dim_ = coord_dim;
     num_tokens_ = num_tokens;
     channels_ = channels;
@@ -171,9 +160,7 @@ class Jet {
 
   void set_zero() noexcept { storage_.set_zero(); }
 
-  JetView<T> view() noexcept {
-    return JetView<T>(storage_.data(), coord_dim_, num_tokens_, channels_);
-  }
+  JetView<T> view() noexcept { return JetView<T>(storage_.data(), coord_dim_, num_tokens_, channels_); }
   JetView<const T> view() const noexcept {
     return JetView<const T>(storage_.data(), coord_dim_, num_tokens_, channels_);
   }
@@ -201,10 +188,7 @@ inline JetView<T> make_arena_jet(Arena& arena,
 }
 
 template <typename T = double>
-inline JetView<T> make_arena_jet(Arena& arena,
-                                 std::size_t coord_dim,
-                                 std::size_t feat_dim,
-                                 bool zero_init = false) {
+inline JetView<T> make_arena_jet(Arena& arena, std::size_t coord_dim, std::size_t feat_dim, bool zero_init = false) {
   return make_arena_jet<T>(arena, coord_dim, 1, feat_dim, zero_init);
 }
 
@@ -237,14 +221,11 @@ void add_bias_jet(const double* bias, JetView<double> x) noexcept;
 void concat_channels_jet(const ConstJetView* ins, std::size_t count, JetView<double> out) noexcept;
 
 /// Mean-pool tokens `[t_begin, t_end)` of `in` (`[T, C]`) into `out` (`[1, C]`).
-void mean_tokens_jet(ConstJetView in,
-                     std::size_t t_begin,
-                     std::size_t t_end,
-                     JetView<double> out) noexcept;
+void mean_tokens_jet(ConstJetView in, std::size_t t_begin, std::size_t t_end, JetView<double> out) noexcept;
 
 /// Exact 3D Euclidean norm jet: for `vec3_in` of shape `[T, 3]`, computes `r_t = ||vec3_in[t]||_2`
 /// into `norm_out` of shape `[T, 1]`.
-void l2_norm_3d_jet(ConstJetView vec3_in, JetView<double> norm_out) noexcept;
+void l2_norm_3d_jet(ConstJetView vec3_in, JetView<double> norm_out);
 
 // -----------------------------------------------------------------------------
 // Fused Single-GEMM Linear Layer & Bilinear Matrix Multiply Jets
@@ -253,10 +234,7 @@ void l2_norm_3d_jet(ConstJetView vec3_in, JetView<double> norm_out) noexcept;
 /// Exact Forward-Laplacian of `Y = X * W + b`:
 /// `in` has shape `(D, T, C_in)`, `W` has shape `(C_in, C_out)`, optional `bias` has length `C_out`,
 /// `out` has shape `(D, T, C_out)`. Executed as ONE SINGLE MKL `cblas_dgemm` call!
-void linear_jet(ConstJetView in,
-                ConstMatrixView W,
-                const double* bias,
-                JetView<double> out) noexcept;
+void linear_jet(ConstJetView in, ConstMatrixView W, const double* bias, JetView<double> out) noexcept;
 
 /// Exact Forward-Laplacian of general matrix product `C = alpha * A * op(B)`:
 /// `A` has tokens/channels `[M, K]`, `B` has `[K, N]` (`kNoTrans`) or `[N, K]` (`kTrans`),
@@ -302,21 +280,14 @@ void mul_jet(ConstJetView a, ConstJetView b, JetView<double> out) noexcept;
 /// Exact Forward-Laplacian of LayerNorm along each token's `C`-channel vector:
 /// `y_{t, c} = gamma_c * (x_{t, c} - mean_t) / sqrt(var_t + eps) + beta_c`.
 /// `gamma` and `beta` may be `nullptr` (defaults: `gamma = 1`, `beta = 0`).
-void layernorm_jet(ConstJetView in,
-                   const double* gamma,
-                   const double* beta,
-                   double eps,
-                   JetView<double> out) noexcept;
+void layernorm_jet(ConstJetView in, const double* gamma, const double* beta, double eps, JetView<double> out);
 
 /// Exact Forward-Laplacian of RMSNorm along each token's `C`-channel vector:
 /// `y_{t, c} = gamma_c * x_{t, c} / sqrt(mean_c(x_{t, c}^2) + eps)` (`gamma` may be `nullptr` -> `1`).
-void rmsnorm_jet(ConstJetView in,
-                 const double* gamma,
-                 double eps,
-                 JetView<double> out) noexcept;
+void rmsnorm_jet(ConstJetView in, const double* gamma, double eps, JetView<double> out);
 
 /// Exact Forward-Laplacian of row-wise Softmax along each token's `C`-channel logits (`[T, C]`).
-void softmax_jet(ConstJetView in, JetView<double> out) noexcept;
+void softmax_jet(ConstJetView in, JetView<double> out);
 
 /// Exact Forward-Laplacian of Multi-Head Scaled Dot-Product Attention on projected `Q, K, V`:
 /// `Q` is `[T_q, num_heads * head_dim]`, `K, V` are `[T_kv, num_heads * head_dim]`,
@@ -352,9 +323,9 @@ void attention_jet(ConstJetView query,
 struct SlaterSlogdetJetOutput {
   double sign = 0.0;
   double logabsdet = -std::numeric_limits<double>::infinity();
-  double lap = 0.0;             ///< `Delta_r ln|det A|`
-  Tensor<double> grad;          ///< `[D]` vector `nabla_r ln|det A|`
-  Tensor<double> grad_A_bar;    ///< `[N, N]` reverse-mode VJP sensitivity `d(ln|det A|)/dA = A^{-T}`
+  double lap = 0.0;           ///< `Delta_r ln|det A|`
+  Tensor<double> grad;        ///< `[D]` vector `nabla_r ln|det A|`
+  Tensor<double> grad_A_bar;  ///< `[N, N]` reverse-mode VJP sensitivity `d(ln|det A|)/dA = A^{-T}`
   int info = 0;
 };
 
@@ -371,10 +342,7 @@ void slater_slogdet_jet(ConstMatrixView A,
                         Arena* scratch = nullptr);
 
 /// Overload taking a `ConstJetView` representing an `N x N` orbital matrix (`flat_dim() == N * N`).
-void slater_slogdet_jet(ConstJetView A_jet,
-                        std::size_t N,
-                        SlaterSlogdetJetOutput& out,
-                        Arena* scratch = nullptr);
+void slater_slogdet_jet(ConstJetView A_jet, std::size_t N, SlaterSlogdetJetOutput& out, Arena* scratch = nullptr);
 
 /// Combine `num_dets` signed determinant jets `Psi = sum_{k=0}^{num_dets-1} w_k * s_k * exp(l_k)`
 /// in the log domain (`logdet_matmul` in `network_blocks.py`) with exact Forward-Laplacian propagation

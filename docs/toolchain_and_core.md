@@ -11,24 +11,23 @@
   - **Caches**: 32 KiB L1d/core (1.8 MiB total), 1 MiB L2/core (56 MiB total), 38.5 MiB L3/socket (77 MiB total)
   - **RAM**: ~385 GiB DDR4 across 2 NUMA nodes (~192 GiB/socket)
   - **SIMD ISA**: Full **AVX-512** (`avx512f`, `avx512dq`, `avx512bw`, `avx512vl`, `avx512cd`), `fma` (dual 512-bit FMA units/core = 32 FP64 FLOPs/cycle/core), `avx2`, `bmi1`, `bmi2`
-- **GPU**: None attached (`lspci` shows ASPEED BMC VGA only; no NVIDIA GPU hardware, though an NFS `nvcc` 11.8 binary exists at `/home/xdy/software/cuda-11.8/bin/nvcc`). All production compute targets the 56-core / 112-thread AVX-512 CPU engine.
+- **GPU**: None attached (`lspci` shows ASPEED BMC VGA only; no NVIDIA GPU hardware on login node, though `$CUDA_HOME/bin/nvcc` is available on the cluster). All CPU production compute targets the 56-core / 112-thread AVX-512 CPU engine.
 
 ### 1.2 Compilers, Build Tools & Libraries
 
 | Component | Selected / Primary Path | Version / Notes | Fallback / Alternatives |
 |---|---|---|---|
-| **C++ Compiler** | `/opt/rh/gcc-toolset-12/root/usr/bin/g++` | **GCC 12.2.1** (auto-selected in `CMakeLists.txt`, C++17, `-O3 -march=native -fopenmp`) | `/usr/bin/g++` (**GCC 11.3.1**), `/opt/rh/gcc-toolset-12/.../libgomp.so` |
-| **Build System** | `/usr/bin/cmake` + `/usr/bin/make` | **CMake 3.20.2** | `CMAKE_EXPORT_COMPILE_COMMANDS=ON` |
-| **BLAS / LAPACK** | `/home/lyl/anaconda3/lib/libmkl_*.so` | **Intel oneMKL 2025.0.3** (`INTEL_MKL_VERSION = 20250300`, `libmkl_avx512.so.2` kernel dispatch) | System Netlib `/usr/lib64/libblas.so.3.9.0` + `liblapack.so.3.9.0` |
-| **MKL Headers** | `/home/lyl/anaconda3/envs/pyscf/include` | `mkl.h`, `mkl_cblas.h`, `mkl_service.h` (also portable `extern "C"` CBLAS/LAPACK declarations when headers are absent) | `/home/lyl/anaconda3/envs/pyscf-new/include` |
+| **C++ Compiler** | `g++` (via `CXX` / `CMAKE_CXX_COMPILER`) | **GCC 11+ / 12+** (C++17, `-O3 -march=native -fopenmp`) | Standard system `g++` |
+| **Build System** | `cmake` + `make`/`ninja` | **CMake >= 3.20** | `CMAKE_EXPORT_COMPILE_COMMANDS=ON` |
+| **BLAS / LAPACK** | `$MKLROOT/lib` or `$CONDA_PREFIX/lib/libmkl_*.so` | **Intel oneMKL** (`libmkl_avx512.so.2` kernel dispatch) | System/Conda `OpenBLAS` + `LAPACK` via `find_package(BLAS/LAPACK)` |
+| **MKL Headers** | `$MKLROOT/include` or `$CONDA_PREFIX/include` | `mkl.h`, `mkl_cblas.h`, `mkl_service.h` (also portable `extern "C"` CBLAS/LAPACK declarations when headers are absent) | `$VIRTUAL_ENV/include` |
 | **OpenMP** | GCC `libgomp` (`OpenMP::OpenMP_CXX`) | Paired with `libmkl_gnu_thread.so` (`-DFERMINET_MKL_SEQUENTIAL=ON` also supported) — **zero `libgomp`/`libiomp5` runtime conflict** | Single-thread fallback if `-DFERMINET_ENABLE_OPENMP=OFF` |
-| **pybind11** | `/home/lyl/anaconda3/pkgs/pybind11-global-2.13.6-pyh217bc35_3/include` | **pybind11 2.13.6** (also in `envs/skala-cpu/include` and `envs/pyscf-new/.../pybind11/include`) | Auto-discovered in `CMakeLists.txt` (`FERMINET_PYBIND11_INCLUDE_DIR`) |
-| **Eigen3** | `/home/lyl/anaconda3/pkgs/eigen-3.4.0-h54a6638_2/include/eigen3` | **Eigen 3.4.0** (optional; `ferminet_core` has zero external header dependency) | `eigen-5.0.1` in conda `pkgs/` |
+| **pybind11** | `$CONDA_PREFIX` / `python -m pybind11 --cmakedir` | **pybind11 >= 2.12** | Auto-discovered in `cmake/bindings.cmake` (`find_package(pybind11 CONFIG)`) |
 
 ### 1.3 Critical Build & Threading Choices
 1. **IEEE-Safe Fast Optimization**: `CMakeLists.txt` compiles Release builds with `-O3 -DNDEBUG -march=native -fopenmp -fno-math-errno -fno-trapping-math -funroll-loops` (deliberately avoiding `-ffinite-math-only` / `-ffast-math` so `slogdet` nodal `log(0) = -inf`, `logsumexp`, and VMC NaN-recovery checks remain exact).
 2. **Zero Nested Thread Oversubscription**: Linking `libmkl_intel_lp64.so + libmkl_gnu_thread.so + libmkl_core.so` uses GNU `libgomp` everywhere. Inside `parallel_for_walkers`, `linalg::ScopedBlasSingleThread` calls `mkl_set_num_threads_local(1)` so each OpenMP walker thread runs uncontended single-core AVX-512 MKL kernels, while outside walker loops (e.g., global SPRING `N_walkers x N_walkers` Gram Cholesky solve), MKL uses full multi-core parallelism automatically.
-3. **Built-in RPATH**: `CMAKE_BUILD_RPATH` embeds `/home/lyl/anaconda3/lib` so binaries run directly without `LD_LIBRARY_PATH` wrappers.
+3. **Build-Tree RPATH**: Standard CMake `BUILD_RPATH` links resolved BLAS/MKL/CUDA libraries cleanly so build-tree binaries run directly.
 
 ---
 
@@ -117,8 +116,7 @@ All 20 `jet.hpp` operator tests (evaluated on curved nonlinear coordinate maps w
 
 ### 3.3 Build & Test Commands
 ```bash
-cd /data2/lyl/VMC/ferminet_cpp/build_core
-cmake .. -DCMAKE_BUILD_TYPE=Release
-cmake --build . -j 16
-ctest --output-on-failure -V
+cmake -S . -B build_core -DCMAKE_BUILD_TYPE=Release
+cmake --build build_core -j 16
+ctest --test-dir build_core --output-on-failure -V
 ```

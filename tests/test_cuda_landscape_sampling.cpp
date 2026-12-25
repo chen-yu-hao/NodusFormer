@@ -2,9 +2,12 @@
 //   1. Config CLI/JSON/validation round-trip (`optim.landscape.*`)
 //   2. Parallel weighted median fix in `GpuLossClipper<T>::clip_and_weight`
 //   3. Device kernels in `src/cuda/opt_landscape_sampling.cuh` (tempered Born, off-policy IS, systematic resample)
-//   4. #2 Adaptive Tempered-Born |Psi|^alpha-MCMC (unbiased Born E_L across all MCMC kernels + ESS controller + exact alpha=2 final/eval)
-//   5. #8 Adiabatic Electronic Homotopy Continuation (Mode A over-repulsion & Mode B soft-cusp + exact (1,0) after T_hom & in evaluate_energy)
-//   6. #7 Off-Policy Multi-Step OP-NP (no frozen E_L, ESS/KL/energy rollback gate) + FS-coupled adaptive rejuvenation + evaluate_ema_energy()
+//   4. #2 Adaptive Tempered-Born |Psi|^alpha-MCMC (unbiased Born E_L across all MCMC kernels + ESS controller + exact
+//   alpha=2 final/eval)
+//   5. #8 Adiabatic Electronic Homotopy Continuation (Mode A over-repulsion & Mode B soft-cusp + exact (1,0) after
+//   T_hom & in evaluate_energy)
+//   6. #7 Off-Policy Multi-Step OP-NP (no frozen E_L, ESS/KL/energy rollback gate) + FS-coupled adaptive rejuvenation +
+//   evaluate_ema_energy()
 //   7. Zero regression when all flags are disabled
 
 #include <algorithm>
@@ -36,24 +39,24 @@ namespace {
 
 int g_failures = 0;
 
-#define CHECK(cond, msg)                                                                           \
-  do {                                                                                             \
-    if (!(cond)) {                                                                                 \
-      std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));                       \
-      ++g_failures;                                                                                \
-    }                                                                                              \
+#define CHECK(cond, msg)                                                     \
+  do {                                                                       \
+    if (!(cond)) {                                                           \
+      std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
+      ++g_failures;                                                          \
+    }                                                                        \
   } while (0)
 
-#define CHECK_NEAR(a, b, tol, msg)                                                                 \
-  do {                                                                                             \
-    const double _a = static_cast<double>(a);                                                      \
-    const double _b = static_cast<double>(b);                                                      \
-    const double _d = std::fabs(_a - _b);                                                          \
-    if (!std::isfinite(_a) || !std::isfinite(_b) || _d > (tol)) {                                  \
-      std::fprintf(stderr, "[FAIL] %s:%d: %s (got %.12g, exp %.12g, diff %.3e > %.3e)\n",          \
-                   __FILE__, __LINE__, (msg), _a, _b, _d, static_cast<double>(tol));               \
-      ++g_failures;                                                                                \
-    }                                                                                              \
+#define CHECK_NEAR(a, b, tol, msg)                                                                                   \
+  do {                                                                                                               \
+    const double _a = static_cast<double>(a);                                                                        \
+    const double _b = static_cast<double>(b);                                                                        \
+    const double _d = std::fabs(_a - _b);                                                                            \
+    if (!std::isfinite(_a) || !std::isfinite(_b) || _d > (tol)) {                                                    \
+      std::fprintf(stderr, "[FAIL] %s:%d: %s (got %.12g, exp %.12g, diff %.3e > %.3e)\n", __FILE__, __LINE__, (msg), \
+                   _a, _b, _d, static_cast<double>(tol));                                                            \
+      ++g_failures;                                                                                                  \
+    }                                                                                                                \
   } while (0)
 
 int pick_test_gpu() {
@@ -88,8 +91,7 @@ fopt::FermiNetConfig make_tiny_config(const std::string& preset,
   return cfg;
 }
 
-GpuTrainerOptions make_tiny_opts(int gpu_id, std::uint64_t seed = 123,
-                                 CudaPrecision prec = CudaPrecision::kFp32) {
+GpuTrainerOptions make_tiny_opts(int gpu_id, std::uint64_t seed = 123, CudaPrecision prec = CudaPrecision::kFp32) {
   GpuTrainerOptions o;
   o.device_id = gpu_id;
   o.seed = seed;
@@ -226,7 +228,8 @@ void test_weighted_clipper(CudaContext& ctx) {
       ref_mean += p[b] * h_E[b];
     }
     std::vector<std::pair<double, double>> sorted(B);
-    for (std::size_t b = 0; b < B; ++b) sorted[b] = {h_E[b], p[b]};
+    for (std::size_t b = 0; b < B; ++b)
+      sorted[b] = {h_E[b], p[b]};
     std::sort(sorted.begin(), sorted.end(), [](auto& x, auto& y) { return x.first < y.first; });
     double cdf = 0.0;
     double ref_med = sorted.back().first;
@@ -245,16 +248,14 @@ void test_weighted_clipper(CudaContext& ctx) {
     std::vector<double> ec(B);
     double ref_cmean = 0.0;
     for (std::size_t b = 0; b < B; ++b) {
-      ec[b] = std::clamp(h_E[b], ref_med - ccfg.clip_local_energy * ref_tv,
-                         ref_med + ccfg.clip_local_energy * ref_tv);
+      ec[b] = std::clamp(h_E[b], ref_med - ccfg.clip_local_energy * ref_tv, ref_med + ccfg.clip_local_energy * ref_tv);
       ref_cmean += p[b] * ec[b];
     }
 
     DeviceBuffer<double> d_E(B), d_W(B), d_gw(B), d_eps(B);
     d_E.upload(h_E.data(), B, ctx.stream());
     d_W.upload(h_W.data(), B, ctx.stream());
-    const GpuLossStats st = clipper.clip_and_weight(
-        ctx, B, d_E.data(), d_gw.data(), d_eps.data(), nullptr, d_W.data());
+    const GpuLossStats st = clipper.clip_and_weight(ctx, B, d_E.data(), d_gw.data(), d_eps.data(), nullptr, d_W.data());
 
     std::vector<double> h_gw(B), h_eps(B);
     d_gw.download(h_gw.data(), B, ctx.stream());
@@ -303,13 +304,15 @@ void test_landscape_device_kernels(CudaContext& ctx) {
   // 3a. Tempered Born weights + gauge invariance + exact host comparison:
   const double delta_alpha = 0.5;
   const double logw_clip = 3.0;
-  const auto st_temp = detail::compute_tempered_born_weights_cuda<double>(
-      ctx, B, d_la0.data(), d_E.data(), delta_alpha, logw_clip, d_w0.data(), d_wf64.data());
+  const auto st_temp = detail::compute_tempered_born_weights_cuda<double>(ctx, B, d_la0.data(), d_E.data(), delta_alpha,
+                                                                          logw_clip, d_w0.data(), d_wf64.data());
   CHECK(st_temp.finite, "tempered weights finite");
   CHECK(st_temp.num_finite == B - 1, "tempered finite count excludes -inf walker");
 
   std::vector<double> h_la0_shift = h_la0;
-  for (double& x : h_la0_shift) if (std::isfinite(x)) x += 50.0;
+  for (double& x : h_la0_shift)
+    if (std::isfinite(x))
+      x += 50.0;
   DeviceBuffer<double> d_la0s(B);
   d_la0s.upload(h_la0_shift.data(), B, ctx.stream());
   const auto st_temp_s = detail::compute_tempered_born_weights_cuda<double>(
@@ -320,8 +323,8 @@ void test_landscape_device_kernels(CudaContext& ctx) {
   CHECK_NEAR(st_temp.energy_se, st_temp_s.energy_se, 1e-12, "tempered SE gauge invariance");
 
   // 3b. Off-policy weights: exact identity at theta_1 == theta_0 & alpha == 2.0 + gauge invariance:
-  const auto st_id = detail::compute_off_policy_weights_cuda<double>(
-      ctx, B, d_la0.data(), d_la0.data(), d_E.data(), 2.0, 2.5, 4.0, nullptr, 1.0, d_w1.data(), nullptr);
+  const auto st_id = detail::compute_off_policy_weights_cuda<double>(ctx, B, d_la0.data(), d_la0.data(), d_E.data(),
+                                                                     2.0, 2.5, 4.0, nullptr, 1.0, d_w1.data(), nullptr);
   CHECK(st_id.finite, "off-policy identity finite");
   // With 1 -inf walker out of 257, uniform over 256 finite walkers gives ESS_norm = 256/257:
   CHECK_NEAR(st_id.ess_norm, static_cast<double>(B - 1) / static_cast<double>(B), 1e-12, "identity ESS");
@@ -358,8 +361,8 @@ void test_landscape_device_kernels(CudaContext& ctx) {
     std::vector<double> u_la1(Bu, 0.0);
     std::vector<double> u_E(Bu, -2.5);
     std::vector<double> u_base(Bu, 1.0 / static_cast<double>(Bu - 1));
-    u_base[0] = 0.0;        // underflowed base weight
-    u_la1[0] = 2.0;         // jumps to large probability p[0] > 0.5
+    u_base[0] = 0.0;  // underflowed base weight
+    u_la1[0] = 2.0;   // jumps to large probability p[0] > 0.5
     DeviceBuffer<double> d_u0(Bu), d_u1(Bu), d_uE(Bu), d_ub(Bu);
     d_u0.upload(u_la0.data(), Bu, ctx.stream());
     d_u1.upload(u_la1.data(), Bu, ctx.stream());
@@ -390,10 +393,8 @@ void test_tempered_born_mcmc(int gpu_id) {
   auto log_psi_fn = [&](CudaContext& c, std::size_t b, const double* R, double* s, double* la) {
     wf.eval_log_psi_batch(c, b, R, s, la);
   };
-  auto jet_fn = [&](CudaContext& c, std::size_t b, const double* R, double* s, double* la,
-                    double* g, double* lap, const double* chol) {
-    wf.eval_jet_batch(c, b, R, s, la, g, lap, chol);
-  };
+  auto jet_fn = [&](CudaContext& c, std::size_t b, const double* R, double* s, double* la, double* g, double* lap,
+                    const double* chol) { wf.eval_jet_batch(c, b, R, s, la, g, lap, chol); };
   auto vg_fn = [&](CudaContext& c, std::size_t b, const double* R, double* s, double* la, double* g) {
     wf.eval_val_grad_batch(c, b, R, s, la, g);
   };
@@ -404,9 +405,9 @@ void test_tempered_born_mcmc(int gpu_id) {
   const core::Tensor<double> h_R0 = fopt::init_electrons(he, B, 0.8, init_rng);
 
   // Test across ALL MCMC kernels: RWMH, Multiscale RWMH, UNR-MALA, UNR-GHMC, Single-Electron, Hybrid:
-  for (const auto kernel : {vmc::SamplerKernel::kRwmh, vmc::SamplerKernel::kMultiscaleRwmh,
-                            vmc::SamplerKernel::kUnrMala, vmc::SamplerKernel::kUnrGhmc,
-                            vmc::SamplerKernel::kSingleElectron, vmc::SamplerKernel::kHybrid}) {
+  for (const auto kernel :
+       {vmc::SamplerKernel::kRwmh, vmc::SamplerKernel::kMultiscaleRwmh, vmc::SamplerKernel::kUnrMala,
+        vmc::SamplerKernel::kUnrGhmc, vmc::SamplerKernel::kSingleElectron, vmc::SamplerKernel::kHybrid}) {
     vmc::SamplerConfig scfg;
     scfg.kernel = kernel;
     scfg.steps = 10;
@@ -441,8 +442,8 @@ void test_tempered_born_mcmc(int gpu_id) {
       sum_v2 += ls2.energy_var / static_cast<double>(B);
 
       ham.eval_batch(ctx, B, d_Ra.data(), jet_fn, log_psi_fn, 33, k, d_E.data(), nullptr, d_la.data());
-      const auto isa = detail::compute_tempered_born_weights_cuda<double>(
-          ctx, B, d_la.data(), d_E.data(), 2.0 - alpha_test, 0.0, d_w.data());
+      const auto isa = detail::compute_tempered_born_weights_cuda<double>(ctx, B, d_la.data(), d_E.data(),
+                                                                          2.0 - alpha_test, 0.0, d_w.data());
       CHECK(isa.finite, "tempered Born IS stats must be finite");
       sum_ea += isa.energy_is;
       sum_se2_a += isa.energy_se * isa.energy_se;
@@ -453,8 +454,7 @@ void test_tempered_born_mcmc(int gpu_id) {
     const double comb_se = std::sqrt(sum_v2 + sum_se2_a) / kSamples;
     const double mean_ess = sum_ess / kSamples;
     CHECK(mean_ess > 0.15 && mean_ess < 0.995, "tempered Born ESS in expected non-trivial range");
-    CHECK_NEAR(ea, e2, std::max(4.5 * comb_se, 0.25),
-               "tempered Born reweighted <E_L>_p matches exact alpha=2.0 <E_L>");
+    CHECK_NEAR(ea, e2, std::max(4.5 * comb_se, 0.25), "tempered Born reweighted <E_L>_p matches exact alpha=2.0 <E_L>");
   }
 
   // End-to-end trainer test: adaptive alpha controller + anneal to exact alpha=2.0 + all optimizers:
@@ -558,7 +558,7 @@ void test_tempered_born_mcmc(int gpu_id) {
     cfg1.optim.landscape.logw_clip = 0.25;  // aggressive training clip
 
     auto cfg2 = cfg1;
-    cfg2.optim.landscape.logw_clip = 0.0;   // unclipped
+    cfg2.optim.landscape.logw_clip = 0.0;  // unclipped
 
     GpuTrainer<double> tr1(cfg1, make_tiny_opts(gpu_id, 94, CudaPrecision::kFp64));
     GpuTrainer<double> tr2(cfg2, make_tiny_opts(gpu_id, 94, CudaPrecision::kFp64));
@@ -593,10 +593,8 @@ void test_homotopy_vmc(int gpu_id) {
   // Build 4 walkers, with walker 0 having nearly-coincident electrons (r_12 = 1e-4 Bohr):
   constexpr std::size_t B = 4;
   const std::vector<double> h_R = {
-      0.5000, 0.0, 0.0,  0.5001, 0.0, 0.0,   // r_12 = 1e-4
-      0.5,    0.2, -0.1, -0.4,   0.7, 0.3,
-      1.1,   -0.3, 0.4,  -0.8,  -0.5, 0.2,
-      0.2,    0.9, -0.6,  0.6,  -0.4, 0.8,
+      0.5000, 0.0, 0.0,  0.5001, 0.0, 0.0,  // r_12 = 1e-4
+      0.5,    0.2, -0.1, -0.4,   0.7, 0.3, 1.1, -0.3, 0.4, -0.8, -0.5, 0.2, 0.2, 0.9, -0.6, 0.6, -0.4, 0.8,
   };
   DeviceBuffer<double> d_R(B * 6), d_vtot(B), d_vee(B), d_vei(B);
   DeviceBuffer<double> d_vtot_a(B), d_vee_a(B), d_vei_a(B);
@@ -645,7 +643,8 @@ void test_homotopy_vmc(int gpu_id) {
     GpuLocalEnergy<double> ham64(big64);
     core::PCG64 rng64 = core::PCG64::for_walker(6400, 0, 0);
     std::vector<double> h_R64(2 * 3 * 64);
-    for (double& x : h_R64) x = rng64.normal();
+    for (double& x : h_R64)
+      x = rng64.normal();
     DeviceBuffer<double> d_R64(h_R64.size()), d_v0(2), d_ee0(2), d_ei0(2), d_v1(2), d_ee1(2), d_ei1(2);
     d_R64.upload(h_R64.data(), h_R64.size(), ctx.stream());
     ham64.set_vee_homotopy(1.0, 0.0);
@@ -792,8 +791,7 @@ void test_off_policy_rejuv_and_ema(int gpu_id) {
     }
     CHECK(tr.landscape_telemetry().total_off_policy_rollbacks > 0,
           "OP-NP must trigger energy-degradation rollback on overshoot");
-    CHECK(min_exec_on_rollback < 4,
-          "OP-NP rollback decrements last_off_policy_steps_executed accurately");
+    CHECK(min_exec_on_rollback < 4, "OP-NP rollback decrements last_off_policy_steps_executed accurately");
   }
   {
     // Verify SPRING high-momentum velocity reset on OP-NP energy-degradation rollback:
@@ -922,13 +920,12 @@ void test_baseline_zero_regression(int gpu_id) {
 int main() {
   try {
     if (cuda::device_count() <= 0) {
-      std::printf("[SKIP] No CUDA devices visible.\n");
+      std::puts("SKIP: no CUDA GPU");
       return 0;
     }
     const int gpu_id = pick_test_gpu();
     CudaContext ctx(gpu_id, 64ULL << 20);
-    std::printf("Running test_cuda_landscape_sampling on GPU %d (%s)\n",
-                gpu_id, ctx.props().name.c_str());
+    std::printf("Running test_cuda_landscape_sampling on GPU %d (%s)\n", gpu_id, ctx.props().name.c_str());
 
     test_config_roundtrip();
     test_weighted_clipper(ctx);

@@ -9,6 +9,7 @@ add_library(ferminet_vmc STATIC
   src/vmc/loss.cpp
   src/vmc/pretrain.cpp
   src/vmc/anchors.cpp
+  src/vmc/anchors_dpp.cpp
 )
 
 target_include_directories(ferminet_vmc PUBLIC

@@ -32,6 +32,9 @@ import sys
 import tempfile
 
 import numpy as np
+import pytest
+
+pytest.importorskip("pyscf.gto")
 
 # Ensure python/ helper package is importable when invoked directly
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -39,7 +42,7 @@ _PY_DIR = os.path.join(_REPO_ROOT, "python")
 if _PY_DIR not in sys.path:
   sys.path.insert(0, _PY_DIR)
 
-import ferminet_cpp as fcpp  # noqa: E402
+fcpp = pytest.importorskip("ferminet_cpp")  # noqa: E402
 import nodusformer_core_hole as nch  # noqa: E402
 
 
